@@ -20,7 +20,7 @@ function prepare_partitions() {
 
 	# possible partition combinations
 	# /boot: none, ext4, ext2, fat (BOOTFS_TYPE)
-	# root: ext4, btrfs, f2fs, nilfs2, nfs (ROOTFS_TYPE)
+	# root: ext4, btrfs, f2fs, nilfs2, nfs, nfs-root (ROOTFS_TYPE)
 
 	# declare makes local variables by default if used inside a function
 	# NOTE: mountopts string should always start with comma if not empty
@@ -137,7 +137,7 @@ function prepare_partitions() {
 		BOOTSIZE=0
 	fi
 	# Check if we need root partition
-	[[ $ROOTFS_TYPE != nfs ]] &&
+	[[ $ROOTFS_TYPE != nfs && $ROOTFS_TYPE != nfs-root ]] &&
 		local rootpart=$((next++))
 
 	display_alert "calculated rootpart" "rootpart: ${rootpart}" "debug"
@@ -159,12 +159,12 @@ function prepare_partitions() {
 	if [[ -n $FIXED_IMAGE_SIZE && $FIXED_IMAGE_SIZE =~ ^[0-9]+$ ]]; then
 		display_alert "Using user-defined image size" "$FIXED_IMAGE_SIZE MiB" "info"
 		sdsize=$FIXED_IMAGE_SIZE
-		# basic sanity check: the partitions must fit. With nfs, /boot takes the
-		# rest of the image. btrfs compresses the rootfs: no root minimum.
+		# basic sanity check: the partitions must fit. With nfs and nfs-root, /boot
+		# takes the rest of the image. btrfs compresses the rootfs: no root minimum.
 		local needed=$((OFFSET + UEFISIZE))
 		[[ -n $biospart ]] && needed=$((needed + BIOSSIZE))
-		[[ $ROOTFS_TYPE != nfs ]] && needed=$((needed + BOOTSIZE))
-		if [[ $ROOTFS_TYPE != nfs ]]; then
+		[[ $ROOTFS_TYPE != nfs && $ROOTFS_TYPE != nfs-root ]] && needed=$((needed + BOOTSIZE))
+		if [[ $ROOTFS_TYPE != nfs && $ROOTFS_TYPE != nfs-root ]]; then
 			# The files of the EFI and /boot partitions are not on root. Each must fit its partition.
 			local efi_files=0 boot_files=0 efi_dir="${UEFI_MOUNT_POINT:-}"
 			if [[ -n $uefipart && -n $efi_dir && -d "${SDCARD}${efi_dir}" ]]; then
