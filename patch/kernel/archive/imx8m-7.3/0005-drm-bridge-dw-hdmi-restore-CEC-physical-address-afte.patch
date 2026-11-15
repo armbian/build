@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Schmiedel <Martin.Schmiedel@tq-group.com>
+Date: Wed, 9 Dec 2026 09:10:13 +0100
+Subject: [PATCH 5/7] drm/bridge: dw-hdmi: restore CEC physical address after
+ hotplug
+
+A DRM master such as Kodi may not probe again after a hotplug, so nobody
+reads the EDID and the CEC physical address stays invalid. Read the EDID
+from hpd_notify in a delayed work and set the address again. Invalidate
+it on disconnect. Seen after a TV input switch with Kodi on i.MX8MP.
+
+Signed-off-by: Martin Schmiedel <Martin.Schmiedel@tq-group.com>
+---
+ drivers/gpu/drm/bridge/synopsys/dw-hdmi.c | 40 +++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
+index e0208d7..f29e956 100644
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
+@@ -22,6 +22,7 @@
+ #include <linux/regmap.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/spinlock.h>
++#include <linux/workqueue.h>
+ 
+ #include <media/cec-notifier.h>
+ 
+@@ -192,6 +193,8 @@ struct dw_hdmi {
+ 
+ 	struct mutex cec_notifier_mutex;
+ 	struct cec_notifier *cec_notifier;
++	struct delayed_work cec_pa_work;
++	struct drm_connector *cec_connector;
+ 
+ 	hdmi_codec_plugged_cb plugged_cb;
+ 	struct device *codec_dev;
+@@ -2950,6 +2953,8 @@ static void dw_hdmi_bridge_detach(struct drm_bridge *bridge)
+ {
+ 	struct dw_hdmi *hdmi = bridge->driver_private;
+ 
++	cancel_delayed_work_sync(&hdmi->cec_pa_work);
++
+ 	mutex_lock(&hdmi->cec_notifier_mutex);
+ 	cec_notifier_conn_unregister(hdmi->cec_notifier);
+ 	hdmi->cec_notifier = NULL;
+@@ -3051,6 +3056,39 @@ static const struct drm_edid *dw_hdmi_bridge_edid_read(struct drm_bridge *bridge
+ 	return drm_edid;
+ }
+ 
++/*
++ * After a hotplug nobody may read the EDID (e.g. a DRM master that does not
++ * probe again). Read it here, so CEC gets its physical address back.
++ */
++static void dw_hdmi_cec_pa_work(struct work_struct *work)
++{
++	struct dw_hdmi *hdmi = container_of(to_delayed_work(work),
++					    struct dw_hdmi, cec_pa_work);
++	const struct drm_edid *drm_edid;
++
++	drm_edid = dw_hdmi_edid_read(hdmi, hdmi->cec_connector);
++	dw_hdmi_cec_set_phys_addr(hdmi, drm_edid);
++	drm_edid_free(drm_edid);
++}
++
++static void dw_hdmi_bridge_hpd_notify(struct drm_bridge *bridge,
++				      struct drm_connector *connector,
++				      enum drm_connector_status status)
++{
++	struct dw_hdmi *hdmi = bridge->driver_private;
++
++	if (status == connector_status_connected) {
++		hdmi->cec_connector = connector;
++		mod_delayed_work(system_wq, &hdmi->cec_pa_work,
++				 msecs_to_jiffies(100));
++	} else if (status == connector_status_disconnected) {
++		cancel_delayed_work(&hdmi->cec_pa_work);
++		mutex_lock(&hdmi->cec_notifier_mutex);
++		cec_notifier_phys_addr_invalidate(hdmi->cec_notifier);
++		mutex_unlock(&hdmi->cec_notifier_mutex);
++	}
++}
++
+ static const struct drm_bridge_funcs dw_hdmi_bridge_funcs = {
+ 	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
+ 	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
+@@ -3066,6 +3104,7 @@ static const struct drm_bridge_funcs dw_hdmi_bridge_funcs = {
+ 	.mode_valid = dw_hdmi_bridge_mode_valid,
+ 	.detect = dw_hdmi_bridge_detect,
+ 	.edid_read = dw_hdmi_bridge_edid_read,
++	.hpd_notify = dw_hdmi_bridge_hpd_notify,
+ };
+ 
+ /* -----------------------------------------------------------------------------
+@@ -3387,6 +3426,7 @@ struct dw_hdmi *dw_hdmi_probe(struct platform_device *pdev,
+ 	mutex_init(&hdmi->mutex);
+ 	mutex_init(&hdmi->audio_mutex);
+ 	mutex_init(&hdmi->cec_notifier_mutex);
++	INIT_DELAYED_WORK(&hdmi->cec_pa_work, dw_hdmi_cec_pa_work);
+ 	spin_lock_init(&hdmi->audio_lock);
+ 
+ 	ddc_node = of_parse_phandle(np, "ddc-i2c-bus", 0);
+-- 
+2.53.0
+
