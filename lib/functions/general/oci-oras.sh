@@ -278,6 +278,22 @@ function oras_pull_artifact_file() {
 	declare target_dir="${2}"     # temporary directory we'll use for the download to workaround oras being maniac
 	declare target_fn="${3}"
 
+	# oras cannot resume: a transfer the server resets before it completes
+	# starts over from zero on every retry. Try a resumable download first.
+	if [[ "${ORAS_RESUMABLE_PULL:-yes}" == "yes" ]]; then
+		declare -i resumable_rc=0
+		oci_resumable_pull_file "${image_full_oci}" "${target_dir}" "${target_fn}" || resumable_rc=$?
+		if [[ ${resumable_rc} -eq 0 ]]; then
+			return 0
+		elif [[ ${resumable_rc} -eq 2 ]]; then
+			if [[ "${oras_pull_may_fail:-no}" == "yes" ]]; then
+				return 1
+			fi
+			exit_with_error "Resumable download failed: ${image_full_oci}" "partial file kept in ${target_dir}; the next run resumes it"
+		fi
+		display_alert "Resumable download not possible, using oras pull" "${image_full_oci}" "debug"
+	fi
+
 	declare extra_params=()
 	oras_add_param_plain_http
 	oras_add_param_insecure
@@ -309,6 +325,128 @@ function oras_pull_artifact_file() {
 
 	# remove the temp directory
 	run_host_command_logged rm -rf "${full_temp_dir}"
+}
+
+# oci_resumable_pull_file <image_full_oci> <target_dir> <target_fn>
+#
+# Download a single-file artifact straight from the registry with curl, keeping
+# "<target_dir>/<target_fn>.partial" across attempts and across builds, so every
+# attempt continues where the last one stopped (HTTP Range). The blob is checked
+# against the manifest's size and sha256 digest before it is moved into place.
+#
+# Returns 0 on success; 1 when this path cannot be used at all (multi-file
+# artifact, title mismatch, registry needing credentials...) so the caller falls
+# back to oras pull; 2 when the download started but did not finish.
+function oci_resumable_pull_file() {
+	declare image_full_oci="${1}" target_dir="${2}" target_fn="${3}"
+
+	declare extra_params=()
+	oras_add_param_plain_http
+	oras_add_param_insecure
+
+	declare manifest_json layer_digest layer_size layer_title
+	manifest_json="$(run_tool_oras manifest fetch "${extra_params[@]}" "${image_full_oci}" 2> /dev/null)" || return 1
+	[[ "$(jq -r '.layers | length' <<< "${manifest_json}")" == "1" ]] || return 1
+	layer_digest="$(jq -r '.layers[0].digest' <<< "${manifest_json}")"
+	layer_size="$(jq -r '.layers[0].size' <<< "${manifest_json}")"
+	layer_title="$(jq -r '.layers[0].annotations."org.opencontainers.image.title" // empty' <<< "${manifest_json}")"
+	[[ "${layer_title}" == "${target_fn}" && "${layer_digest}" =~ ^sha256:[0-9a-f]{64}$ && "${layer_size}" =~ ^[0-9]+$ ]] || return 1
+
+	declare registry="${image_full_oci%%/*}" repository="${image_full_oci#*/}" scheme="https"
+	repository="${repository%@*}"
+	repository="${repository%:*}"
+	[[ "${image_full_oci}" == *":5000/"* ]] && scheme="http" # same rule as oras_add_param_plain_http
+	declare blob_url="${scheme}://${registry}/v2/${repository}/blobs/${layer_digest}"
+
+	declare -a curl_common=(--silent --show-error)
+	[[ ${IS_A_RETRY} -gt 0 ]] && curl_common+=(--insecure) # same rule as oras_add_param_insecure
+
+	declare partial_file="${target_dir}/${target_fn}.partial" header_file
+	header_file="$(mktemp)" || return 1 # token stays out of the command line and the logs
+
+	declare -i attempt max_attempts="${ORAS_RESUMABLE_PULL_ATTEMPTS:-10}" have_bytes=0 before=0 idle_attempts=0 started="no"
+	for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+		have_bytes="$(stat -c %s "${partial_file}" 2> /dev/null || echo 0)"
+		if [[ ${have_bytes} -gt ${layer_size} ]]; then
+			rm -f "${partial_file}"
+			have_bytes=0
+		fi
+		[[ ${have_bytes} -eq ${layer_size} ]] && break
+
+		if ! oci_resumable_auth_header "${blob_url}" "${header_file}"; then
+			rm -f "${header_file}"
+			[[ "${started}" == "yes" ]] && return 2
+			return 1
+		fi
+
+		display_alert "Downloading ${target_fn} (resumable)" "attempt ${attempt}/${max_attempts}, have $((have_bytes >> 20))/$((layer_size >> 20)) MiB" "info"
+		before=${have_bytes}
+		# --speed-limit/--speed-time turn a stalled transfer into a retry instead of a hang
+		declare -i curl_rc=0
+		curl "${curl_common[@]}" --fail --location --continue-at - --speed-limit 1024 --speed-time 60 \
+			--header "@${header_file}" --output "${partial_file}" "${blob_url}" || curl_rc=$?
+		if [[ ${curl_rc} -eq 33 ]]; then # server ignores Range: the partial file is useless
+			display_alert "Server does not support resuming" "starting ${target_fn} over" "warn"
+			rm -f "${partial_file}"
+			before=0
+		elif [[ ${curl_rc} -ne 0 ]]; then
+			display_alert "Download interrupted, will resume" "curl exit code ${curl_rc}" "warn"
+		fi
+
+		have_bytes="$(stat -c %s "${partial_file}" 2> /dev/null || echo 0)"
+		if [[ ${have_bytes} -gt ${before} ]]; then
+			started="yes"
+			idle_attempts=0
+		else
+			idle_attempts+=1
+			if [[ ${idle_attempts} -ge 2 ]]; then
+				break # two attempts in a row without a byte: not a transient reset
+			fi
+		fi
+		[[ ${have_bytes} -lt ${layer_size} ]] && sleep 10
+	done
+	rm -f "${header_file}"
+
+	have_bytes="$(stat -c %s "${partial_file}" 2> /dev/null || echo 0)"
+	if [[ ${have_bytes} -ne ${layer_size} ]]; then
+		[[ "${started}" == "yes" || ${have_bytes} -gt 0 ]] && return 2
+		return 1
+	fi
+
+	display_alert "Verifying ${target_fn}" "${layer_digest}" "info"
+	declare actual_digest
+	actual_digest="sha256:$(sha256sum "${partial_file}" | cut -d ' ' -f 1)"
+	if [[ "${actual_digest}" != "${layer_digest}" ]]; then
+		display_alert "Digest mismatch, discarding ${target_fn}" "got ${actual_digest}" "warn"
+		rm -f "${partial_file}"
+		return 1
+	fi
+
+	run_host_command_logged mv "${partial_file}" "${target_dir}/${target_fn}"
+	return 0
+}
+
+# oci_resumable_auth_header <blob_url> <header_file>: write the Authorization header the
+# registry wants into header_file (empty if none). Only anonymous bearer tokens are
+# handled; a registry that needs credentials returns 1, and oras (which reads them) is used.
+function oci_resumable_auth_header() {
+	declare blob_url="${1}" header_file="${2}"
+	declare challenge realm service scope token
+	: > "${header_file}"
+
+	challenge="$(curl "${curl_common[@]}" --head "${blob_url}" -D - -o /dev/null | tr -d '\r' | grep -i '^www-authenticate:')"
+	[[ -z "${challenge}" ]] && return 0 # no auth needed
+	[[ "${challenge}" =~ [Bb]earer ]] || return 1
+
+	[[ "${challenge}" =~ realm=\"([^\"]*)\" ]] && realm="${BASH_REMATCH[1]}"
+	[[ "${challenge}" =~ service=\"([^\"]*)\" ]] && service="${BASH_REMATCH[1]}"
+	[[ "${challenge}" =~ scope=\"([^\"]*)\" ]] && scope="${BASH_REMATCH[1]}"
+	[[ -n "${realm}" ]] || return 1
+
+	token="$(curl "${curl_common[@]}" --fail --get --data-urlencode "service=${service}" --data-urlencode "scope=${scope}" "${realm}" |
+		jq -r '.token // .access_token // empty')"
+	[[ -n "${token}" ]] || return 1
+	echo "Authorization: Bearer ${token}" > "${header_file}"
 }
 
 function oras_add_param_plain_http() {
