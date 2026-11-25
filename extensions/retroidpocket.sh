@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# @description Retroid Pocket SM8250 userspace in the bsp-cli package: the ALSA UCM config, the joystick LED brightness control and color save, the KWin on-screen keyboard setting, the default KDE scale, the SDL controller mapping, and the schedutil CPU governor default for existing installs. A package update then delivers changes without a new image. KDE images also get a Wayland login screen with the on-screen keyboard.
+# @description Retroid Pocket SM8250 userspace in the bsp-cli package: the ALSA UCM config, the joystick LED brightness control and color save, the KWin on-screen keyboard setting, the default KDE scale, the SDL controller mapping, the joystick calibration tool, the PipeWire quantum, and the schedutil CPU governor default for existing installs. A package update then delivers changes without a new image. KDE images also get a Wayland login screen with the on-screen keyboard.
 
 function extension_prepare_config__retroidpocket() {
 	# RetroidPocket/alsa-ucm-conf, branch rp/v1.2.13
@@ -184,6 +184,12 @@ function post_family_tweaks_bsp__retroidpocket_gamepad_mapping() {
 	add_file_from_stdin_to_bsp_destination "/etc/environment.d/60-retroid-gamepad.conf" <<- 'GAMEPAD'
 		SDL_GAMECONTROLLERCONFIG=03000000202000000130000001000000,Retroid Pocket Controller,platform:Linux,a:b1,b:b0,x:b2,y:b3,back:b6,start:b7,guide:b8,leftshoulder:b4,rightshoulder:b5,leftstick:b9,rightstick:b10,dpup:b11,dpdown:b12,dpleft:b13,dpright:b14,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a6,righttrigger:a7,
 	GAMEPAD
+}
+
+# Stick calibration: retroid-joystick-calibrate writes a udev hwdb override for the controller axes.
+function post_family_tweaks_bsp__retroidpocket_joystick_calibrate() {
+	display_alert "Adding to bsp-cli" "${BOARD}: joystick calibration tool" "info"
+	install -Dm755 "${SRC}/packages/bsp/retroidpocket/retroid-joystick-calibrate" "${destination}/usr/bin/retroid-joystick-calibrate"
 }
 
 # The audio goes through the ADSP. With a PipeWire quantum of 256 (5.3 ms), games cause xruns.
