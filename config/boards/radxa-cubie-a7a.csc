@@ -7,12 +7,12 @@ BOARD_VENDOR="radxa"
 BOARDFAMILY="sun60iw2"
 BOARD_MAINTAINER="juanesf"
 INTRODUCED="2026"
-KERNEL_TARGET="dev"
-KERNEL_TEST_TARGET="dev"
+KERNEL_TARGET="edge"
+KERNEL_TEST_TARGET="edge"
 IMAGE_PARTITION_TABLE="msdos"
 HAS_VIDEO_OUTPUT="no" # no mainline HDMI driver yet
 
-BOOTCONFIG_DEV="radxa_cubie_a7a_defconfig"
+BOOTCONFIG_EDGE="radxa_cubie_a7a_defconfig"
 BOOT_FDT_FILE="allwinner/sun60i-a733-cubie-a7a.dtb"
 
 # WiFi/BT is an AIC8800D80 connected over USB (not SDIO).

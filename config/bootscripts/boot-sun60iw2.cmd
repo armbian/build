@@ -3,7 +3,7 @@
 # Please edit /boot/armbianEnv.txt to set supported parameters
 #
 # Adapted for Armbian from orangepi-build's boot-sun60iw2.cmd.
-# BRANCH=vendor keeps the BSP U-Boot layout. BRANCH=dev avoids BL31 at
+# BRANCH=vendor keeps the BSP U-Boot layout. BRANCH=edge avoids BL31 at
 # 0x48000000 and U-Boot text at 0x4a000000.
 
 # The kernel zone is common to both branches.
@@ -34,7 +34,7 @@ if test -e ${devtype} ${envdev} ${prefix}armbianEnv.txt; then
 	env import -t ${load_addr} ${filesize}
 fi
 
-if test "${branch}" = "dev"; then
+if test "${branch}" = "edge"; then
 	test -n "${distro_bootpart}" || setenv distro_bootpart "1"
 	setenv devspec "${devnum}:${distro_bootpart}"
 	setenv fdt_addr_r "0x4fa00000"
@@ -51,14 +51,14 @@ if test "${logo}" = "disabled"; then setenv logo "logo.nologo"; fi
 
 if test "${console}" = "display" || test "${console}" = "both"; then setenv consoleargs "console=tty1"; fi
 if test "${console}" = "serial" || test "${console}" = "both"; then
-	if test "${branch}" = "dev"; then
+	if test "${branch}" = "edge"; then
 		setenv consoleargs "${consoleargs} console=ttyS0,115200"
 	else
 		setenv consoleargs "console=ttyS0,115200 ${consoleargs}"
 	fi
 fi
 if test "${earlycon}" = "on"; then
-	if test "${branch}" = "dev"; then
+	if test "${branch}" = "edge"; then
 		setenv consoleargs "earlycon=uart8250,mmio32,0x02500000 ${consoleargs}"
 	else
 		setenv consoleargs "earlyprintk=sunxi-uart,0x02500000 initcall_debug=0 ${consoleargs}"

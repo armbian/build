@@ -1,0 +1,311 @@
+From 6773dcefb740213bb774a8d7ec99d98c65c52cb9 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Fri, 4 Sep 2026 16:27:09 +0200
+Subject: [PATCH 181/211] drm/sun4i: de33: Let the display queue carry the
+ writeback
+
+The first DE33 gives the writeback a register command queue of its own. The
+A733 does not: its writeback registers ride the display's queue, alongside
+the plane updates. The vendor code says as much, and on the board the
+writeback's own queue registers simply do not respond, while the display's
+queue is live.
+
+Register the writeback as a unit on the mixer's queue when the SoC works
+that way, and stop poking a queue that is not there. The writeback binds
+after every display exists, which is after the head list has been built, so
+allow the list to be rebuilt once the late unit has been added.
+
+With this a capture completes: a plane composed into a 640x480 buffer comes
+back with every pixel written and the expected colours, scaled and
+unscaled, from both RGB and NV12 sources.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ drivers/clk/sunxi-ng/ccu-sun8i-de2.c | 20 ++++++--
+ drivers/gpu/drm/sun4i/sun50i_wb.c    | 76 ++++++++++++++++++++++++----
+ drivers/gpu/drm/sun4i/sun8i_rdma.c   | 23 +++++++++
+ drivers/gpu/drm/sun4i/sun8i_rdma.h   |  1 +
+ 4 files changed, 106 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/clk/sunxi-ng/ccu-sun8i-de2.c b/drivers/clk/sunxi-ng/ccu-sun8i-de2.c
+index 84871d25358d..94c98b9ed2e1 100644
+--- a/drivers/clk/sunxi-ng/ccu-sun8i-de2.c
++++ b/drivers/clk/sunxi-ng/ccu-sun8i-de2.c
+@@ -56,10 +56,16 @@ static const struct clk_parent_data sun60i_a733_de_bus[] = {
+ 	{ .fw_name = "bus" },
+ };
+ 
++/*
++ * This generation spaces the per-core bits four apart rather than one, so
++ * the mixers land on 0, 4, 8 and 12 and the writeback on 16.
++ */
+ static SUNXI_CCU_GATE_DATA(mixer0_a733_clk, "mixer0", sun60i_a733_de_mod,
+ 			   0x04, BIT(0), CLK_SET_RATE_PARENT);
+-static SUNXI_CCU_GATE_DATA(wb_a733_clk, "wb", sun60i_a733_de_mod,
++static SUNXI_CCU_GATE_DATA(mixer1_a733_clk, "mixer1", sun60i_a733_de_mod,
+ 			   0x04, BIT(4), CLK_SET_RATE_PARENT);
++static SUNXI_CCU_GATE_DATA(wb_a733_clk, "wb", sun60i_a733_de_mod,
++			   0x04, BIT(16), CLK_SET_RATE_PARENT);
+ static SUNXI_CCU_GATE_DATA(bus_mixer0_a733_clk, "bus-mixer0",
+ 			   sun60i_a733_de_bus, 0x08, BIT(0), 0);
+ 
+@@ -186,6 +192,7 @@ static struct clk_hw_onecell_data sun50i_a64_de2_hw_clks = {
+ static struct clk_hw_onecell_data sun60i_a733_de33_hw_clks = {
+ 	.hws	= {
+ 		[CLK_MIXER0]		= &mixer0_a733_clk.common.hw,
++		[CLK_MIXER1]		= &mixer1_a733_clk.common.hw,
+ 		[CLK_WB]		= &wb_a733_clk.common.hw,
+ 
+ 		[CLK_BUS_MIXER0]	= &bus_mixer0_a733_clk.common.hw,
+@@ -193,6 +200,12 @@ static struct clk_hw_onecell_data sun60i_a733_de33_hw_clks = {
+ 	.num	= CLK_NUMBER_WITHOUT_ROT,
+ };
+ 
++static const struct ccu_reset_map sun60i_a733_de33_resets[] = {
++	[RST_MIXER0]	= { 0x00, BIT(0) },
++	[RST_MIXER1]	= { 0x00, BIT(4) },
++	[RST_WB]	= { 0x00, BIT(16) },
++};
++
+ static struct clk_hw_onecell_data sun50i_h616_de33_hw_clks = {
+ 	.hws	= {
+ 		[CLK_MIXER0]		= &mixer0_h616_clk.common.hw,
+@@ -305,6 +318,7 @@ static const struct sunxi_ccu_desc sun50i_h5_de2_clk_desc = {
+ 
+ static struct ccu_common *sun60i_a733_de33_ccu_clks[] = {
+ 	&mixer0_a733_clk.common,
++	&mixer1_a733_clk.common,
+ 	&wb_a733_clk.common,
+ 	&bus_mixer0_a733_clk.common,
+ };
+@@ -315,8 +329,8 @@ static const struct sunxi_ccu_desc sun60i_a733_de33_clk_desc = {
+ 
+ 	.hw_clks	= &sun60i_a733_de33_hw_clks,
+ 
+-	.resets		= sun50i_h616_de33_resets,
+-	.num_resets	= ARRAY_SIZE(sun50i_h616_de33_resets),
++	.resets		= sun60i_a733_de33_resets,
++	.num_resets	= ARRAY_SIZE(sun60i_a733_de33_resets),
+ };
+ 
+ static const struct sunxi_ccu_desc sun50i_h616_de33_clk_desc = {
+diff --git a/drivers/gpu/drm/sun4i/sun50i_wb.c b/drivers/gpu/drm/sun4i/sun50i_wb.c
+index ed1f235b4317..c63559abfdd0 100644
+--- a/drivers/gpu/drm/sun4i/sun50i_wb.c
++++ b/drivers/gpu/drm/sun4i/sun50i_wb.c
+@@ -41,6 +41,8 @@
+ 
+ #include "sun4i_crtc.h"
+ #include "sunxi_engine.h"
++#include "sun8i_mixer.h"
++#include "sun8i_rdma.h"
+ 
+ #define WB_GCTRL		0x00
+ #define WB_GCTRL_CLK_GATE	BIT(29)
+@@ -157,6 +159,8 @@ struct sun50i_wb_cfg {
+ 	unsigned int max_output_width;
+ 	const struct sun50i_wb_rtwb *rtwb;
+ 	bool has_rcq;
++	/* the display's queue carries the writeback registers */
++	bool shared_rcq;
+ };
+ 
+ struct sun50i_wb {
+@@ -173,6 +177,8 @@ struct sun50i_wb {
+ 	void				*shadow;
+ 	dma_addr_t			shadow_dma;
+ 	struct sun50i_wb_rcq_head	*heads;
++	struct sun8i_rdma_unit		*units[WB_MAX_CRTCS];
++	struct sun8i_rdma_unit		*unit;
+ 	dma_addr_t			heads_dma;
+ 	u8				crtc_port[WB_MAX_CRTCS];
+ 	u32				rtwb_mux;
+@@ -279,9 +285,18 @@ static struct sun50i_wb *encoder_to_wb(struct drm_encoder *encoder)
+ 	return container_of(wb_conn, struct sun50i_wb, wb_conn);
+ }
+ 
++static const struct reg_region sun50i_wb_regions[] = {
++	{ WB_GCTRL, 0xd0 / 4 },
++	{ 0x200, 0x40 / 4 },
++	{ 0x280, 0x40 / 4 },
++	{ }
++};
++
+ static void sun50i_wb_write(struct sun50i_wb *wb, u32 reg, u32 value)
+ {
+-	if (wb->cfg->has_rcq)
++	if (wb->cfg->shared_rcq)
++		sun8i_rdma_write(wb->unit, reg, value);
++	else if (wb->cfg->has_rcq)
+ 		*(u32 *)(wb->shadow + reg) = value;
+ 	else
+ 		writel(value, wb->regs + reg);
+@@ -685,6 +700,7 @@ static void sun50i_wb_atomic_commit(struct drm_connector *conn,
+ 	external_timing = !wb->cfg->has_rcq ||
+ 			  sun50i_wb_prepare_rtwb(wb, crtc);
+ 	crtc_index = drm_crtc_index(crtc);
++	wb->unit = wb->units[crtc_index];
+ 	port = wb->crtc_port[crtc_index];
+ 	format = sun50i_wb_format(fb->format->format);
+ 
+@@ -731,7 +747,10 @@ static void sun50i_wb_atomic_commit(struct drm_connector *conn,
+ 	sun50i_wb_set_scaler(wb, w, h, out_w, out_h, fb->format);
+ 	sun50i_wb_set_csc(wb, drm_crtc_to_sun4i_crtc(crtc)->engine->format,
+ 			  fb->format, out_w, out_h);
+-	if (wb->cfg->has_rcq)
++	if (wb->cfg->shared_rcq)
++		sun50i_wb_write(wb, WB_GCTRL,
++				WB_GCTRL_AUTO_GATE | WB_GCTRL_START);
++	else if (wb->cfg->has_rcq)
+ 		sun50i_wb_write(wb, WB_START,
+ 				WB_GCTRL_AUTO_GATE | WB_GCTRL_START);
+ 
+@@ -751,13 +770,17 @@ static void sun50i_wb_atomic_commit(struct drm_connector *conn,
+ 		 * Triggering one queue while the other fetch is still in
+ 		 * flight can corrupt either update, so serialize them.
+ 		 */
+-		sunxi_engine_sync(scrtc->engine);
+-		sun50i_wb_submit_rcq(wb);
+-		ret = readl_poll_timeout(wb->rcq + WB_RCQ_STATUS, status,
+-					 status & WB_RCQ_STATUS_FINISH,
+-					 10, 20000);
+-		if (ret)
+-			drm_warn(conn->dev, "writeback RCQ sync timed out\n");
++		if (!wb->cfg->shared_rcq) {
++			sunxi_engine_sync(scrtc->engine);
++			sun50i_wb_submit_rcq(wb);
++			ret = readl_poll_timeout(wb->rcq + WB_RCQ_STATUS,
++						 status,
++						 status & WB_RCQ_STATUS_FINISH,
++						 10, 20000);
++			if (ret)
++				drm_warn(conn->dev,
++					 "writeback RCQ sync timed out\n");
++		}
+ 		if (!external_timing)
+ 			sunxi_engine_commit(scrtc->engine, crtc, state);
+ 		if (wb->cfg->rtwb->ctl == wb->cfg->rtwb->mux)
+@@ -820,7 +843,7 @@ static int sun50i_wb_bind(struct device *dev, struct device *master,
+ 	u32 possible_crtcs;
+ 	int ret;
+ 
+-	if (wb->cfg->has_rcq && !wb->shadow) {
++	if (wb->cfg->has_rcq && !wb->cfg->shared_rcq && !wb->shadow) {
+ 		wb->dma_dev = drm_dev_dma_dev(drm);
+ 		ret = sun50i_wb_init_rcq(wb);
+ 		if (ret)
+@@ -840,8 +863,38 @@ static int sun50i_wb_bind(struct device *dev, struct device *master,
+ 			struct sun4i_crtc *scrtc = drm_crtc_to_sun4i_crtc(crtc);
+ 
+ 			if (scrtc->engine->node == mixer) {
+-				wb->crtc_port[drm_crtc_index(crtc)] = endpoint.id;
++				unsigned int index = drm_crtc_index(crtc);
++
++				wb->crtc_port[index] = endpoint.id;
+ 				possible_crtcs |= drm_crtc_mask(crtc);
++
++				if (!wb->cfg->shared_rcq)
++					continue;
++
++				/*
++				 * This generation has no queue of its own:
++				 * the display carries the writeback
++				 * registers along with the plane updates.
++				 */
++				wb->units[index] =
++					sun8i_rdma_add_unit(engine_to_sun8i_mixer(scrtc->engine)->rdma,
++							    wb->regs,
++							    DE33_WB_OFFSET,
++							    0x300,
++							    sun50i_wb_regions);
++				if (!wb->units[index]) {
++					of_node_put(mixer);
++					of_node_put(port);
++					return -ENOMEM;
++				}
++
++				sun8i_rdma_reprepare(engine_to_sun8i_mixer(scrtc->engine)->rdma);
++				ret = sun8i_rdma_prepare(engine_to_sun8i_mixer(scrtc->engine)->rdma);
++				if (ret) {
++					of_node_put(mixer);
++					of_node_put(port);
++					return ret;
++				}
+ 			}
+ 		}
+ 		of_node_put(mixer);
+@@ -976,6 +1029,7 @@ static const struct sun50i_wb_cfg sun60i_a733_wb_cfg = {
+ 	.format_count = ARRAY_SIZE(sun50i_h616_wb_formats),
+ 	.max_output_width = WB_YUV_MAX_WIDTH,
+ 	.has_rcq = true,
++	.shared_rcq = true,
+ 	.rtwb = &sun60i_a733_rtwb,
+ };
+ 
+diff --git a/drivers/gpu/drm/sun4i/sun8i_rdma.c b/drivers/gpu/drm/sun4i/sun8i_rdma.c
+index f6caafd09437..0cbf31503fb8 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_rdma.c
++++ b/drivers/gpu/drm/sun4i/sun8i_rdma.c
+@@ -94,6 +94,26 @@ void sun8i_rdma_deinit(struct sun8i_rdma *rdma)
+ 	kfree(rdma);
+ }
+ 
++/*
++ * Units can appear after the head list has been built, because the writeback
++ * only binds once every display exists. Throw the list away so the next
++ * prepare covers the new units too.
++ */
++void sun8i_rdma_reprepare(struct sun8i_rdma *rdma)
++{
++	if (!rdma->rcq_ready)
++		return;
++
++	dma_free_coherent(rdma->dev, rdma->head_alloc * sizeof(*rdma->heads),
++			  rdma->heads, rdma->heads_dma);
++	rdma->heads = NULL;
++	rdma->head_alloc = 0;
++	rdma->head_count = 0;
++	rdma->rcq_ready = false;
++	rdma->rcq_armed = false;
++}
++EXPORT_SYMBOL_GPL(sun8i_rdma_reprepare);
++
+ int sun8i_rdma_prepare(struct sun8i_rdma *rdma)
+ {
+ 	struct sun8i_rdma_unit *unit;
+@@ -147,6 +167,7 @@ int sun8i_rdma_prepare(struct sun8i_rdma *rdma)
+ 
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(sun8i_rdma_prepare);
+ 
+ /* Wait until a previously triggered queue fetch was consumed. */
+ void sun8i_rdma_sync(struct sun8i_rdma *rdma)
+@@ -307,6 +328,7 @@ sun8i_rdma_add_unit(struct sun8i_rdma *rdma, void __iomem *base,
+ 
+ 	return unit;
+ }
++EXPORT_SYMBOL_GPL(sun8i_rdma_add_unit);
+ 
+ void sun8i_rdma_write(struct sun8i_rdma_unit *unit,
+ 		      unsigned int reg, u32 value)
+@@ -317,6 +339,7 @@ void sun8i_rdma_write(struct sun8i_rdma_unit *unit,
+ 	*ptr = value;
+ 	unit->dirty = true;
+ }
++EXPORT_SYMBOL_GPL(sun8i_rdma_write);
+ 
+ void sun8i_rdma_memcpy(struct sun8i_rdma_unit *unit, unsigned int reg,
+ 		       const u32 *values, unsigned int count)
+diff --git a/drivers/gpu/drm/sun4i/sun8i_rdma.h b/drivers/gpu/drm/sun4i/sun8i_rdma.h
+index ea2bac8e2ee4..e0c9d2e3731c 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_rdma.h
++++ b/drivers/gpu/drm/sun4i/sun8i_rdma.h
+@@ -21,6 +21,7 @@ void sun8i_rdma_deinit(struct sun8i_rdma *rdma);
+ int sun8i_rdma_apply(struct sun8i_rdma *rdma);
+ void sun8i_rdma_sync(struct sun8i_rdma *rdma);
+ int sun8i_rdma_prepare(struct sun8i_rdma *rdma);
++void sun8i_rdma_reprepare(struct sun8i_rdma *rdma);
+ 
+ struct sun8i_rdma_unit *
+ sun8i_rdma_add_unit(struct sun8i_rdma *rdma, void __iomem *base,
