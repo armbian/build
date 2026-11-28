@@ -4,7 +4,7 @@
 # Ethernet, SD boot, UART and the eMMC module are working.
 BOARD_NAME="Cubie A7A"
 BOARD_VENDOR="radxa"
-BOARDFAMILY="sun60iw2-dev"
+BOARDFAMILY="sun60iw2"
 BOARD_MAINTAINER="juanesf"
 INTRODUCED="2026"
 KERNEL_TARGET="dev"
