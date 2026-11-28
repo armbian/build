@@ -1,0 +1,397 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "D.R.racer" <drracer@seznam.cz>
+Date: Sat, 28 Nov 2026 19:25:11 +0100
+Subject: media: cedrus: keep a kernel mapping of VE buffers on ARM32
+
+Buffers that only the VE accesses were allocated with
+DMA_ATTR_NO_KERNEL_MAPPING. dma-direct then returns the pages through
+dma_direct_alloc_no_mapping(), which relies on arch_dma_prep_coherent() to
+remove dirty lines from the kernel's cacheable linear alias. ARM32 does not
+select ARCH_HAS_DMA_PREP_COHERENT, so the call is an empty stub, and the
+ARM allocator that would clean the alias (arch_dma_alloc) is bypassed.
+Lines left dirty there - e.g. by init_on_alloc zeroing the CMA pages
+through the cached alias - are evicted later, over data the VE has
+written in the meantime.
+
+On the A20 (VE 0x1623) this corrupted the H.264 co-located motion vectors
+(MV-col buffers): B frames decoded with displaced blocks, differently on
+every run, until the stale lines were gone (Big Buck Bunny 1080p: 52/300
+frames bit-exact, Y-PSNR 39-55 dB). Giving only the MV-col buffers a
+kernel mapping made them 300/300 bit-exact; so did keeping
+NO_KERNEL_MAPPING but invalidating (discarding, not writing back) their
+linear alias before every job, which rules out the VE merely reading
+memory that was never zeroed.
+
+Use CEDRUS_HW_BUF_ATTRS for all VE-only buffers and the OUTPUT queue: no
+kernel mapping only where the architecture implements
+arch_dma_prep_coherent() (arm64, riscv: unchanged). Without the
+attribute, dma-direct hands the allocation to the ARM32 allocator
+(arch_dma_alloc), which cleans the alias and, for CMA in lowmem, remaps
+it non-cacheable in place. For CMA in highmem (A20 with 2 GiB and the
+default 3G/1G split) the buffers take vmalloc space for the mapping.
+Only the MV-col buffers were shown to be corrupted; the other VE-only
+buffers are allocated the same way and get the same attributes. That
+includes the buffers of the H.264 encoder (MB info, motion vectors,
+deblocking, auxiliary, sub-pixel and reconstruction buffers), which the
+V3s (ARM32) uses; the encoder is not enabled on the A10/A20, so this
+part was only built, not run.
+
+The proper fix belongs in arch/arm or dma-direct (an ARM32
+arch_dma_prep_coherent(), or not taking the no-mapping shortcut for
+non-coherent devices on ARCH_HAS_DMA_ALLOC architectures); this keeps the
+driver safe until then.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/staging/media/sunxi/cedrus/cedrus.h   | 14 ++++++++
+ .../media/sunxi/cedrus/cedrus_enc_h264.c      | 34 +++++++++----------
+ .../staging/media/sunxi/cedrus/cedrus_h264.c  | 33 ++++++++----------
+ .../staging/media/sunxi/cedrus/cedrus_h265.c  | 14 ++++----
+ .../staging/media/sunxi/cedrus/cedrus_video.c |  2 +-
+ 5 files changed, 54 insertions(+), 43 deletions(-)
+
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.h b/drivers/staging/media/sunxi/cedrus/cedrus.h
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
+@@ -28,6 +28,20 @@
+ 
+ #define CEDRUS_NAME			"cedrus"
+ 
++/*
++ * DMA attributes of buffers only the VE accesses (bitstream, auxiliary and
++ * reference buffers). Without a kernel mapping, dma-direct relies on
++ * arch_dma_prep_coherent() to clean the kernel's cacheable linear alias of the
++ * pages it hands out. ARM32 does not implement it, so dirty lines left there by
++ * the pages' previous use (or by init_on_alloc zeroing) are evicted later, over
++ * data the VE has written meanwhile: on the A20 this corrupted the H.264
++ * co-located motion vectors (wrong motion in B frames, different on every
++ * run). Without the attribute, dma-direct leaves the allocation to the ARM32
++ * allocator, which cleans the alias.
++ */
++#define CEDRUS_HW_BUF_ATTRS \
++	(IS_ENABLED(CONFIG_ARCH_HAS_DMA_PREP_COHERENT) ? DMA_ATTR_NO_KERNEL_MAPPING : 0)
++
+ #define CEDRUS_CAPABILITY_UNTILED	BIT(0)
+ #define CEDRUS_CAPABILITY_H265_DEC	BIT(1)
+ #define CEDRUS_CAPABILITY_H264_DEC	BIT(2)
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+@@ -508,7 +508,7 @@ static int cedrus_enc_h264_setup(struct cedrus_ctx *cedrus_ctx)
+ 	h264_ctx->mb_info_size = DIV_ROUND_UP(h264_ctx->width_mbs, 32) * SZ_4K;
+ 	h264_ctx->mb_info = dma_alloc_attrs(dev, h264_ctx->mb_info_size,
+ 					    &h264_ctx->mb_info_dma, GFP_KERNEL,
+-					    DMA_ATTR_NO_KERNEL_MAPPING);
++					    CEDRUS_HW_BUF_ATTRS);
+ 	if (!h264_ctx->mb_info)
+ 		return -ENOMEM;
+ 
+@@ -516,7 +516,7 @@ static int cedrus_enc_h264_setup(struct cedrus_ctx *cedrus_ctx)
+ 	h264_ctx->mv_buf_size = ALIGN(h264_ctx->width_mbs * h264_ctx->height_mbs * 32, SZ_4K);
+ 	h264_ctx->mv_buf = dma_alloc_attrs(dev, h264_ctx->mv_buf_size,
+ 					   &h264_ctx->mv_buf_dma, GFP_KERNEL,
+-					   DMA_ATTR_NO_KERNEL_MAPPING);
++					   CEDRUS_HW_BUF_ATTRS);
+ 	if (!h264_ctx->mv_buf) {
+ 		ret = -ENOMEM;
+ 		goto error_dma;
+@@ -525,7 +525,7 @@ static int cedrus_enc_h264_setup(struct cedrus_ctx *cedrus_ctx)
+ 	h264_ctx->deblk_size = ALIGN(max_t(unsigned int, SZ_64K, h264_ctx->width_mbs * 256), SZ_4K);
+ 	h264_ctx->deblk = dma_alloc_attrs(dev, h264_ctx->deblk_size,
+ 					  &h264_ctx->deblk_dma, GFP_KERNEL,
+-					  DMA_ATTR_NO_KERNEL_MAPPING);
++					  CEDRUS_HW_BUF_ATTRS);
+ 	if (!h264_ctx->deblk) {
+ 		ret = -ENOMEM;
+ 		goto error_dma;
+@@ -534,7 +534,7 @@ static int cedrus_enc_h264_setup(struct cedrus_ctx *cedrus_ctx)
+ 	h264_ctx->aux_b9c_size = ALIGN(max_t(unsigned int, SZ_256K, h264_ctx->width_mbs * h264_ctx->height_mbs * 32), SZ_4K);
+ 	h264_ctx->aux_b9c = dma_alloc_attrs(dev, h264_ctx->aux_b9c_size,
+ 					    &h264_ctx->aux_b9c_dma, GFP_KERNEL,
+-					    DMA_ATTR_NO_KERNEL_MAPPING);
++					    CEDRUS_HW_BUF_ATTRS);
+ 	if (!h264_ctx->aux_b9c) {
+ 		ret = -ENOMEM;
+ 		goto error_dma;
+@@ -575,15 +575,15 @@ static int cedrus_enc_h264_setup(struct cedrus_ctx *cedrus_ctx)
+ error_dma:
+ 	if (h264_ctx->aux_b9c)
+ 		dma_free_attrs(dev, h264_ctx->aux_b9c_size, h264_ctx->aux_b9c,
+-			       h264_ctx->aux_b9c_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++			       h264_ctx->aux_b9c_dma, CEDRUS_HW_BUF_ATTRS);
+ 	if (h264_ctx->deblk)
+ 		dma_free_attrs(dev, h264_ctx->deblk_size, h264_ctx->deblk,
+-			       h264_ctx->deblk_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++			       h264_ctx->deblk_dma, CEDRUS_HW_BUF_ATTRS);
+ 	if (h264_ctx->mv_buf)
+ 		dma_free_attrs(dev, h264_ctx->mv_buf_size, h264_ctx->mv_buf,
+-			       h264_ctx->mv_buf_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++			       h264_ctx->mv_buf_dma, CEDRUS_HW_BUF_ATTRS);
+ 	dma_free_attrs(dev, h264_ctx->mb_info_size, h264_ctx->mb_info,
+-		       h264_ctx->mb_info_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++		       h264_ctx->mb_info_dma, CEDRUS_HW_BUF_ATTRS);
+ 
+ 	return ret;
+ }
+@@ -595,15 +595,15 @@ static void cedrus_enc_h264_cleanup(struct cedrus_ctx *cedrus_ctx)
+ 
+ 	if (h264_ctx->aux_b9c)
+ 		dma_free_attrs(dev, h264_ctx->aux_b9c_size, h264_ctx->aux_b9c,
+-			       h264_ctx->aux_b9c_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++			       h264_ctx->aux_b9c_dma, CEDRUS_HW_BUF_ATTRS);
+ 	if (h264_ctx->deblk)
+ 		dma_free_attrs(dev, h264_ctx->deblk_size, h264_ctx->deblk,
+-			       h264_ctx->deblk_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++			       h264_ctx->deblk_dma, CEDRUS_HW_BUF_ATTRS);
+ 	if (h264_ctx->mv_buf)
+ 		dma_free_attrs(dev, h264_ctx->mv_buf_size, h264_ctx->mv_buf,
+-			       h264_ctx->mv_buf_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++			       h264_ctx->mv_buf_dma, CEDRUS_HW_BUF_ATTRS);
+ 	dma_free_attrs(dev, h264_ctx->mb_info_size, h264_ctx->mb_info,
+-		       h264_ctx->mb_info_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++		       h264_ctx->mb_info_dma, CEDRUS_HW_BUF_ATTRS);
+ }
+ 
+ /* Buffer */
+@@ -634,7 +634,7 @@ static int cedrus_enc_h264_buffer_setup(struct cedrus_ctx *cedrus_ctx,
+ 	h264_buffer->subpix = dma_alloc_attrs(dev, h264_buffer->subpix_size,
+ 					      &h264_buffer->subpix_dma,
+ 					      GFP_KERNEL,
+-					      DMA_ATTR_NO_KERNEL_MAPPING);
++					      CEDRUS_HW_BUF_ATTRS);
+ 	if (!h264_buffer->subpix)
+ 		return -ENOMEM;
+ 
+@@ -651,7 +651,7 @@ static int cedrus_enc_h264_buffer_setup(struct cedrus_ctx *cedrus_ctx,
+ 
+ 	h264_buffer->rec = dma_alloc_attrs(dev, h264_buffer->rec_size,
+ 					   &h264_buffer->rec_dma, GFP_KERNEL,
+-					   DMA_ATTR_NO_KERNEL_MAPPING);
++					   CEDRUS_HW_BUF_ATTRS);
+ 	if (!h264_buffer->rec) {
+ 		ret = -ENOMEM;
+ 		goto error_subpix;
+@@ -661,7 +661,7 @@ static int cedrus_enc_h264_buffer_setup(struct cedrus_ctx *cedrus_ctx,
+ 
+ error_subpix:
+ 	dma_free_attrs(dev, h264_buffer->subpix_size, h264_buffer->subpix,
+-		       h264_buffer->subpix_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++		       h264_buffer->subpix_dma, CEDRUS_HW_BUF_ATTRS);
+ 
+ 	return ret;
+ }
+@@ -674,10 +674,10 @@ static void cedrus_enc_h264_buffer_cleanup(struct cedrus_ctx *ctx,
+ 		cedrus_buffer->codec.enc;
+ 
+ 	dma_free_attrs(dev, h264_buffer->rec_size, h264_buffer->rec,
+-		       h264_buffer->rec_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++		       h264_buffer->rec_dma, CEDRUS_HW_BUF_ATTRS);
+ 
+ 	dma_free_attrs(dev, h264_buffer->subpix_size, h264_buffer->subpix,
+-		       h264_buffer->subpix_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++		       h264_buffer->subpix_dma, CEDRUS_HW_BUF_ATTRS);
+ }
+ 
+ /* Job */
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_h264.c b/drivers/staging/media/sunxi/cedrus/cedrus_h264.c
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_h264.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_h264.c
+@@ -151,12 +151,12 @@ static int cedrus_write_frame_list(struct cedrus_ctx *ctx,
+ 			field_size = field_size * 2;
+ 
+ 		output_buf->codec.h264.mv_col_buf_size = field_size * 2;
+-		/* Buffer is never accessed by CPU, so we can skip kernel mapping. */
++		/* Only the VE accesses this buffer: CEDRUS_HW_BUF_ATTRS. */
+ 		output_buf->codec.h264.mv_col_buf =
+ 			dma_alloc_attrs(dev->dev,
+ 					output_buf->codec.h264.mv_col_buf_size,
+ 					&output_buf->codec.h264.mv_col_buf_dma,
+-					GFP_KERNEL, DMA_ATTR_NO_KERNEL_MAPPING);
++					GFP_KERNEL, CEDRUS_HW_BUF_ATTRS);
+ 
+ 		if (!output_buf->codec.h264.mv_col_buf) {
+ 			output_buf->codec.h264.mv_col_buf_size = 0;
+@@ -545,10 +545,7 @@ static int cedrus_h264_start(struct cedrus_ctx *ctx)
+ 	unsigned int pic_info_size;
+ 	int ret;
+ 
+-	/*
+-	 * NOTE: All buffers allocated here are only used by HW, so we
+-	 * can add DMA_ATTR_NO_KERNEL_MAPPING flag when allocating them.
+-	 */
++	/* All buffers allocated here are only used by HW: CEDRUS_HW_BUF_ATTRS. */
+ 
+ 	/* Formula for picture buffer size is taken from CedarX source. */
+ 
+@@ -570,7 +567,7 @@ static int cedrus_h264_start(struct cedrus_ctx *ctx)
+ 	ctx->codec.h264.pic_info_buf =
+ 		dma_alloc_attrs(dev->dev, ctx->codec.h264.pic_info_buf_size,
+ 				&ctx->codec.h264.pic_info_buf_dma,
+-				GFP_KERNEL, DMA_ATTR_NO_KERNEL_MAPPING);
++				GFP_KERNEL, CEDRUS_HW_BUF_ATTRS);
+ 	if (!ctx->codec.h264.pic_info_buf)
+ 		return -ENOMEM;
+ 
+@@ -584,7 +581,7 @@ static int cedrus_h264_start(struct cedrus_ctx *ctx)
+ 	ctx->codec.h264.neighbor_info_buf =
+ 		dma_alloc_attrs(dev->dev, CEDRUS_NEIGHBOR_INFO_BUF_SIZE,
+ 				&ctx->codec.h264.neighbor_info_buf_dma,
+-				GFP_KERNEL, DMA_ATTR_NO_KERNEL_MAPPING);
++				GFP_KERNEL, CEDRUS_HW_BUF_ATTRS);
+ 	if (!ctx->codec.h264.neighbor_info_buf) {
+ 		ret = -ENOMEM;
+ 		goto err_pic_buf;
+@@ -602,7 +599,7 @@ static int cedrus_h264_start(struct cedrus_ctx *ctx)
+ 			dma_alloc_attrs(dev->dev,
+ 					ctx->codec.h264.deblk_buf_size,
+ 					&ctx->codec.h264.deblk_buf_dma,
+-					GFP_KERNEL, DMA_ATTR_NO_KERNEL_MAPPING);
++					GFP_KERNEL, CEDRUS_HW_BUF_ATTRS);
+ 		if (!ctx->codec.h264.deblk_buf) {
+ 			ret = -ENOMEM;
+ 			goto err_neighbor_buf;
+@@ -618,7 +615,7 @@ static int cedrus_h264_start(struct cedrus_ctx *ctx)
+ 			dma_alloc_attrs(dev->dev,
+ 					ctx->codec.h264.intra_pred_buf_size,
+ 					&ctx->codec.h264.intra_pred_buf_dma,
+-					GFP_KERNEL, DMA_ATTR_NO_KERNEL_MAPPING);
++					GFP_KERNEL, CEDRUS_HW_BUF_ATTRS);
+ 		if (!ctx->codec.h264.intra_pred_buf) {
+ 			ret = -ENOMEM;
+ 			goto err_deblk_buf;
+@@ -631,19 +628,19 @@ err_deblk_buf:
+ 	dma_free_attrs(dev->dev, ctx->codec.h264.deblk_buf_size,
+ 		       ctx->codec.h264.deblk_buf,
+ 		       ctx->codec.h264.deblk_buf_dma,
+-		       DMA_ATTR_NO_KERNEL_MAPPING);
++		       CEDRUS_HW_BUF_ATTRS);
+ 
+ err_neighbor_buf:
+ 	dma_free_attrs(dev->dev, CEDRUS_NEIGHBOR_INFO_BUF_SIZE,
+ 		       ctx->codec.h264.neighbor_info_buf,
+ 		       ctx->codec.h264.neighbor_info_buf_dma,
+-		       DMA_ATTR_NO_KERNEL_MAPPING);
++		       CEDRUS_HW_BUF_ATTRS);
+ 
+ err_pic_buf:
+ 	dma_free_attrs(dev->dev, ctx->codec.h264.pic_info_buf_size,
+ 		       ctx->codec.h264.pic_info_buf,
+ 		       ctx->codec.h264.pic_info_buf_dma,
+-		       DMA_ATTR_NO_KERNEL_MAPPING);
++		       CEDRUS_HW_BUF_ATTRS);
+ 	return ret;
+ }
+ 
+@@ -669,7 +666,7 @@ static void cedrus_h264_stop(struct cedrus_ctx *ctx)
+ 				       buf->codec.h264.mv_col_buf_size,
+ 				       buf->codec.h264.mv_col_buf,
+ 				       buf->codec.h264.mv_col_buf_dma,
+-				       DMA_ATTR_NO_KERNEL_MAPPING);
++				       CEDRUS_HW_BUF_ATTRS);
+ 
+ 			buf->codec.h264.mv_col_buf_size = 0;
+ 		}
+@@ -678,21 +675,21 @@ static void cedrus_h264_stop(struct cedrus_ctx *ctx)
+ 	dma_free_attrs(dev->dev, CEDRUS_NEIGHBOR_INFO_BUF_SIZE,
+ 		       ctx->codec.h264.neighbor_info_buf,
+ 		       ctx->codec.h264.neighbor_info_buf_dma,
+-		       DMA_ATTR_NO_KERNEL_MAPPING);
++		       CEDRUS_HW_BUF_ATTRS);
+ 	dma_free_attrs(dev->dev, ctx->codec.h264.pic_info_buf_size,
+ 		       ctx->codec.h264.pic_info_buf,
+ 		       ctx->codec.h264.pic_info_buf_dma,
+-		       DMA_ATTR_NO_KERNEL_MAPPING);
++		       CEDRUS_HW_BUF_ATTRS);
+ 	if (ctx->codec.h264.deblk_buf_size)
+ 		dma_free_attrs(dev->dev, ctx->codec.h264.deblk_buf_size,
+ 			       ctx->codec.h264.deblk_buf,
+ 			       ctx->codec.h264.deblk_buf_dma,
+-			       DMA_ATTR_NO_KERNEL_MAPPING);
++			       CEDRUS_HW_BUF_ATTRS);
+ 	if (ctx->codec.h264.intra_pred_buf_size)
+ 		dma_free_attrs(dev->dev, ctx->codec.h264.intra_pred_buf_size,
+ 			       ctx->codec.h264.intra_pred_buf,
+ 			       ctx->codec.h264.intra_pred_buf_dma,
+-			       DMA_ATTR_NO_KERNEL_MAPPING);
++			       CEDRUS_HW_BUF_ATTRS);
+ }
+ 
+ static void cedrus_h264_trigger(struct cedrus_ctx *ctx)
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_h265.c b/drivers/staging/media/sunxi/cedrus/cedrus_h265.c
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_h265.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_h265.c
+@@ -473,12 +473,12 @@ static int cedrus_h265_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
+ 			DIV_ROUND_UP(ctx->src_fmt.height, ctb_size_luma) *
+ 			CEDRUS_H265_MV_COL_BUF_UNIT_CTB_SIZE + SZ_1K;
+ 
+-		/* Buffer is never accessed by CPU, so we can skip kernel mapping. */
++		/* Only the VE accesses this buffer: CEDRUS_HW_BUF_ATTRS. */
+ 		cedrus_buf->codec.h265.mv_col_buf =
+ 			dma_alloc_attrs(dev->dev,
+ 					cedrus_buf->codec.h265.mv_col_buf_size,
+ 					&cedrus_buf->codec.h265.mv_col_buf_dma,
+-					GFP_KERNEL, DMA_ATTR_NO_KERNEL_MAPPING);
++					GFP_KERNEL, CEDRUS_HW_BUF_ATTRS);
+ 		if (!cedrus_buf->codec.h265.mv_col_buf) {
+ 			cedrus_buf->codec.h265.mv_col_buf_size = 0;
+ 			return -ENOMEM;
+@@ -836,11 +836,11 @@ static int cedrus_h265_start(struct cedrus_ctx *ctx)
+ {
+ 	struct cedrus_dev *dev = ctx->dev;
+ 
+-	/* Buffer is never accessed by CPU, so we can skip kernel mapping. */
++	/* Only the VE accesses this buffer: CEDRUS_HW_BUF_ATTRS. */
+ 	ctx->codec.h265.neighbor_info_buf =
+ 		dma_alloc_attrs(dev->dev, CEDRUS_H265_NEIGHBOR_INFO_BUF_SIZE,
+ 				&ctx->codec.h265.neighbor_info_buf_addr,
+-				GFP_KERNEL, DMA_ATTR_NO_KERNEL_MAPPING);
++				GFP_KERNEL, CEDRUS_HW_BUF_ATTRS);
+ 	if (!ctx->codec.h265.neighbor_info_buf)
+ 		return -ENOMEM;
+ 
+@@ -852,7 +852,7 @@ static int cedrus_h265_start(struct cedrus_ctx *ctx)
+ 		dma_free_attrs(dev->dev, CEDRUS_H265_NEIGHBOR_INFO_BUF_SIZE,
+ 			       ctx->codec.h265.neighbor_info_buf,
+ 			       ctx->codec.h265.neighbor_info_buf_addr,
+-			       DMA_ATTR_NO_KERNEL_MAPPING);
++			       CEDRUS_HW_BUF_ATTRS);
+ 		return -ENOMEM;
+ 	}
+ 
+@@ -881,7 +881,7 @@ static void cedrus_h265_stop(struct cedrus_ctx *ctx)
+ 				       buf->codec.h265.mv_col_buf_size,
+ 				       buf->codec.h265.mv_col_buf,
+ 				       buf->codec.h265.mv_col_buf_dma,
+-				       DMA_ATTR_NO_KERNEL_MAPPING);
++				       CEDRUS_HW_BUF_ATTRS);
+ 
+ 			buf->codec.h265.mv_col_buf_size = 0;
+ 		}
+@@ -890,7 +890,7 @@ static void cedrus_h265_stop(struct cedrus_ctx *ctx)
+ 	dma_free_attrs(dev->dev, CEDRUS_H265_NEIGHBOR_INFO_BUF_SIZE,
+ 		       ctx->codec.h265.neighbor_info_buf,
+ 		       ctx->codec.h265.neighbor_info_buf_addr,
+-		       DMA_ATTR_NO_KERNEL_MAPPING);
++		       CEDRUS_HW_BUF_ATTRS);
+ 	dma_free_coherent(dev->dev, CEDRUS_H265_ENTRY_POINTS_BUF_SIZE,
+ 			  ctx->codec.h265.entry_points_buf,
+ 			  ctx->codec.h265.entry_points_buf_addr);
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_video.c b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_video.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
+@@ -636,7 +636,7 @@ int cedrus_queue_init(void *priv, struct vb2_queue *src_vq,
+ 
+ 	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+ 	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
+-	src_vq->dma_attrs = DMA_ATTR_NO_KERNEL_MAPPING;
++	src_vq->dma_attrs = CEDRUS_HW_BUF_ATTRS;
+ 	src_vq->drv_priv = ctx;
+ 	src_vq->buf_struct_size = sizeof(struct cedrus_buffer);
+ 	src_vq->ops = &cedrus_qops;
+-- 
+Armbian
