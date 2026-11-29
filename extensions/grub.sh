@@ -327,13 +327,16 @@ configure_grub() {
 	# All images: 'loglevel=3'. The console shows critical kernel messages only, during
 	# boot and after it. Kernel info and warning messages must not mix into the
 	# login prompt or the first-run setup. 'dmesg' and the journal keep them.
-	# CLI images: NO 'quiet'. The systemd boot status stays visible.
-	# Desktop images with Plymouth: a clean splash from GRUB to the
-	# desktop. No messages and no cursor; Esc still shows the boot log.
+	# With Plymouth: 'quiet'. A clean screen from GRUB to the splash (the logo on
+	# desktops, the progress line on CLI images), then to the desktop or the
+	# first-run wizard. The initramfs and the systemd boot status print nothing;
+	# systemd still shows failures, and Esc shows the boot log.
+	# Desktop images also hide the cursor. CLI images keep it for the console.
 	# Without Plymouth (PLYMOUTH=no) the messages stay: else the screen is blank.
 	GRUB_CMDLINE_LINUX_DEFAULT+=" splash plymouth.ignore-serial-consoles"
-	if [[ "${BUILD_DESKTOP}" == "yes" && "${PLYMOUTH}" == "yes" ]]; then
-		GRUB_CMDLINE_LINUX_DEFAULT+=" quiet vt.global_cursor_default=0"
+	if [[ "${PLYMOUTH}" == "yes" ]]; then
+		GRUB_CMDLINE_LINUX_DEFAULT+=" quiet"
+		[[ "${BUILD_DESKTOP}" == "yes" ]] && GRUB_CMDLINE_LINUX_DEFAULT+=" vt.global_cursor_default=0"
 	fi
 	# After 'quiet': the kernel applies both in order, and 'quiet' sets
 	# CONFIG_CONSOLE_LOGLEVEL_QUIET. The console prints levels below 3:
