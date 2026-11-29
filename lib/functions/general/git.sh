@@ -294,6 +294,7 @@ function fetch_from_repo() {
 	fi
 
 	local changed=false
+	local expected_sha1_is_local=no # tag whose GIT_EXPECTED_SHA1 commit is already here: no ls-remote, no fetch
 
 	# get local hash; might fail
 	local local_hash
@@ -313,19 +314,32 @@ function fetch_from_repo() {
 				changed=true
 				;;
 			tag)
-				# One hit resolves both annotated and lightweight tags, and always yields a commit, so it is
-				# directly comparable to local_hash (which is 'git rev-parse @', also a commit). Comparing
-				# against the annotated tag's own sha1 could never match, and thus never cache-hit.
-				declare i
-				read -r remote_hash i <<< "$(git_ls_remote_tag_commit_sha1 "${ref_name}" "${remote_urls[@]}")"
-				# Fetch from the remote that has the tag first; the rest stay as backups.
-				if [[ -n "${i}" ]]; then
-					remote_urls=("${remote_urls[@]:i}" "${remote_urls[@]:0:i}")
-				fi
-				if [[ -z $local_hash || -z $remote_hash || "${local_hash}" != "${remote_hash}" ]]; then
-					changed=true
+				# The caller already resolved the tag to the commit it versioned the build with; if that commit is here,
+				# asking the remote again can't change what gets checked out (the check below forces that very commit
+				# anyway), and a slow remote stalls every build. Check out the expected commit, no fetch.
+				if [[ -n "${GIT_EXPECTED_SHA1:-}" ]] && git cat-file -e "${GIT_EXPECTED_SHA1}^{commit}" 2> /dev/null; then
+					remote_hash="(not queried; expected ${GIT_EXPECTED_SHA1} is local)"
+					if [[ "${local_hash}" == "${GIT_EXPECTED_SHA1}" ]]; then
+						display_alert "Git tag already checked out" "$dir tag:${ref_name} @ ${local_hash}" "cachehit"
+					else
+						changed=true
+					fi
+					expected_sha1_is_local=yes
 				else
-					display_alert "Git tag already checked out" "$dir tag:${ref_name} @ ${local_hash}" "cachehit"
+					# One hit resolves both annotated and lightweight tags, and always yields a commit, so it is
+					# directly comparable to local_hash (which is 'git rev-parse @', also a commit). Comparing
+					# against the annotated tag's own sha1 could never match, and thus never cache-hit.
+					declare i
+					read -r remote_hash i <<< "$(git_ls_remote_tag_commit_sha1 "${ref_name}" "${remote_urls[@]}")"
+					# Fetch from the remote that has the tag first; the rest stay as backups.
+					if [[ -n "${i}" ]]; then
+						remote_urls=("${remote_urls[@]:i}" "${remote_urls[@]:0:i}")
+					fi
+					if [[ -z $local_hash || -z $remote_hash || "${local_hash}" != "${remote_hash}" ]]; then
+						changed=true
+					else
+						display_alert "Git tag already checked out" "$dir tag:${ref_name} @ ${local_hash}" "cachehit"
+					fi
 				fi
 				;;
 			head)
@@ -366,6 +380,9 @@ function fetch_from_repo() {
 		if [[ "${ref_type}" == "commit" ]] && git cat-file -e "${ref_name}^{commit}" &> /dev/null; then
 			display_alert "Commit/sha1 already in local copy, skipping git fetch" "$dir ${ref_name}" "cachehit"
 			checkout_from="${ref_name}"
+		elif [[ "${expected_sha1_is_local}" == "yes" ]]; then
+			display_alert "Tag's expected commit already in local copy, skipping git fetch" "$dir tag:${ref_name} @ ${GIT_EXPECTED_SHA1}" "cachehit"
+			checkout_from="${GIT_EXPECTED_SHA1}"
 		else
 			# remote was updated, fetch and check out updates, but not tags; tags pull their respective commits too, making it a huge fetch.
 			display_alert "Fetching updates from remote repository" "$dir $ref_name"
