@@ -100,6 +100,14 @@ function post_config_uboot_target__mixtile_blade3_fancy_mainline_uboot_config() 
 	run_host_command_logged scripts/config --enable CONFIG_BZIP2
 	run_host_command_logged scripts/config --enable CONFIG_ZSTD
 
+	display_alert "u-boot for ${BOARD}/${BRANCH}" "u-boot: enable pwm support" "info" # for fan control
+	run_host_command_logged scripts/config --enable CONFIG_CMD_PWM
+
+	# pwm-fan is on pwm8 (PWM uclass index 0, single channel), 40000ns period, normal polarity; Linux's pwm-fan takes over later
+	display_alert "u-boot for ${BOARD}/${BRANCH}" "u-boot: enable preboot & slow down the fan in preboot" "info"
+	run_host_command_logged scripts/config --enable CONFIG_USE_PREBOOT
+	run_host_command_logged scripts/config --set-str CONFIG_PREBOOT "'pwm config 0 0 40000 5500; pwm enable 0 0'" # inner single quotes required: run_host_command_logged re-parses through bash -c, which would split at ;
+
 	display_alert "u-boot for ${BOARD}/${BRANCH}" "u-boot: enable gpio LED support" "info"
 	run_host_command_logged scripts/config --enable CONFIG_LED
 	run_host_command_logged scripts/config --enable CONFIG_LED_GPIO
