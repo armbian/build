@@ -63,6 +63,10 @@ compile_armbian-plymouth-theme() {
 	run_host_command_logged convert -size 1x1 "xc:#2a2a2a" \
 		"${tmp_dir}/${plymouth_theme_armbian_dir}"/usr/share/plymouth/themes/armbian-line/track.png
 
+	# Only failures from systemd on the console: no status lines around the splash.
+	run_host_command_logged install -Dm644 "${SRC}"/packages/plymouth-theme-armbian/systemd/armbian-plymouth.conf \
+		"${tmp_dir}/${plymouth_theme_armbian_dir}"/usr/lib/systemd/system.conf.d/armbian-plymouth.conf
+
 	run_host_command_logged install -Dm755 "${SRC}"/packages/plymouth-theme-armbian/initramfs-hook \
 		"${tmp_dir}/${plymouth_theme_armbian_dir}"/usr/share/initramfs-tools/hooks/armbian-plymouth-theme
 
