@@ -405,7 +405,8 @@ configure_grub() {
 		# Keep the length: change "echo" to "#   " before an initrd or devicetree line.
 		# The echo before the linux line becomes "clear", padded with spaces: it also
 		# removes "Booting `...'", which GRUB prints itself when it starts the entry.
-		awk 'NR > 1 {
+		# LC_ALL=C: length() and substr() count bytes, as the length check below.
+		LC_ALL=C awk 'NR > 1 {
 				if (prev ~ /^[ \t]*echo[ \t]/ && $0 ~ /^[ \t]*linux/) {
 					n = length(prev); match(prev, /^[ \t]*/)
 					line = substr(prev, 1, RLENGTH) "clear #"
