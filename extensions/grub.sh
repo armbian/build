@@ -402,8 +402,18 @@ configure_grub() {
 		tmp="$(mktemp "$cfg.quiet.XXXXXX")" || exit 0
 		trap 'rm -f "$tmp"' EXIT
 		# grub-mkconfig writes more to <cfg>.new after this script, at its own offset.
-		# Keep the length: change "echo" to "#   " before a linux, initrd or devicetree line.
-		awk 'NR > 1 { if (prev ~ /^[ \t]*echo[ \t]/ && $0 ~ /^[ \t]*(linux|initrd|devicetree)/) sub(/echo/, "#   ", prev); print prev }
+		# Keep the length: change "echo" to "#   " before an initrd or devicetree line.
+		# The echo before the linux line becomes "clear", padded with spaces: it also
+		# removes "Booting `...'", which GRUB prints itself when it starts the entry.
+		awk 'NR > 1 {
+				if (prev ~ /^[ \t]*echo[ \t]/ && $0 ~ /^[ \t]*linux/) {
+					n = length(prev); match(prev, /^[ \t]*/)
+					line = substr(prev, 1, RLENGTH) "clear #"
+					while (length(line) < n) line = line " "
+					prev = substr(line, 1, n)
+				} else if (prev ~ /^[ \t]*echo[ \t]/ && $0 ~ /^[ \t]*(initrd|devicetree)/) sub(/echo/, "#   ", prev)
+				print prev
+			}
 			{ prev = $0 }
 			END { if (NR) print prev }' "$cfg" > "$tmp"
 		[ "$(wc -c < "$tmp")" -eq "$(wc -c < "$cfg")" ] || exit 0
