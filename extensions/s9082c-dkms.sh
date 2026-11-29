@@ -12,7 +12,7 @@ function extension_finish_config__install_kernel_headers_for_s9082c_dkms() {
 
 function post_install_kernel_debs__install_s9082c_dkms_package() {
 
-	[[ "${INSTALL_HEADERS}" != "yes" ]] || [[ "${KERNEL_HAS_WORKING_HEADERS}" != "yes" ]] && return 0
+	[[ "${INSTALL_HEADERS}" != "yes" ]] || [[ "${KERNEL_HAS_WORKING_HEADERS}" != "yes" ]] || [[ "${KERNELSOURCE}" == "none" ]] && return 0
 
 	local s9082c_ver="1.0.0"
 	local s9082c_url="https://github.com/Neur-alx/s9082c-linux-driver/archive/refs/tags/v1.0.0.tar.gz"
