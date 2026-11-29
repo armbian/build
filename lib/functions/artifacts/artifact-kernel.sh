@@ -316,6 +316,11 @@ function obtain_stubble_git_sha1() {
 # Input: associative array GIT_INFO_KERNEL, with GIT_SOURCE and GIT_REF members
 function obtain_kernel_git_info_and_makefile() {
 	declare -i kernel_git_cache_ttl_seconds=3600 # by default
+	# A tag doesn't move (mainline tags never do), so asking the remote again every hour just costs time: a slow remote
+	# (github.com takes up to 15s+ for torvalds/linux) stalls every build. A re-tag is picked up after 7 days, or with KERNEL_GIT_CACHE_TTL=0.
+	if [[ "${GIT_INFO_KERNEL[GIT_REF]}" == tag:* ]]; then
+		kernel_git_cache_ttl_seconds=$((7 * 24 * 3600))
+	fi
 	if [[ "${KERNEL_GIT_CACHE_TTL}" != "" ]]; then
 		kernel_git_cache_ttl_seconds="${KERNEL_GIT_CACHE_TTL}"
 		display_alert "Setting kernel git cache TTL to" "${kernel_git_cache_ttl_seconds}" "info"
