@@ -1,0 +1,36 @@
+# @description Installs the SmartChip S9082C / S9082xs (02E7:9082) Wi-Fi driver as a DKMS module for Amlogic TV boxes. Fetches driver source from Neur-alx/s9082c-linux-driver and builds kernel module in chroot. Forces INSTALL_HEADERS=yes.
+
+function extension_finish_config__install_kernel_headers_for_s9082c_dkms() {
+
+	if [[ "${KERNEL_HAS_WORKING_HEADERS}" != "yes" ]]; then
+		display_alert "Kernel version has no working headers package" "skipping s9082c dkms for kernel v${KERNEL_MAJOR_MINOR}" "warn"
+		return 0
+	fi
+	declare -g INSTALL_HEADERS="yes"
+	display_alert "Forcing INSTALL_HEADERS=yes; for use with s9082c dkms" "${EXTENSION}" "debug"
+}
+
+function post_install_kernel_debs__install_s9082c_dkms_package() {
+
+	[[ "${INSTALL_HEADERS}" != "yes" ]] || [[ "${KERNEL_HAS_WORKING_HEADERS}" != "yes" ]] && return 0
+
+	local s9082c_ver="1.0.0"
+	local s9082c_url="https://github.com/Neur-alx/s9082c-linux-driver/archive/refs/tags/v1.0.0.tar.gz"
+	if [[ "${GITHUB_MIRROR}" == "ghproxy" ]]; then
+		local ghproxy_header="https://ghfast.top/"
+		s9082c_url="${ghproxy_header}${s9082c_url}"
+	fi
+
+	display_alert "Installing SmartChip S9082C DKMS Wi-Fi driver" "${EXTENSION}" "info"
+	declare -ag if_error_find_files_sdcard=("/var/lib/dkms/8189es*/*/build/*.log")
+	use_clean_environment="yes" chroot_sdcard_apt_get_install "dkms git bc"
+
+	use_clean_environment="yes" chroot_sdcard "mkdir -p /usr/src/8189es-${s9082c_ver}"
+	use_clean_environment="yes" chroot_sdcard "wget -qO- \"${s9082c_url}\" | tar -xz --strip-components=1 -C /usr/src/8189es-${s9082c_ver}"
+	use_clean_environment="yes" chroot_sdcard "dkms add -m 8189es -v ${s9082c_ver} || true"
+	use_clean_environment="yes" chroot_sdcard "dkms build -m 8189es -v ${s9082c_ver}"
+	use_clean_environment="yes" chroot_sdcard "dkms install -m 8189es -v ${s9082c_ver} --force"
+
+	# Install recommended modprobe options
+	use_clean_environment="yes" chroot_sdcard "cp /usr/src/8189es-${s9082c_ver}/8189es.conf /etc/modprobe.d/8189es.conf"
+}
