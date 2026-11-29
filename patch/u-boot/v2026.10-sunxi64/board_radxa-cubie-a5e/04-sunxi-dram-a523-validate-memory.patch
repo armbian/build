@@ -3,19 +3,22 @@ From: Juan Sanchez Fuentes <juanesf91@gmail.com>
 Date: Sat, 21 Nov 2026 19:10:00 -0300
 Subject: sunxi: dram: a523: validate memory before accepting DRAM timings
 
-Run a wide memory test after A523 DRAM training. Retry with the configured
+Run a hardened memory test after A523 DRAM training. The test checks address
+aliasing, uses 64-byte AXI bursts with an LFSR, checks write-to-read
+turnaround with walking bits, and checks byte masks. Cover the FIT load
+regions, the rank boundary and the top of DRAM. Retry with the configured
 alternative parameter sets when the memory check fails. Return rank-width
 training failure instead of panicking so the retry chain can continue.
 
 Signed-off-by: Juan Sanchez Fuentes <juanesf91@gmail.com>
 ---
- arch/arm/include/asm/arch-sunxi/dram_dw_helpers.h |  3 +-
- arch/arm/mach-sunxi/Kconfig                       | 78 +++++++++++++++++++++
- arch/arm/mach-sunxi/dram_dw_helpers.c             | 73 ++++++++++++++++++--
- arch/arm/mach-sunxi/dram_sun50i_h6.c              |  3 +-
- arch/arm/mach-sunxi/dram_sun50i_h616.c            |  3 +-
- arch/arm/mach-sunxi/dram_sun55i_a523.c            | 82 +++++++++++++++++++----
- 6 files changed, 221 insertions(+), 21 deletions(-)
+ arch/arm/include/asm/arch-sunxi/dram_dw_helpers.h |   3 +-
+ arch/arm/mach-sunxi/Kconfig                       |  78 ++++++++++++++
+ arch/arm/mach-sunxi/dram_dw_helpers.c             | 215 +++++++++++++++++++++-
+ arch/arm/mach-sunxi/dram_sun50i_h6.c              |   3 +-
+ arch/arm/mach-sunxi/dram_sun50i_h616.c            |   3 +-
+ arch/arm/mach-sunxi/dram_sun55i_a523.c            |  82 +++++++--
+ 6 files changed, 363 insertions(+), 21 deletions(-)
 
 diff --git a/arch/arm/include/asm/arch-sunxi/dram_dw_helpers.h b/arch/arm/include/asm/arch-sunxi/dram_dw_helpers.h
 index bc9e0d868c5..39fb7c3bdbd 100644
@@ -124,21 +127,25 @@ index f945d1c54f5..6ff7cbe1189 100644
  	prompt "DRAM PHY pin mapping selection"
  	default DRAM_SUNXI_PHY_ADDR_MAP_0
 diff --git a/arch/arm/mach-sunxi/dram_dw_helpers.c b/arch/arm/mach-sunxi/dram_dw_helpers.c
-index d2af2d57fde..e6856c0106b 100644
+index d2af2d57fde..52fca59c70c 100644
 --- a/arch/arm/mach-sunxi/dram_dw_helpers.c
 +++ b/arch/arm/mach-sunxi/dram_dw_helpers.c
-@@ -8,8 +8,9 @@
+@@ -7,9 +7,13 @@
+  */
  
  #include <init.h>
++#include <stdio.h>
  #include <asm/arch/dram_dw_helpers.h>
++#include <asm/barriers.h>
 +#include <asm/io.h>
++#include <linux/sizes.h>
  
 -void mctl_auto_detect_rank_width(const struct dram_para *para,
 +bool mctl_auto_detect_rank_width(const struct dram_para *para,
  				 struct dram_config *config)
  {
  	/* this is minimum size that it's supported */
-@@ -28,27 +29,27 @@ void mctl_auto_detect_rank_width(const struct dram_para *para,
+@@ -28,27 +32,27 @@ void mctl_auto_detect_rank_width(const struct dram_para *para,
  	config->bus_full_width = 1;
  	config->ranks = 2;
  	if (mctl_core_init(para, config))
@@ -171,65 +178,204 @@ index d2af2d57fde..e6856c0106b 100644
  }
  
  static void mctl_write_pattern(void)
-@@ -84,6 +85,66 @@ static bool mctl_check_pattern(ulong offset)
+@@ -84,6 +88,205 @@ static bool mctl_check_pattern(ulong offset)
  	return true;
  }
  
-+#define MCTL_TEST_WORDS 262144
-+#define MCTL_TEST_SITES 9
++#define MCTL_STRESS_WINDOW	SZ_256K
 +
-+static u32 mctl_test_value(ulong addr, u32 site, u32 pattern, u32 index)
++/*
++ * Maximal 32-bit LFSR: x^32 + x^22 + x^2 + x + 1.
++ * The feedback bit combines taps 31, 30, 10 and 0.
++ */
++static inline u32 mctl_lfsr32(u32 state)
 +{
-+	return pattern ^ (u32)(addr >> 16) ^ (site << 24) ^ index;
++	u32 bit = ((state >> 0) ^ (state >> 10) ^ (state >> 30) ^
++		  (state >> 31)) & 1U;
++
++	return (state >> 1) | (bit << 31);
++}
++
++static void mctl_lfsr_qwords(u32 *state, u64 *v0, u64 *v1)
++{
++	u32 lo = *state;
++	u32 hi = mctl_lfsr32(lo);
++
++	*v0 = ((u64)hi << 32) | lo;
++	*state = mctl_lfsr32(hi);
++
++	lo = *state;
++	hi = mctl_lfsr32(lo);
++	*v1 = ((u64)hi << 32) | lo;
++	*state = mctl_lfsr32(hi);
++}
++
++/* Four stp instructions form a 64-byte AXI burst, like an IDMA line fill. */
++static void mctl_burst_write(ulong addr, u64 v0, u64 v1, u64 v2, u64 v3)
++{
++	asm volatile("stp %0, %1, [%4, #0]\n\t"
++		     "stp %2, %3, [%4, #16]\n\t"
++		     "stp %1, %0, [%4, #32]\n\t"
++		     "stp %3, %2, [%4, #48]\n\t"
++		     :
++		     : "r"(v0), "r"(v1), "r"(v2), "r"(v3), "r"(addr)
++		     : "memory");
++}
++
++static bool mctl_burst_verify(ulong addr, u64 v0, u64 v1, u64 v2, u64 v3)
++{
++	u64 r0, r1, r2, r3, r4, r5, r6, r7;
++
++	asm volatile("ldp %0, %1, [%8, #0]\n\t"
++		     "ldp %2, %3, [%8, #16]\n\t"
++		     "ldp %4, %5, [%8, #32]\n\t"
++		     "ldp %6, %7, [%8, #48]\n\t"
++		     : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
++		       "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7)
++		     : "r"(addr)
++		     : "memory");
++
++	if (r0 != v0 || r1 != v1 || r2 != v2 || r3 != v3 ||
++	    r4 != v1 || r5 != v0 || r6 != v3 || r7 != v2) {
++		printf("DRAM burst fail @0x%lx: xor0=0x%016llx xor1=0x%016llx\n",
++		       (unsigned long)addr, (unsigned long long)(r0 ^ v0),
++		       (unsigned long long)(r1 ^ v1));
++		return false;
++	}
++
++	return true;
 +}
 +
 +/*
-+ * Check a wide spread of addresses with multiple patterns.
-+ *
-+ * The built-in check in mctl_calc_size() only tests one word at 3/4 of
-+ * the reported size. Address aliasing can make a wrong size pass that
-+ * test. Write every site before reading any site so aliasing changes a
-+ * value that is already in memory.
++ * Write a unique signature at every power-of-two boundary, then read all
++ * signatures. A broken row, bank or rank address bit overwrites another
++ * signature and makes the check fail.
 + */
++static bool mctl_test_aliasing(ulong base, ulong size)
++{
++	ulong offset;
++	u32 got;
++
++	writel(0x55aa00ffU, (void *)base);
++	for (offset = SZ_1M; offset < size; offset <<= 1)
++		writel((u32)offset ^ 0xa5a55a5aU, (void *)(base + offset));
++	writel((u32)(size - 64) ^ 0xa5a55a5aU, (void *)(base + size - 64));
++	dsb();
++
++	got = readl((void *)base);
++	if (got != 0x55aa00ffU) {
++		printf("DRAM alias fail at base: got 0x%08x\n", got);
++		return false;
++	}
++
++	for (offset = SZ_1M; offset < size; offset <<= 1) {
++		u32 want = (u32)offset ^ 0xa5a55a5aU;
++
++		got = readl((void *)(base + offset));
++		if (got != want) {
++			printf("DRAM alias fail off=0x%lx exp=0x%08x got=0x%08x\n",
++			       (unsigned long)offset, want, got);
++			return false;
++		}
++	}
++
++	got = readl((void *)(base + size - 64));
++	if (got != ((u32)(size - 64) ^ 0xa5a55a5aU)) {
++		printf("DRAM alias fail at end: got 0x%08x\n", got);
++		return false;
++	}
++
++	return true;
++}
++
++/*
++ * Exercise one window with burst writes, write-to-read turnaround, walking
++ * bits and byte writes. The SPL runs with D-cache off, so every access
++ * reaches DRAM.
++ */
++static bool mctl_test_region(ulong addr, u32 region)
++{
++	volatile u8 *p8 = (volatile u8 *)addr;
++	u32 seed = 0x9e3779b9U ^ (u32)(addr >> 12);
++	ulong p;
++	u32 i;
++	int bit;
++
++	for (p = addr; p < addr + MCTL_STRESS_WINDOW; p += 64) {
++		u32 s = seed;
++		u64 v0, v1;
++
++		mctl_lfsr_qwords(&s, &v0, &v1);
++		mctl_burst_write(p, v0, v1, ~v0, ~v1);
++	}
++	dsb();
++
++	for (p = addr; p < addr + MCTL_STRESS_WINDOW; p += 64) {
++		u32 s = seed;
++		u64 v0, v1;
++
++		mctl_lfsr_qwords(&s, &v0, &v1);
++		if (!mctl_burst_verify(p, v0, v1, ~v0, ~v1)) {
++			printf("DRAM stress fail in region %u\n", region);
++			return false;
++		}
++	}
++
++	for (bit = 0; bit < 64; bit++) {
++		u64 w = 1ULL << bit;
++		ulong target = addr + bit * 64;
++
++		mctl_burst_write(target, w, ~w, w << 1, ~(w << 1));
++		dsb();
++		if (!mctl_burst_verify(target, w, ~w, w << 1, ~(w << 1))) {
++			printf("DRAM walking-bit fail in region %u bit %d\n",
++			       region, bit);
++			return false;
++		}
++	}
++
++	for (i = 0; i < 256; i++)
++		p8[i] = (u8)(i ^ 0x5aU);
++	dsb();
++
++	for (i = 0; i < 256; i++) {
++		u8 want = (u8)(i ^ 0x5aU);
++
++		if (p8[i] != want) {
++			printf("DRAM byte-mask fail in region %u byte %u: "
++			       "exp=0x%02x got=0x%02x\n",
++			       region, i, want, p8[i]);
++			return false;
++		}
++	}
++
++	return true;
++}
++
 +bool mctl_mem_stress_test(ulong base, ulong size)
 +{
-+	static const u8 fractions[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
-+	static const u32 patterns[4] = {
-+		0xa5a5a5a5, 0x5a5a5a5a, 0x01234567, 0xfedcba98
++	static const ulong fit_offsets[3] = {
++		0x04000000, 0x08000000, 0x0a000000,
 +	};
-+	ulong addr[MCTL_TEST_SITES];
-+	u32 pattern, site, index;
++	ulong windows[6];
++	u32 count = 0;
++	u32 i;
 +
-+	if (size < 0x100000)
++	if (size < SZ_256M)
 +		return false;
 +
-+	for (site = 0; site < 8; site++)
-+		addr[site] = base + (size / 8) * fractions[site];
-+	addr[8] = base + size - MCTL_TEST_WORDS * 4;
++	if (!mctl_test_aliasing(base, size))
++		return false;
 +
-+	for (pattern = 0; pattern < ARRAY_SIZE(patterns); pattern++) {
-+		for (site = 0; site < MCTL_TEST_SITES; site++) {
-+			for (index = 0; index < MCTL_TEST_WORDS; index++) {
-+				u32 val = mctl_test_value(addr[site], site,
-+							  patterns[pattern],
-+							  index);
-+				writel(val, (void *)(addr[site] + index * 4));
-+			}
-+		}
++	windows[count++] = base + SZ_16M;
++	for (i = 0; i < ARRAY_SIZE(fit_offsets); i++)
++		windows[count++] = base + fit_offsets[i];
++	windows[count++] = base + size / 2 - SZ_128K;
++	windows[count++] = base + size - SZ_1M;
 +
-+		dsb();
-+
-+		for (site = 0; site < MCTL_TEST_SITES; site++) {
-+			for (index = 0; index < MCTL_TEST_WORDS; index++) {
-+				u32 want = mctl_test_value(addr[site], site,
-+							   patterns[pattern],
-+							   index);
-+				u32 got = readl((void *)(addr[site] + index * 4));
-+				if (got == want)
-+					continue;
-+				return false;
-+			}
-+		}
++	for (i = 0; i < count; i++) {
++		if (!mctl_test_region(windows[i], i))
++			return false;
 +	}
 +
 +	return true;
