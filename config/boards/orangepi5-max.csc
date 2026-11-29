@@ -61,9 +61,9 @@ function post_family_tweaks_bsp__orangepi5max_bluetooth() {
 	[[ "$BRANCH" != vendor* ]] && return 0
 	display_alert "$BOARD" "Installing ap6611s-bluetooth.service" "info"
 
-	# The vendor device tree binds hci_bcm to UART7 through serdev, so there is
+	# The vendor device tree binds hci_uart_bcm to UART7 through serdev, so there is
 	# no /dev/ttyS7 for the patchram loader. The service powers the chip up
-	# through rfkill and probes hci_bcm again, which loads the firmware.
+	# through rfkill and probes hci_uart_bcm again, which loads the firmware.
 	install -D -m 755 "$SRC/packages/bsp/orangepi5-max/orangepi5max-bluetooth-init" "$destination/usr/libexec/orangepi5max-bluetooth-init"
 	install -D -m 644 "$SRC/packages/bsp/orangepi5-max/ap6611s-bluetooth.service" "$destination/lib/systemd/system/ap6611s-bluetooth.service"
 	return 0
