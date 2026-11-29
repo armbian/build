@@ -30,14 +30,14 @@ function post_install_kernel_debs__install_s9082c_dkms_package() {
 	display_alert "Installing SmartChip S9082C DKMS Wi-Fi driver" "${EXTENSION}" "info"
 	use_clean_environment="yes" chroot_sdcard_apt_get_install "dkms git bc curl"
 
-	use_clean_environment="yes" chroot_sdcard "mkdir -p /usr/src/8189es-${s9082c_ver}"
-	use_clean_environment="yes" chroot_sdcard "curl -fsSL \"${s9082c_url}\" | tar -xz --strip-components=1 -C /usr/src/8189es-${s9082c_ver}"
-	use_clean_environment="yes" chroot_sdcard "dkms add -m 8189es -v ${s9082c_ver} || true"
+	use_clean_environment="yes" chroot_sdcard "mkdir -p /usr/src/s9082c-${s9082c_ver}"
+	use_clean_environment="yes" chroot_sdcard "curl -fsSL \"${s9082c_url}\" | tar -xz --strip-components=1 -C /usr/src/s9082c-${s9082c_ver}"
+	use_clean_environment="yes" chroot_sdcard "dkms add -m s9082c -v ${s9082c_ver} || true"
 
-	declare -ag if_error_find_files_sdcard=("/var/lib/dkms/8189es*/*/build/*.log")
-	use_clean_environment="yes" chroot_sdcard "dkms build -m 8189es -v ${s9082c_ver} -k ${target_kver}"
-	use_clean_environment="yes" chroot_sdcard "dkms install -m 8189es -v ${s9082c_ver} --force -k ${target_kver}"
+	declare -ag if_error_find_files_sdcard=("/var/lib/dkms/s9082c*/*/build/*.log")
+	use_clean_environment="yes" chroot_sdcard "dkms build -m s9082c -v ${s9082c_ver} -k ${target_kver}"
+	use_clean_environment="yes" chroot_sdcard "dkms install -m s9082c -v ${s9082c_ver} --force -k ${target_kver}"
 
 	# Install recommended modprobe options
-	use_clean_environment="yes" chroot_sdcard "cp /usr/src/8189es-${s9082c_ver}/8189es.conf /etc/modprobe.d/8189es.conf"
+	use_clean_environment="yes" chroot_sdcard "cp /usr/src/s9082c-${s9082c_ver}/s9082c.conf /etc/modprobe.d/s9082c.conf"
 }
