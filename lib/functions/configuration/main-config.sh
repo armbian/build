@@ -74,6 +74,11 @@ function do_main_configuration() {
 	# fake-hwclock 0.14 sets the clock backwards on load (Debian #1093227). No-op on other versions. Can be removed when all releases ship a fixed fake-hwclock.
 	enable_extension "fake-hwclock-load-fix"
 
+	# Kernel rebuilds only recompile what changed: patched files whose content is unchanged get their mtime back. Opt out with KERNEL_PRESERVE_MTIMES=no.
+	if [[ "${KERNEL_PRESERVE_MTIMES:-yes}" != "no" ]]; then
+		enable_extension "kernel-preserve-mtimes"
+	fi
+
 	# Network stack to use, default to network-manager; configuration can override this.
 	# Will be made read-only further down.
 	declare -g NETWORKING_STACK="${NETWORKING_STACK}"
