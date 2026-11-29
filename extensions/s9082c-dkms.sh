@@ -28,10 +28,10 @@ function post_install_kernel_debs__install_s9082c_dkms_package() {
 	fi
 
 	display_alert "Installing SmartChip S9082C DKMS Wi-Fi driver" "${EXTENSION}" "info"
-	use_clean_environment="yes" chroot_sdcard_apt_get_install "dkms git bc"
+	use_clean_environment="yes" chroot_sdcard_apt_get_install "dkms git bc curl"
 
 	use_clean_environment="yes" chroot_sdcard "mkdir -p /usr/src/8189es-${s9082c_ver}"
-	use_clean_environment="yes" chroot_sdcard "wget -qO- \"${s9082c_url}\" | tar -xz --strip-components=1 -C /usr/src/8189es-${s9082c_ver}"
+	use_clean_environment="yes" chroot_sdcard "curl -fsSL \"${s9082c_url}\" | tar -xz --strip-components=1 -C /usr/src/8189es-${s9082c_ver}"
 	use_clean_environment="yes" chroot_sdcard "dkms add -m 8189es -v ${s9082c_ver} || true"
 
 	declare -ag if_error_find_files_sdcard=("/var/lib/dkms/8189es*/*/build/*.log")
