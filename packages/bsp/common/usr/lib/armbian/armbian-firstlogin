@@ -944,22 +944,85 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		done
 	fi
 
+	# Another console takes the setup over: it reserved the next session. The reservation
+	# ends when its wizard holds the lock, else after 30 s.
+	firstlogin_reserved() {
+		local f=/run/armbian-firstrun-gui.takeover
+		[[ -f $f && "$(< $f)" != "$(tty)" && $(($(date +%s) - $(stat -c %Y $f))) -lt 30 ]]
+	}
+
+	# The text wizard runs on another console. While it asks, the setup can continue here:
+	# the other wizard ends. Else this console waits, and logs out when the setup is done.
+	# Returns when the other console left the setup unfinished.
+	firstlogin_elsewhere() {
+		local pid="" holder="" state="" reply i
+		# A takeover runs: its wizard starts in a moment.
+		for i in $(seq 1 30); do
+			firstlogin_reserved || break
+			sleep 1
+		done
+		[[ -f /run/armbian-firstrun-gui.text-pid ]] && read -r pid holder state < /run/armbian-firstrun-gui.text-pid
+		# During a takeover the reservation names the console.
+		[[ -z "${holder}" && -f /run/armbian-firstrun-gui.takeover ]] && holder=$(< /run/armbian-firstrun-gui.takeover)
+		[[ -z "${holder}" ]] && holder=$(< /run/armbian-firstlogin.lock)
+		# A console login starts with the automatic login line and old text: a clean screen.
+		[[ -z "${SSH_CONNECTION}" ]] && clear
+		echo -e "\nThe first-run setup runs on ${holder:-another console}."
+		if [[ "${state}" == asking ]]; then
+			read -r -p "Continue it here? [y/N] " reply
+			# The reservation keeps the other console from starting its wizard again first.
+			[[ "${reply}" == [yY]* ]] && tty > /run/armbian-firstrun-gui.takeover
+			if [[ "${reply}" == [yY]* ]] && kill "${pid}" 2> /dev/null; then
+				for i in $(seq 1 20); do
+					flock -n /run/armbian-firstlogin.lock true && return 0
+					sleep 0.5
+				done
+			fi
+		fi
+		echo "This console logs out when the setup is complete."
+		trap '' INT
+		while [[ -f /root/.not_logged_in_yet ]] && { firstlogin_reserved || ! flock -n /run/armbian-firstlogin.lock true; }; do
+			sleep 1
+		done
+		trap '_firstlogin_cleanup; exit' HUP INT TERM
+		if [[ ! -f /root/.not_logged_in_yet ]]; then
+			[[ -z "${SSH_CONNECTION}" ]] && kill -HUP "$PPID"
+			exit 0
+		fi
+	}
+
 	# The text wizard of armbian-firstrun-gui: the pages of the graphical wizard on this
 	# terminal. It writes the answers as presets and runs this script, which applies them.
-	# Without the wizard, or when it stops: the questions below. A preset with any
-	# credential keeps the questions below: the wizard would replace it. The wizard of
-	# the service on tty1 that ended without a setup (Ctrl-C) leaves the questions below.
-	if ! armbian_firstlogin_preset_unattended && [[ "${TERM:-dumb}" != dumb ]] &&
+	# One console at a time: the wizard holds the lock for its session. Without the
+	# wizard, or when it stops: the questions below. A preset with any credential keeps
+	# the questions below: the wizard would replace it. The wizard of the service on tty1
+	# that ended without a setup (Ctrl-C) leaves the questions below.
+	if [[ -z "${ARMBIAN_FIRSTLOGIN_LOCKED}" ]] && ! armbian_firstlogin_preset_unattended &&
+		[[ "${TERM:-dumb}" != dumb ]] &&
 		[[ -z "${PRESET_ROOT_PASSWORD}${PRESET_USER_NAME}${PRESET_USER_PASSWORD}" ]] &&
 		[[ ! -e /run/armbian-firstrun-gui.text-left ]] &&
 		command -v armbian-firstrun-gui > /dev/null &&
-		! grep -q 'armbian-firstrun-gui\.service' /proc/self/cgroup 2> /dev/null &&
-		flock -n /run/armbian-firstlogin.lock true; then
-		# SIGINT must not run the exit trap of this script: the questions below follow.
-		trap ':' INT
-		armbian-firstrun-gui --text
-		wizard_rc=$?
-		trap '_firstlogin_cleanup; exit' HUP INT TERM
+		! grep -q 'armbian-firstrun-gui\.service' /proc/self/cgroup 2> /dev/null; then
+		while :; do
+			if firstlogin_reserved || { [[ -f /run/armbian-firstrun-gui.text-pid ]] && ! flock -n /run/armbian-firstlogin.lock true; }; then
+				firstlogin_elsewhere
+			fi
+			# SIGINT must not run the exit trap of this script: the questions below follow.
+			trap ':' INT
+			armbian-firstrun-gui --text
+			wizard_rc=$?
+			trap '_firstlogin_cleanup; exit' HUP INT TERM
+			case ${wizard_rc} in
+				# 3: another console holds the setup. 4: another console took it over.
+				3) [[ -f /run/armbian-firstrun-gui.text-pid ]] && continue ;;
+				4)
+					echo -e "\nThe setup continues on another console."
+					firstlogin_elsewhere
+					continue
+					;;
+			esac
+			break
+		done
 		if [[ ${wizard_rc} == 0 && ! -f /root/.not_logged_in_yet ]]; then
 			# A desktop started: a console login ends. Else the login shows the motd.
 			# The setup links display-manager.service and starts it with --no-block: the
@@ -975,13 +1038,16 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		. /root/.not_logged_in_yet
 	fi
 
-	exec 9<> /run/armbian-firstlogin.lock || exit 1
-	if ! flock -n 9; then
-		holder=$(< /run/armbian-firstlogin.lock)
-		echo -e "\nFirst login setup is already running on ${holder:-another console}.\n"
-		exit 0
+	# The text wizard runs this script with its answers and holds the lock for it.
+	if [[ "${ARMBIAN_FIRSTLOGIN_LOCKED}" != 1 ]]; then
+		exec 9<> /run/armbian-firstlogin.lock || exit 1
+		# The setup runs on another console: wait for it. A console logs out when it is
+		# done. When the other console leaves it unfinished, the setup continues here.
+		until flock -n 9; do
+			firstlogin_elsewhere
+		done
+		tty > /run/armbian-firstlogin.lock
 	fi
-	tty > /run/armbian-firstlogin.lock
 	firstlogin_tty=$(< /run/armbian-firstlogin.lock)
 	# done elsewhere meanwhile: log a console out, keep an ssh shell
 	if [[ ! -f /root/.not_logged_in_yet ]]; then
