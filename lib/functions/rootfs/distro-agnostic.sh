@@ -459,6 +459,13 @@ function install_distribution_agnostic() {
 		fi
 	fi
 
+	# install armbian-firstrun-gui: the first-run setup. CLI images get its text wizard on the
+	# console, desktop images the graphical one. The -utils repository has it only for some
+	# releases and architectures.
+	if [[ "${PACKAGE_LIST_RM}" != *armbian-firstrun-gui* ]] && chroot "${SDCARD}" apt-cache show armbian-firstrun-gui &> /dev/null; then
+		chroot_sdcard_apt_get_install armbian-firstrun-gui
+	fi
+
 	# install armbian-plymouth-theme
 	if [[ $PLYMOUTH == yes ]]; then
 		install_artifact_deb_chroot "armbian-plymouth-theme"
