@@ -20,6 +20,7 @@
 # so power-loss or mid-run failure reruns firstlogin on next boot.
 FIRSTLOGIN_SUCCESS=0
 _firstlogin_cleanup() {
+	declare -F fl_apply_end > /dev/null && fl_apply_end
 	if [ "$FIRSTLOGIN_SUCCESS" = "1" ]; then
 		rm -f /root/.not_logged_in_yet
 		sync -f /root 2>/dev/null || sync
@@ -250,13 +251,13 @@ set_shell() {
 	if [[ "${#optionsAudits[@]}" -gt 1 ]]; then
 		while :; do
 			while [[ ! "${reply}" =~ ^(1|2)$ ]]; do
-				i=1
-				echo -e "\nChoose default system command shell:\n"
-				for o in "${optionsAudits[@]}"; do
-					echo "$i) $o"
-					((i++)) || true
-				done
 				if [[ -z $PRESET_USER_SHELL && $preset_unattended != 1 ]]; then
+					i=1
+					echo -e "\nChoose default system command shell:\n"
+					for o in "${optionsAudits[@]}"; do
+						echo "$i) $o"
+						((i++)) || true
+					done
 					read -r reply
 				else
 					reply=1
@@ -371,10 +372,311 @@ geolocate() {
 	return 1
 }
 
-set_timezone_and_locales() {
+# Dialog for a person at a terminal. Presets, the graphical wizard (TERM=dumb)
+# and other machine driven runs use the text prompts.
+fl_dialog_ok() {
+	[[ $preset_unattended != 1 && -t 0 && -t 1 && "${TERM:-dumb}" != dumb ]] || return 1
+	command -v dialog > /dev/null || return 1
+	local rows cols
+	read -r rows cols < <(stty size 2> /dev/null)
+	# a serial line has no size: assume 24x80
+	if [[ "${rows:-0}" == 0 || "${cols:-0}" == 0 ]]; then
+		stty rows 24 cols 80 2> /dev/null
+		rows=24 cols=80
+	fi
+	(( rows >= 20 && cols >= 70 ))
+}
 
-	# Grab this machine's public IP address
-	PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
+# True when a switch or a key turned the wireless off (rfkill hard block).
+wifi_hard_blocked() {
+	local _r
+	for _r in /sys/class/rfkill/rfkill*; do
+		[[ "$(cat "${_r}/type" 2> /dev/null)" == wlan && "$(cat "${_r}/hard" 2> /dev/null)" == 1 ]] && return 0
+	done
+	return 1
+}
+
+# Wireless networks as "signal|auth|ssid", strongest first, as armbian-firstrun-gui
+# reads them (src/wifi.rs): auth is open, psk or sae (WPA3 only). Hidden networks are left out.
+wifi_scan() {
+	local dev="$1" out n
+	ip link set "${dev}" up 2> /dev/null
+	for n in 1 2 3; do
+		out=$(iw dev "${dev}" scan 2> /dev/null)
+		[[ -n "${out}" ]] || out=$(iw dev "${dev}" scan dump 2> /dev/null)
+		[[ -n "${out}" ]] && break
+		sleep 2
+	done
+	awk '
+		function flush() {
+			if (ssid != "" && (!(ssid in best) || sig > best[ssid])) { best[ssid] = sig; au[ssid] = auth }
+		}
+		/^BSS / { flush(); ssid = ""; sig = 0; auth = "open"; next }
+		{ sub(/^[ \t]+(\* )?/, "") }
+		/^signal: / { sig = int(2 * ($2 + 100)); if (sig < 0) sig = 0; if (sig > 100) sig = 100 }
+		/^SSID: / { ssid = substr($0, 7) }
+		/^Authentication suites: / { auth = ($0 ~ /SAE/ && $0 !~ /PSK/) ? "sae" : "psk" }
+		(/^capability:.*Privacy/ || /^RSN:/ || /^WPA:/) && auth == "open" { auth = "psk" }
+		END { flush(); for (s in best) printf "%03d|%s|%s\n", best[s], au[s], s }
+	' <<< "${out}" | sort -r | sed -E 's/^0{1,2}//'
+}
+
+# Connect with netplan and wait for the link and the Internet connection.
+wifi_connect() {
+	local dev="$1" ssid="$2" auth="$3" pw="$4" _f="/etc/netplan/30-wifis-dhcp.yaml" i q
+	q="${ssid//\\/\\\\}"
+	q="${q//\"/\\\"}"
+	{
+		echo "# Created by Armbian firstlogin script"
+		echo "network:"
+		echo "  wifis:"
+		echo "    ${dev}:"
+		echo "      dhcp4: yes"
+		echo "      dhcp6: yes"
+		echo "      access-points:"
+		case "${auth}" in
+			open) echo "        \"${q}\": {}" ;;
+			sae) printf '        "%s":\n          auth:\n            key-management: sae\n            password: |-\n              %s\n' "${q}" "${pw}" ;;
+			*) printf '        "%s":\n          password: |-\n            %s\n' "${q}" "${pw}" ;;
+		esac
+	} > "${_f}.tmp" && atomic_write "${_f}.tmp" "${_f}" 600 || return 2
+	systemctl daemon-reload
+	netplan apply 2> /dev/null
+	for i in $(seq 1 15); do
+		iw dev "${dev}" link 2> /dev/null | grep -qF "SSID: ${ssid}" && break
+		sleep 2
+	done
+	for i in $(seq 1 10); do
+		PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
+		[[ -n "${PUBLIC_IP}" ]] && return 0
+		sleep 3
+	done
+	rm -f "${_f}"
+	netplan apply 2> /dev/null
+	return 1
+}
+
+# The Wi-Fi page of armbian-firstrun-gui as a dialog: networks, Scan, Skip for now.
+# Returns 0 when connected, 1 when skipped.
+connect_wireless_dialog() {
+	local dev="$1" nets items i sig auth ssid choice pw rc title="Connect to Wi-Fi"
+	FL_NET_STEP=1 FL_STEP=Network
+	while :; do
+		if wifi_hard_blocked; then
+			fl_dialog Network --title "${title}" --yes-label "Scan" --no-label "Skip for now" \
+				--yesno "Wireless is off: turn it on with the switch or key of the device." 8 64 || return 1
+			continue
+		fi
+		fl_dialog Network --title "${title}" --infobox "Scanning ..." 3 34
+		readarray -t nets < <(wifi_scan "${dev}")
+		if [[ ${#nets[@]} -eq 0 ]]; then
+			fl_dialog Network --title "${title}" --yes-label "Scan" --no-label "Skip for now" \
+				--yesno "No wireless networks found.\n\nTurn on the access point, then select Scan." 9 64 || return 1
+			continue
+		fi
+		items=()
+		for i in "${!nets[@]}"; do
+			IFS='|' read -r sig auth ssid <<< "${nets[$i]}"
+			items+=("$((i + 1))" "$(printf '%-36.36s %3s%%%s' "${ssid}" "${sig}" "$([[ ${auth} == open ]] && echo "  Open")")")
+		done
+		choice=$(fl_dialog Network --title "${title}" --ok-label "Choose" --extra-button --extra-label "Scan" \
+			--cancel-label "Skip for now" --help-button --help-label "Keyboard" \
+			--no-tags --menu "Choose a network and enter the password." 20 70 12 "${items[@]}" 3>&1 1>&2 2>&3)
+		rc=$?
+		[[ ${rc} == 3 ]] && continue
+		# the Wi-Fi password is typed with this keyboard
+		if [[ ${rc} == 2 ]]; then fl_keyboard_dialog; continue; fi
+		[[ ${rc} == 0 ]] || return 1
+		IFS='|' read -r sig auth ssid <<< "${nets[$((choice - 1))]}"
+		pw=""
+		if [[ "${auth}" != open ]]; then
+			pw=$(fl_dialog Network --title "${title}" --ok-label "Connect  ${QS_ARROW}" --cancel-label "Back" --insecure \
+				--passwordbox "Password for ${ssid}" 9 64 3>&1 1>&2 2>&3) || continue
+			[[ -n "${pw}" ]] || continue
+		fi
+		fl_dialog Network --title "${title}" --infobox "Connecting to ${ssid} ..." 3 60
+		wifi_connect "${dev}" "${ssid}" "${auth}" "${pw}"
+		case $? in
+			0) return 0 ;;
+			2) return 1 ;;
+		esac
+		fl_dialog Network --title "${title}" --msgbox "Cannot connect: wrong password, or the network is out of range." 7 68
+	done
+}
+
+# Where we are, for the bottom line of the screen: the steps of the setup, the
+# current one in brackets. Network only when the Wi-Fi page was shown.
+fl_hline() {
+	local cur="$1" st out="" steps=()
+	[[ ${FL_NET_STEP:-0} == 1 ]] && steps+=(Network)
+	steps+=(Account Password Confirm Setup Done)
+	for st in "${steps[@]}"; do
+		[[ -n "${out}" ]] && out+=" > "
+		if [[ "${st}" == "${cur}" ]]; then out+="[${st}]"; else out+="${st}"; fi
+	done
+	printf ' %s ' "${out}"
+}
+
+# dialog with the welcome on the top line and the steps on the bottom line, as
+# armbian-config shows its help: a box without lines at the bottom of the screen.
+fl_dialog() {
+	local step="$1" rows cols
+	shift
+	read -r rows cols < <(stty size < /dev/tty 2> /dev/null)
+	[[ ${rows:-0} -gt 0 && ${cols:-0} -gt 0 ]] || rows=24 cols=80
+	dialog --backtitle "${FL_BACK:-Armbian first login}" \
+		--begin $((rows - 3)) 0 --no-shadow --no-lines --infobox "$(fl_hline "${step}")" 3 "${cols}" \
+		--and-widget --lines "$@"
+}
+
+# Progress window: welcome text, the step and a bar. Lines go to dialog --gauge.
+fl_gauge() {
+	[[ -n "${FL_GAUGE_FD}" ]] || return 0
+	printf 'XXX\n%s\n%s\nXXX\n' "$1" "${FL_WELCOME}$2" >&"${FL_GAUGE_FD}"
+}
+
+# Run a command; meanwhile count the seconds and move the bar from $1 toward $2.
+fl_wait_step() {
+	local from="$1" to="$2" text="$3" pid n=0
+	shift 3
+	"$@" > /dev/null 2>&1 &
+	pid=$!
+	while kill -0 "${pid}" 2> /dev/null; do
+		fl_gauge $((from + (to - from) * n / (n + 8))) "${text} ... ${n} s"
+		sleep 1
+		n=$((n + 1))
+	done
+	wait "${pid}"
+	fl_gauge "${to}" "${text} ... done"
+}
+
+# Boot and network waits and the IP address, in a progress window. Same steps as
+# the text lines in the main part. Sets FL_IP.
+fl_welcome_dialog() {
+	local n
+	FL_IP=$(ip -4 addr show scope global | awk '/inet / {split($2, a, "/"); print a[1]}' | paste -sd, -)
+	# Booted and connected: everything is detected, go to the quick setup. It welcomes.
+	if [[ -n "${FL_IP}" && "$(systemctl is-system-running 2> /dev/null)" =~ ^(running|degraded)$ ]]; then
+		if systemctl is-enabled --quiet NetworkManager && ! systemctl is-enabled --quiet NetworkManager-wait-online; then
+			systemctl enable NetworkManager-wait-online > /dev/null 2>&1
+		fi
+		if systemctl is-enabled --quiet systemd-networkd && ! systemctl is-enabled --quiet systemd-networkd-wait-online; then
+			systemctl enable systemd-networkd-wait-online > /dev/null 2>&1
+		fi
+		return 0
+	fi
+	FL_WELCOME="Welcome to ${VENDOR}!\n\nDocumentation: ${VENDORDOCS}\nCommunity support: ${VENDORSUPPORT}\n\n"
+	exec {FL_GAUGE_FD}> >(fl_dialog Welcome --title "Welcome to ${VENDOR}" --colors --gauge "" 12 72 0)
+	fl_wait_step 0 35 "Waiting for system to finish booting" systemctl is-system-running --wait
+	if systemctl is-enabled --quiet NetworkManager && ! systemctl is-enabled --quiet NetworkManager-wait-online; then
+		systemctl enable NetworkManager-wait-online > /dev/null 2>&1
+		fl_wait_step 35 70 "Waiting for network startup" systemctl start NetworkManager-wait-online
+	fi
+	if systemctl is-enabled --quiet systemd-networkd && ! systemctl is-enabled --quiet systemd-networkd-wait-online; then
+		systemctl enable systemd-networkd-wait-online > /dev/null 2>&1
+		fl_wait_step 35 70 "Waiting for network startup" systemctl start systemd-networkd-wait-online
+	fi
+	FL_IP=""
+	for n in 0 1 2 3 4 5 6; do
+		FL_IP=$(ip -4 addr show scope global | awk '/inet / {split($2, a, "/"); print a[1]}' | paste -sd, -)
+		[[ -n "${FL_IP}" ]] && break
+		fl_gauge $((70 + n * 4)) "Looking for the IP address ... ${n} s"
+		sleep 1
+	done
+	fl_gauge 100 "IP address: ${FL_IP:-not found}"
+	sleep 1
+	exec {FL_GAUGE_FD}>&-
+	FL_GAUGE_FD=""
+	sleep 0.2
+	clear
+}
+
+# Setup progress for a person at a terminal: the output of the setup steps goes
+# to /run/armbian-firstlogin.log and drives a progress window. The milestones are
+# the lines that armbian-firstrun-gui reads for its progress bar.
+fl_apply_start() {
+	FL_LOG=/run/armbian-firstlogin.log
+	: > "${FL_LOG}" && chmod 600 "${FL_LOG}"
+	exec {FL_TTY_OUT}>&1
+	exec {FL_TTY_ERR}>&2
+	exec > >(fl_apply_gauge) 2>&1
+	FL_GAUGE_PID=$!
+	FL_APPLY=1
+}
+
+fl_apply_gauge() {
+	local line pct=5
+	{
+		printf 'XXX\n%d\n%s\nXXX\n' "${pct}" "Setting up ..."
+		while IFS= read -r line; do
+			printf '%s\n' "${line}" >> "${FL_LOG}"
+			line=$(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' <<< "${line}")
+			[[ -n "${line// /}" ]] || continue
+			case "${line}" in
+				*"Shell:"*) pct=40 ;;
+				*"has been created"*) pct=60 ;;
+				*"Generating locales"*) pct=80 ;;
+				*"Keyboard:"*) pct=85 ;;
+				*"Now starting desktop"*) pct=95 ;;
+				*) (( pct < 90 )) && pct=$((pct + 2)) ;;
+			esac
+			printf 'XXX\n%d\n%s\nXXX\n' "${pct}" "Setting up ...\n\n${line:0:68}"
+		done
+		printf 'XXX\n100\n%s\nXXX\n' "Setting up ... done"
+	} | fl_dialog Setup --title "Quick setup" --gauge "Setting up ..." 10 74 0 \
+		1>&"${FL_TTY_OUT}" 2>&"${FL_TTY_ERR}"
+}
+
+# End of the progress window: the result in a dialog. The EXIT trap calls it after an error.
+fl_apply_end() {
+	[[ ${FL_APPLY:-0} == 1 ]] || return 0
+	FL_APPLY=0
+	exec 1>&"${FL_TTY_OUT}" 2>&"${FL_TTY_ERR}"
+	wait "${FL_GAUGE_PID}" 2> /dev/null
+	local text
+	if [[ "${FIRSTLOGIN_SUCCESS}" == 1 ]]; then
+		text="Setup is complete.\n\n"
+		text+=$(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "${FL_LOG}" |
+			grep -E "has been created|Please use this account|Warning|Support status|selected ZSH|reboot" | sed 's/^ *//; s/$/\\n/' | tr -d '\n')
+		fl_dialog Done --title "Quick setup" --colors --ok-label "Finish" --msgbox "${text}" 13 76
+	else
+		text="Setup failed. It runs again at the next login.\n\nLast lines of ${FL_LOG}:\n\n"
+		text+=$(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "${FL_LOG}" | grep -v '^ *$' | tail -n 6 | sed 's/$/\\n/' | tr -d '\n')
+		fl_dialog Setup --title "Quick setup" --msgbox "${text}" 18 76
+	fi
+	clear
+}
+
+# Offer a wireless network when there is no Internet connection. Asks once:
+# the quick setup asks first, then set_timezone_and_locales does not ask again.
+# Laptops can start with the radio soft-blocked (rfkill): unblock it first.
+# A hard block (a switch or a key) stays.
+connect_wireless() {
+	[[ "${WIRELESS_OFFERED:-0}" == 1 ]] && return 0
+	WIRELESS_OFFERED=1
+	[[ -n "$PUBLIC_IP" ]] || PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
+	if [[ -z "$PUBLIC_IP" ]]; then
+		local _r _unblocked=0
+		for _r in /sys/class/rfkill/rfkill*; do
+			[[ "$(cat "${_r}/type" 2> /dev/null)" == wlan && "$(cat "${_r}/soft" 2> /dev/null)" == 1 ]] || continue
+			if echo 0 > "${_r}/soft" 2> /dev/null; then
+				fl_dialog_ok || echo "Wireless radio $(cat "${_r}/name") was blocked (rfkill): unblocked."
+				_unblocked=1
+			fi
+		done
+		# the driver needs a moment before it can scan
+		[[ ${_unblocked} == 1 ]] && sleep 2
+		# a person at a terminal gets the Wi-Fi page of the graphical wizard
+		if [[ -z "${PRESET_CONNECT_WIRELESS}" ]] && fl_dialog_ok; then
+			local _dev
+			_dev=$(LC_ALL=C iw dev 2> /dev/null | awk '$1 == "Interface" {print $2; exit}')
+			if [[ -n "${_dev}" ]]; then
+				connect_wireless_dialog "${_dev}"
+				clear
+				return 0
+			fi
+		fi
+	fi
 
 	# Check if we have wireless adaptor
 	WIFI_DEVICE=$(LC_ALL=C iw dev | awk '$1=="Interface"{print $2}' 2> /dev/null)
@@ -469,7 +771,7 @@ set_timezone_and_locales() {
 
 						# apply to netplan
 						systemctl daemon-reload
-						netplan apply --timeout 0 2>/dev/null
+						netplan apply 2>/dev/null
 
 						# wireless link probing
 						pinging=10
@@ -516,7 +818,7 @@ set_timezone_and_locales() {
 						if [[ ${broken} == 1 ]]; then
 							echo -e "\n\x1B[91mUnable to connect to Access Point\x1B[0m.\n"
 							rm -f /etc/netplan/30-wifis-dhcp.yaml
-							netplan apply --timeout 0 2>/dev/null
+							netplan apply 2>/dev/null
 							systemctl daemon-reload
 						fi
 
@@ -526,12 +828,23 @@ set_timezone_and_locales() {
 		fi
 	fi
 
+}
+
+set_timezone_and_locales() {
+
+	# Grab this machine's public IP address
+	PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
+
+	connect_wireless || return 1
+
 	# Grab IP once again if not found
 	sleep 3
 	[[ -z "$PUBLIC_IP" && -n "$WIFI_DEVICE" ]] && PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
 
-	# Geolocation. A failed lookup yields no usable values.
-	IFS='|' read -r TZDATA CCODE < <(geolocate)
+	# Geolocation. A failed lookup yields no usable values. Not needed when the
+	# time zone and the locale are preset (the quick setup looked them up).
+	TZDATA="" CCODE=""
+	[[ -n "${PRESET_TIMEZONE}" && -n "${PRESET_LOCALE}" ]] || IFS='|' read -r TZDATA CCODE < <(geolocate)
 	GEO_FAILED=0
 	[[ -z "${TZDATA}${CCODE}" ]] && GEO_FAILED=1
 
@@ -875,6 +1188,397 @@ ask_keyboard() {
 	PRESET_KEYBOARD_VARIANT="${variant}"
 }
 
+# Keyboard menu of the wizard (layouts and variants). Applies the choice now.
+# Returns 0 when the layout changed.
+fl_keyboard_dialog() {
+	local rules=/usr/share/X11/xkb/rules/base.lst current items layout variant
+	[[ -r "${rules}" ]] || return 1
+	current=$(. /etc/default/keyboard 2> /dev/null; echo "${XKBLAYOUT:-us}${XKBVARIANT:+:${XKBVARIANT}}")
+	readarray -t items < <(awk '
+		/^! layout/ { s = "l"; next } /^! variant/ { s = "v"; next } /^!/ { s = ""; next }
+		s == "l" && NF { t = $1; $1 = ""; sub(/^ +/, ""); print t; print $0 }
+		s == "v" && NF { t = $2; sub(/:$/, "", t); v = $1; $1 = ""; $2 = ""; sub(/^ +/, ""); print t ":" v; print $0 }' "${rules}")
+	layout=$(fl_dialog "${FL_STEP:-Account}" --title "Keyboard" --ok-label "Choose" --cancel-label "Back" \
+		--default-item "${current}" --menu "Choose your keyboard." 22 76 14 "${items[@]}" 3>&1 1>&2 2>&3) || return 1
+	[[ -n "${layout}" && "${layout}" != "${current}" ]] || return 1
+	variant=""
+	[[ "${layout}" == *:* ]] && variant="${layout#*:}" layout="${layout%%:*}"
+	PRESET_KEYBOARD_LAYOUT="${layout}"
+	PRESET_KEYBOARD_VARIANT="${variant}"
+	set_keyboard > /dev/null
+	keyboard_done=1
+	return 0
+}
+
+# Git account lookup for the quick setup, as in armbian-firstrun-gui (src/git.rs).
+# Public data only: the SSH keys, the display name and a public armbian-dotfiles
+# repository. Sets GIT_NAME, GIT_KEYS (count) and GIT_DOTFILES (0 or 1).
+# Returns 1 when the account does not exist, 2 when the server does not answer.
+git_account_lookup() {
+	local user="$1" host="$2" body code reached=0 found=0 url urls
+	GIT_NAME="" GIT_KEYS=0 GIT_DOTFILES=0
+	body=$(curl -fsL --max-time 10 "https://${host}/${user}.keys" 2> /dev/null) && reached=1 &&
+		GIT_KEYS=$(grep -cE '^(ssh-|ecdsa-|sk-)' <<< "${body}")
+	case "${host}" in
+		github.com) urls=("https://api.github.com/users/${user}") ;;
+		gitlab.com) urls=("https://${host}/api/v4/users?username=${user}") ;;
+		# Codeberg and other Gitea/Forgejo servers, else GitLab
+		*) urls=("https://${host}/api/v1/users/${user}" "https://${host}/api/v4/users?username=${user}") ;;
+	esac
+	for url in "${urls[@]}"; do
+		body=$(curl -sL --max-time 10 -w '\n%{http_code}' "${url}" 2> /dev/null) || continue
+		code=${body##*$'\n'} body=${body%$'\n'*}
+		[[ ${code} =~ ^[1-5] ]] && reached=1
+		[[ ${code} == 200 ]] || continue
+		# GitLab answers with a list, GitHub and Gitea/Forgejo with an object
+		GIT_NAME=$(jq -r 'if type == "array" then (.[0].name // empty) else (.full_name // .name // empty) end' <<< "${body}" 2> /dev/null)
+		jq -e 'if type == "array" then length > 0 else true end' <<< "${body}" > /dev/null 2>&1 && found=1
+		break
+	done
+	curl -sL --max-time 10 "https://${host}/${user}/armbian-dotfiles.git/info/refs?service=git-upload-pack" 2> /dev/null |
+		grep -q "service=git-upload-pack" && GIT_DOTFILES=1 && reached=1
+	[[ ${GIT_KEYS} -gt 0 || ${GIT_DOTFILES} == 1 ]] && found=1
+	[[ ${found} == 1 ]] && return 0
+	[[ ${reached} == 1 ]] && return 1
+	return 2
+}
+
+# Remove spaces at the start and at the end.
+trim() {
+	local v="$1"
+	v="${v#"${v%%[![:space:]]*}"}"
+	printf '%s' "${v%"${v##*[![:space:]]}"}"
+}
+
+# Service name for the messages, as armbian-firstrun-gui writes it.
+git_service_name() {
+	case "$1" in
+		github.com) echo GitHub ;;
+		gitlab.com) echo GitLab ;;
+		codeberg.org) echo Codeberg ;;
+		*) echo "$1" ;;
+	esac
+}
+
+# Parse "@user" or "@user@host" into QS_GIT_USER and QS_GIT_HOST. Returns 1 when invalid.
+git_account_parse() {
+	local login="${1#@}" host="github.com"
+	if [[ "${login}" == *@* ]]; then host="${login#*@}" login="${login%%@*}"; fi
+	host="${host#https://}" host="${host%%/*}"
+	[[ "${login}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "${host}" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || return 1
+	QS_GIT_USER="${login}" QS_GIT_HOST="${host}"
+}
+
+# Look up the account in QS_GIT_USER/QS_GIT_HOST, set the account defaults and QS_GIT_MSG.
+# Returns 0 when found.
+qs_git_lookup() {
+	local service rc
+	service=$(git_service_name "${QS_GIT_HOST}")
+	git_account_lookup "${QS_GIT_USER}" "${QS_GIT_HOST}"
+	rc=$?
+	case ${rc} in
+		0)
+			QS_GIT_MSG="${service} profile found: ${GIT_NAME:-${QS_GIT_USER}} ${QS_DOT} ${GIT_KEYS} SSH keys ${QS_DOT} $([[ ${GIT_DOTFILES} == 1 ]] && echo armbian-dotfiles || echo "no armbian-dotfiles")"
+			QS_LOCAL_USER=$(tr '[:upper:]' '[:lower:]' <<< "${QS_GIT_USER}" | tr -d -c 'a-z0-9_-')
+			[[ -n "${GIT_NAME}" ]] && QS_REALNAME="${GIT_NAME}"
+			QS_IMPORT_KEYS=0 QS_IMPORT_DOTFILES=0
+			[[ ${GIT_KEYS} -gt 0 ]] && QS_IMPORT_KEYS=1
+			[[ ${GIT_DOTFILES} == 1 ]] && QS_IMPORT_DOTFILES=1
+			;;
+		1) QS_GIT_MSG="No account ${QS_GIT_USER} on ${service}" ;;
+		*) QS_GIT_MSG="Could not reach ${QS_GIT_HOST}" ;;
+	esac
+	[[ ${rc} == 0 ]] || QS_GIT_HOST="" QS_GIT_USER=""
+	return ${rc}
+}
+
+# Error text for a local username, or nothing when it can be created.
+qs_username_error() {
+	local u="$1"
+	[[ -n "${u}" ]] || { echo "Enter a username."; return; }
+	[[ "${u}" =~ ^[a-zA-Z][a-zA-Z0-9_-]*$ ]] || { echo "A username starts with a letter and has letters, digits, _ and - only."; return; }
+	[[ -n "${QS_EXISTING}" ]] && return
+	id "${u,,}" > /dev/null 2>&1 && echo "Username ${u,,} already exists on the system."
+}
+
+# Arrow and dot of the wizard, ASCII when the locale is not UTF-8 (dialog draws them badly).
+qs_glyphs() {
+	if [[ "$(locale charmap 2> /dev/null)" == UTF-8 ]]; then QS_ARROW="→" QS_DOT="·"; else QS_ARROW="->" QS_DOT="-"; fi
+}
+
+# The Quick setup page of armbian-firstrun-gui as three short dialogs:
+# username, password, confirm password. The welcome is on the top line.
+qs_collect_dialog() {
+	local out rc msg h err="" user="${QS_EXISTING}" p1="" p2="" step=user
+	FL_STEP=Account
+	[[ -n "${QS_EXISTING}" ]] && step=pass QS_LOCAL_USER="${QS_EXISTING}"
+	while :; do
+		case "${step}" in
+			user)
+				msg="Username, or @username to import your GitHub profile."
+				[[ -n "${QS_GIT_MSG}" ]] && msg+="\n\n$([[ -n "${QS_GIT_HOST}" ]] && echo '\Z2' || echo '\Z1')${QS_GIT_MSG}\Zn"
+				[[ -n "${err}" ]] && msg+="\n\n\Z1${err}\Zn"
+				h=8
+				[[ -n "${QS_GIT_MSG}" ]] && h=$((h + 2))
+				[[ -n "${err}" ]] && h=$((h + 3))
+				out=$(fl_dialog Account --title "Quick setup" --colors --no-cancel \
+					--ok-label "Next  ${QS_ARROW}" --extra-button --extra-label "Customize" \
+					--inputbox "${msg}" "${h}" 70 "${user}" 3>&1 1>&2 2>&3)
+				rc=$?
+				[[ ${rc} == 0 || ${rc} == 3 ]] || continue
+				user=$(trim "${out}")
+				err=""
+				# a git account: look it up once per new text, then show the result
+				if [[ "${user}" == @* && "${user}" != "${QS_GIT_INPUT}" ]]; then
+					QS_GIT_INPUT="${user}" QS_GIT_MSG=""
+					if git_account_parse "${user}"; then
+						fl_dialog Account --title "Quick setup" --infobox "Looking up ${QS_GIT_USER} on $(git_service_name "${QS_GIT_HOST}") ..." 3 64
+						qs_git_lookup
+					else
+						QS_GIT_MSG="Write @user or @user@host."
+					fi
+					[[ ${rc} == 0 ]] && continue
+				elif [[ "${user}" != @* ]]; then
+					QS_GIT_INPUT="" QS_GIT_MSG="" QS_GIT_HOST="" QS_GIT_USER=""
+					QS_LOCAL_USER="${user}"
+				fi
+				if [[ ${rc} == 3 ]]; then
+					qs_customize_dialog
+					continue
+				fi
+				[[ "${user}" == @* && -z "${QS_GIT_HOST}" ]] && continue
+				err=$(qs_username_error "${QS_LOCAL_USER}")
+				[[ -n "${err}" ]] || step=pass
+				;;
+			pass)
+				msg="Password for root and ${QS_LOCAL_USER,,}."
+				h=8
+				[[ -n "${err}" ]] && msg+="\n\n\Z1${err}\Zn" && h=10
+				p1=$(fl_dialog Password --title "Quick setup" --colors --insecure \
+					--ok-label "Next  ${QS_ARROW}" --cancel-label "Back" --passwordbox "${msg}" "${h}" 70 3>&1 1>&2 2>&3)
+				rc=$?
+				err=""
+				if [[ ${rc} != 0 ]]; then
+					[[ -n "${QS_EXISTING}" ]] || step=user
+					continue
+				fi
+				if [[ -z "${p1}" ]]; then err="Enter a password."; continue; fi
+				step=confirm
+				;;
+			confirm)
+				p2=$(fl_dialog Confirm --title "Quick setup" --insecure \
+					--ok-label "Set up  ${QS_ARROW}" --cancel-label "Back" --passwordbox "Confirm password" 8 70 3>&1 1>&2 2>&3)
+				rc=$?
+				step=pass
+				[[ ${rc} == 0 ]] || continue
+				if [[ "${p1}" != "${p2}" ]]; then err="The passwords are not the same."; continue; fi
+				QS_USERNAME="${QS_LOCAL_USER,,}" QS_PASSWORD="${p1}"
+				[[ -n "${QS_REALNAME}" ]] || QS_REALNAME="${QS_USERNAME^}"
+				clear
+				return 0
+				;;
+		esac
+	done
+}
+
+# Customize: the optional settings of the wizard's Quick setup page.
+qs_customize_dialog() {
+	local back="${FL_BACK:-Armbian first login}" out rc name user tz loc shell err="" items=() sel
+	name="${QS_REALNAME:-${QS_LOCAL_USER^}}" user="${QS_LOCAL_USER}" tz="${QS_TZ}" loc="${QS_LOC}" shell="${QS_SHELL}"
+	while :; do
+		out=$(fl_dialog Account --title "Customize" --colors --ok-label "Done" --cancel-label "Back" \
+			--extra-button --extra-label "Keyboard" \
+			--mixedform "Optional settings. The location preselects the time zone and the language.${err:+\n\n\Z1${err}\Zn}" 15 76 5 \
+			"Full name"      1 1 "${name}"  1 18 50 128 0 \
+			"Local username" 2 1 "${user}"  2 18 50 64  "$([[ -n "${QS_EXISTING}" ]] && echo 2 || echo 0)" \
+			"Time zone"      3 1 "${tz}"    3 18 50 64  0 \
+			"Language"       4 1 "${loc}"   4 18 50 64  0 \
+			"Shell"          5 1 "${shell}" 5 18 50 8   "$(grep -q '/zsh$' /etc/shells && echo 0 || echo 2)" 3>&1 1>&2 2>&3)
+		rc=$?
+		if [[ ${rc} == 3 ]]; then
+			# keep what was typed, then the keyboard menu
+			{ IFS= read -r name; IFS= read -r user; IFS= read -r tz; IFS= read -r loc; IFS= read -r shell; } <<< "${out}"
+			fl_keyboard_dialog
+			continue
+		fi
+		[[ ${rc} == 0 ]] || return 0
+		{ IFS= read -r name; IFS= read -r user; IFS= read -r tz; IFS= read -r loc; IFS= read -r shell; } <<< "${out}"
+		name=$(trim "${name}") user=$(trim "${user}") tz=$(trim "${tz}") loc=$(trim "${loc}") shell=$(trim "${shell}")
+		[[ -n "${QS_EXISTING}" ]] && user="${QS_EXISTING}"
+		err=$(qs_username_error "${user}")
+		[[ -z "${err}" && -n "${tz}" && ! -f "/usr/share/zoneinfo/${tz}" ]] && err="Unknown time zone: ${tz}. Write Region/City, for example Europe/Ljubljana."
+		[[ -z "${err}" ]] && ! grep -q "^${loc} " /usr/share/i18n/SUPPORTED && err="Unknown language: ${loc}. For example en_US.UTF-8."
+		[[ -z "${err}" && ! "${shell}" =~ ^(bash|zsh)$ ]] && err="The shell is bash or zsh."
+		[[ -n "${err}" ]] && continue
+		QS_REALNAME="${name:-${user^}}" QS_LOCAL_USER="${user}" QS_TZ="${tz}" QS_LOC="${loc}" QS_SHELL="${shell}"
+		if [[ -n "${QS_GIT_HOST}" ]] && [[ ${GIT_KEYS} -gt 0 || ${GIT_DOTFILES} == 1 ]]; then
+			items=()
+			[[ ${GIT_KEYS} -gt 0 ]] && items+=(keys "$([[ ${GIT_KEYS} == 1 ]] && echo "Import 1 SSH key" || echo "Import ${GIT_KEYS} SSH keys")" "$([[ ${QS_IMPORT_KEYS} == 1 ]] && echo on || echo off)")
+			[[ ${GIT_DOTFILES} == 1 ]] && items+=(dotfiles "Apply armbian-dotfiles" "$([[ ${QS_IMPORT_DOTFILES} == 1 ]] && echo on || echo off)")
+			sel=$(fl_dialog Account --title "Customize" --ok-label "Done" --no-cancel --no-tags \
+				--checklist "From your $(git_service_name "${QS_GIT_HOST}") account:" 10 60 2 "${items[@]}" 3>&1 1>&2 2>&3)
+			QS_IMPORT_KEYS=0 QS_IMPORT_DOTFILES=0
+			[[ " ${sel} " == *" keys "* ]] && QS_IMPORT_KEYS=1
+			[[ " ${sel} " == *" dotfiles "* ]] && QS_IMPORT_DOTFILES=1
+		fi
+		return 0
+	done
+}
+
+# Text prompts, when the terminal cannot show dialogs.
+qs_collect_text() {
+	local input first answer options
+	echo -e "\n\e[1mQuick setup\x1B[0m\n"
+	if [[ -n "${QS_EXISTING}" ]]; then
+		QS_LOCAL_USER="${QS_EXISTING}"
+		echo -e "Existing user \e[0;92m${QS_EXISTING}\x1B[0m from a previous setup."
+	fi
+	while [[ -z "${QS_LOCAL_USER}" ]]; do
+		read -r -e -p "Username, or @username to import your GitHub profile (@user@host for GitLab, Codeberg, ...): " input
+		input=$(trim "${input}")
+		[[ -n "${input}" ]] || continue
+		if [[ "${input}" == @* ]]; then
+			if ! git_account_parse "${input}"; then echo -e "\x1B[91mError\x1B[0m: write @user or @user@host"; continue; fi
+			echo "Looking up ${QS_GIT_USER} on $(git_service_name "${QS_GIT_HOST}") ..."
+			if ! qs_git_lookup; then echo -e "\x1B[91m${QS_GIT_MSG}\x1B[0m"; continue; fi
+			echo -e "\e[0;92m${QS_GIT_MSG}\x1B[0m"
+			read -r -e -p "Local username: " -i "${QS_LOCAL_USER}" input
+			input=$(trim "${input}")
+		fi
+		answer=$(qs_username_error "${input}")
+		if [[ -n "${answer}" ]]; then echo -e "\x1B[91mError\x1B[0m: ${answer}"; continue; fi
+		QS_LOCAL_USER="${input}"
+	done
+	QS_USERNAME="${QS_LOCAL_USER,,}"
+	while :; do
+		read_password "Create root and ${QS_USERNAME}"
+		echo ""
+		first="${password}"
+		if [[ -z "${first}" ]]; then echo "Enter a password."; continue; fi
+		read_password "Repeat"
+		echo ""
+		[[ "${first}" == "${password}" ]] && break
+		echo -e "\e[0;31mThe passwords are not the same.\x1B[0m Try again."
+	done
+	QS_PASSWORD="${password}"
+	[[ -n "${QS_REALNAME}" ]] || QS_REALNAME="${QS_USERNAME^}"
+	while :; do
+		echo -e "\nFull name: \e[0;92m${QS_REALNAME}\x1B[0m"
+		echo -e "Shell:     \e[0;92m${QS_SHELL}\x1B[0m"
+		echo -e "Time zone: \e[0;92m${QS_TZ:-not set}\x1B[0m"
+		echo -e "Language:  \e[0;92m${QS_LOC}\x1B[0m"
+		[[ -n "${QS_GIT_HOST}" ]] && echo -e "Account:   \e[0;92m${QS_GIT_MSG}\x1B[0m"
+		read -r -p "Press Enter to set up, or c to customize: " answer
+		[[ "${answer}" =~ ^[cC] ]] || break
+		read -r -e -p "Full name: " -i "${QS_REALNAME}" answer
+		answer=$(trim "${answer}")
+		QS_REALNAME="${answer:-${QS_USERNAME^}}"
+		if grep -q '/zsh$' /etc/shells; then
+			read -r -e -p "Shell (bash or zsh): " -i "${QS_SHELL}" answer
+			[[ "${answer}" =~ ^(bash|zsh)$ ]] && QS_SHELL="${answer}"
+		fi
+		read -r -e -p "Time zone, ? to choose: " -i "${QS_TZ}" answer
+		[[ "${answer}" == "?" ]] && answer=$(tzselect | tail -1)
+		if [[ -n "${answer}" && -f "/usr/share/zoneinfo/${answer}" ]]; then QS_TZ="${answer}"; else echo "Unknown time zone: ${answer}"; fi
+		readarray -t options < <(find_locales "${CCODE}")
+		if [[ ${#options[@]} -gt 1 ]]; then
+			echo -e "\nLanguages for your location:"
+			PS3="Choose a language: "
+			select answer in "${options[@]}"; do [[ -n "${answer}" ]] && QS_LOC="${answer}" && break; done
+		fi
+		read -r -e -p "Language: " -i "${QS_LOC}" answer
+		if grep -q "^${answer} " /usr/share/i18n/SUPPORTED; then QS_LOC="${answer}"; else echo "Unknown language: ${answer}"; fi
+		if [[ -n "${QS_GIT_HOST}" && ${GIT_KEYS} -gt 0 ]]; then
+			read -r -p "Import ${GIT_KEYS} SSH keys? [Y/n] " answer
+			[[ "${answer}" =~ ^[nN] ]] && QS_IMPORT_KEYS=0 || QS_IMPORT_KEYS=1
+		fi
+		if [[ -n "${QS_GIT_HOST}" && ${GIT_DOTFILES} == 1 ]]; then
+			read -r -p "Apply armbian-dotfiles? [Y/n] " answer
+			[[ "${answer}" =~ ^[nN] ]] && QS_IMPORT_DOTFILES=0 || QS_IMPORT_DOTFILES=1
+		fi
+	done
+}
+
+# Quick setup for a person at a terminal: the pages and the order of
+# armbian-firstrun-gui, as dialogs or, else, as text prompts. The answers become
+# presets in /root/.not_logged_in_yet, as the wizard writes them, and the steps
+# below apply them unattended.
+quick_setup() {
+	local answer
+	QS_GIT_HOST="" QS_GIT_USER="" QS_GIT_INPUT="" QS_GIT_MSG="" QS_LOCAL_USER="" QS_REALNAME=""
+	QS_IMPORT_KEYS=0 QS_IMPORT_DOTFILES=0 GIT_KEYS=0 GIT_DOTFILES=0 GIT_NAME=""
+	qs_glyphs
+	FL_BACK="Welcome to ${VENDOR}!  ${QS_DOT}  ${VENDORDOCS}  ${QS_DOT}  ${VENDORSUPPORT}${FL_IP:+  ${QS_DOT}  IP ${FL_IP}}"
+	# Text prompts: the password must use the layout of the next console login,
+	# so the keyboard comes first. Dialogs: the keyboard is in Customize.
+	if ! fl_dialog_ok; then
+		ask_keyboard
+		set_keyboard || exit 1
+		keyboard_done=1
+	fi
+	connect_wireless || exit 1
+
+	QS_EXISTING=$(awk -F: '$3 >= 1000 && $1 != "nobody" {print $1; exit}' /etc/passwd)
+	# Defaults, as the wizard preselects them: the location, zsh when installed.
+	QS_SHELL=bash
+	grep -q '/zsh$' /etc/shells && QS_SHELL=zsh
+	if fl_dialog_ok; then
+		# in a box with a counting bar: the lookup retries when services are slow
+		local geo pid n=0
+		geo=$(mktemp)
+		geolocate > "${geo}" 2> /dev/null &
+		pid=$!
+		{
+			while kill -0 "${pid}" 2> /dev/null; do
+				printf 'XXX\n%d\n%s\nXXX\n' $((90 * n / (n + 6))) "Detecting location ... ${n} s"
+				sleep 1
+				n=$((n + 1))
+			done
+			printf 'XXX\n100\n%s\nXXX\n' "Detecting location ... done"
+			sleep 0.3
+		} | fl_dialog Account --title "Quick setup" --gauge "Detecting location ..." 8 60 0
+		wait "${pid}"
+		IFS='|' read -r TZDATA CCODE < "${geo}"
+		rm -f "${geo}"
+	else
+		IFS='|' read -r TZDATA CCODE < <(geolocate)
+	fi
+	QS_TZ="${TZDATA:-$(timedatectl show -p Timezone --value 2> /dev/null)}"
+	QS_LOC=""
+	[[ -n "${CCODE}" ]] && QS_LOC=$(find_locales "${CCODE}" | head -n 1)
+	[[ -n "${QS_LOC}" ]] || QS_LOC=$(sed -n 's/^LANG=//p' /etc/default/locale | tr -d '"')
+	QS_LOC="${QS_LOC:-C.UTF-8}"
+
+	if fl_dialog_ok; then
+		qs_collect_dialog
+		# Nothing outside the dialogs: the next steps write to a log and a progress window.
+		fl_apply_start
+	else
+		qs_collect_text
+	fi
+	if command -v cracklib-check > /dev/null 2>&1; then
+		answer=$(cracklib-check <<< "${QS_PASSWORD}" | awk -F': ' '{print $2}')
+		[[ "${answer}" == "OK" ]] || echo -e "\e[0;31mWarning:\x1B[0m Weak password, ${answer}!"
+	fi
+
+	# Presets for the steps below, written like the wizard writes them.
+	{
+		grep -v -E '^(PRESET_(ROOT_PASSWORD|USER_PASSWORD|USER_NAME|DEFAULT_REALNAME|USER_SHELL|TIMEZONE|LOCALE|USER_KEY|DOTFILES_URL|CONNECT_WIRELESS)|SET_LANG_BASED_ON_LOCATION)=' /root/.not_logged_in_yet
+		printf '%s=%q\n' PRESET_ROOT_PASSWORD "${QS_PASSWORD}" PRESET_USER_PASSWORD "${QS_PASSWORD}" \
+			PRESET_USER_NAME "${QS_USERNAME}" PRESET_DEFAULT_REALNAME "${QS_REALNAME}" PRESET_USER_SHELL "${QS_SHELL}" \
+			PRESET_TIMEZONE "${QS_TZ}" PRESET_LOCALE "${QS_LOC}" SET_LANG_BASED_ON_LOCATION y PRESET_CONNECT_WIRELESS n
+		if [[ -n "${QS_GIT_HOST}" && ${QS_IMPORT_KEYS} == 1 ]]; then
+			printf '%s=%q\n' PRESET_USER_KEY "https://${QS_GIT_HOST}/${QS_GIT_USER}.keys"
+		fi
+		if [[ -n "${QS_GIT_HOST}" && ${QS_IMPORT_DOTFILES} == 1 ]]; then
+			printf '%s=%q\n' PRESET_DOTFILES_URL "https://${QS_GIT_HOST}/${QS_GIT_USER}/armbian-dotfiles.git"
+		fi
+	} > /root/.not_logged_in_yet.tmp && atomic_write /root/.not_logged_in_yet.tmp /root/.not_logged_in_yet 600 || exit 1
+	. /root/.not_logged_in_yet
+	preset_unattended=1
+	echo ""
+}
+
 set_user_icon() {
     local U="$1"
     local ICON_SRC="/usr/share/armbian/armbian-user-icon.png"
@@ -1010,35 +1714,6 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		desktop_dm="cosmic-greeter"
 	fi
 
-	echo -e "\nWaiting for system to finish booting ..."
-	systemctl is-system-running --wait > /dev/null
-
-	# enable networkManager-wait-online.service
-	# When NM is used the NetworkManager-wait-online.service must be enabled so that network-online.target is not reached until
-	# NetworkManager has brought up all the interfaces. Service units that require the network to be up before starting rely
-	# on network-online.target working correctly otherwise they will likely fail on boot
-	# Same goes for systemd-networkd stack
-	# https://github.com/armbian/build/issues/7896
-	if
-		systemctl is-enabled --quiet NetworkManager &&
-		! systemctl is-enabled --quiet NetworkManager-wait-online
-	then
-		systemctl enable NetworkManager-wait-online
-		# @TODO: determine if there is any value in starting it now
-		echo "Waiting for network startup to complete..."
-		systemctl start NetworkManager-wait-online
-	fi
-
-	if
-		systemctl is-enabled --quiet systemd-networkd &&
-		! systemctl is-enabled --quiet systemd-networkd-wait-online
-	then
-		systemctl enable systemd-networkd-wait-online
-		# @TODO: determine if there is any value in starting it now
-		echo "Waiting for network startup to complete..."
-		systemctl start systemd-networkd-wait-online
-	fi
-
 	# Enable HiDPI support only if the framebuffer size is detectable
 	FB_VIRTUAL_SIZE="/sys/class/graphics/fb0/virtual_size"
 	HIDPI_THRESHOLD="1920"
@@ -1076,17 +1751,53 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		fi
 	fi
 
-	clear
-
 	# In case VENDORPRETTYNAME is defined, display that
 	[[ -n "${VENDORPRETTYNAME}" ]] && VENDOR="$VENDORPRETTYNAME"
-	echo -e "Welcome to \e[1m\e[97m${VENDOR}\x1B[0m! \n"
-	echo -e "Documentation: \e[1m\e[92m${VENDORDOCS}\x1B[0m | Community support: \e[1m\e[92m${VENDORSUPPORT}\x1B[0m\n"
 
-	echo "" # empty line
+	# A person at a terminal: a progress window. Else the text lines, which
+	# the graphical wizard reads for its progress bar.
+	if fl_dialog_ok; then
+		fl_welcome_dialog
+	else
+		echo -e "\nWaiting for system to finish booting ..."
+		systemctl is-system-running --wait > /dev/null
 
-	# Try to get the local IP address (script halts until IP was found or x retries were done)
-	get_local_ip_addr
+		# enable networkManager-wait-online.service
+		# When NM is used the NetworkManager-wait-online.service must be enabled so that network-online.target is not reached until
+		# NetworkManager has brought up all the interfaces. Service units that require the network to be up before starting rely
+		# on network-online.target working correctly otherwise they will likely fail on boot
+		# Same goes for systemd-networkd stack
+		# https://github.com/armbian/build/issues/7896
+		if
+			systemctl is-enabled --quiet NetworkManager &&
+			! systemctl is-enabled --quiet NetworkManager-wait-online
+		then
+			systemctl enable NetworkManager-wait-online
+			# @TODO: determine if there is any value in starting it now
+			echo "Waiting for network startup to complete..."
+			systemctl start NetworkManager-wait-online
+		fi
+
+		if
+			systemctl is-enabled --quiet systemd-networkd &&
+			! systemctl is-enabled --quiet systemd-networkd-wait-online
+		then
+			systemctl enable systemd-networkd-wait-online
+			# @TODO: determine if there is any value in starting it now
+			echo "Waiting for network startup to complete..."
+			systemctl start systemd-networkd-wait-online
+		fi
+
+		clear
+
+		echo -e "Welcome to \e[1m\e[97m${VENDOR}\x1B[0m! \n"
+		echo -e "Documentation: \e[1m\e[92m${VENDORDOCS}\x1B[0m | Community support: \e[1m\e[92m${VENDORSUPPORT}\x1B[0m\n"
+
+		echo "" # empty line
+
+		# Try to get the local IP address (script halts until IP was found or x retries were done)
+		get_local_ip_addr
+	fi
 
 	if systemctl is-active --quiet armbian-web-config.service; then
 		WEB_SSID="$(cat /etc/hostname)-armbiansetup"
@@ -1099,8 +1810,11 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 	# A password typed here must use the layout of the next console login:
 	# set the keymap first. With preset passwords (the graphical wizard), it
 	# comes after the locales, where the wizard expects the "Keyboard:" line.
+	# No presets: the quick setup asks, like the graphical wizard, and writes presets.
 	keyboard_done=0
-	if [[ -z "$PRESET_ROOT_PASSWORD" || -z "$PRESET_USER_PASSWORD" ]]; then
+	if [[ $preset_unattended != 1 ]]; then
+		quick_setup
+	elif [[ -z "$PRESET_ROOT_PASSWORD" || -z "$PRESET_USER_PASSWORD" ]]; then
 		ask_keyboard
 		set_keyboard || exit 1
 		keyboard_done=1
@@ -1249,6 +1963,8 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 	# remove the marker; subsequent failures (DM startup, etc.) should not
 	# force a full firstlogin rerun.
 	FIRSTLOGIN_SUCCESS=1
+	# a person at a terminal: the result in a dialog, then the desktop or the shell
+	fl_apply_end
 
 	# rpardini: hacks per-dm, very much legacy stuff that works by a miracle
 	if [[ "${desktop_dm}" == "lightdm" ]] && [ -n "$RealName" ]; then
