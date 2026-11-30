@@ -188,7 +188,9 @@ function config_pre_main() {
 		SELECTED_CONFIGURATION="cli_standard"
 	elif [[ $BUILD_MINIMAL == "yes" ]]; then
 		BUILD_DESKTOP=no
-		PLYMOUTH=no
+		# No Plymouth by default. PLYMOUTH=yes from the command line or the board file adds
+		# it: the theme package pulls in plymouth, which packages.additional has.
+		[[ -z $PLYMOUTH ]] && PLYMOUTH=no
 		SELECTED_CONFIGURATION="cli_minimal"
 	fi
 
