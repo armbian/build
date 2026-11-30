@@ -327,13 +327,16 @@ configure_grub() {
 	# All images: 'loglevel=3'. The console shows critical kernel messages only, during
 	# boot and after it. Kernel info and warning messages must not mix into the
 	# login prompt or the first-run setup. 'dmesg' and the journal keep them.
-	# CLI images: NO 'quiet'. The systemd boot status stays visible.
-	# Desktop images with Plymouth: a clean splash from GRUB to the
-	# desktop. No messages and no cursor; Esc still shows the boot log.
+	# With Plymouth: 'quiet'. A clean screen from GRUB to the splash (the logo on
+	# desktops, the progress line on CLI images), then to the desktop or the
+	# first-run wizard. The initramfs and the systemd boot status print nothing;
+	# systemd still shows failures, and Esc shows the boot log.
+	# Desktop images also hide the cursor. CLI images keep it for the console.
 	# Without Plymouth (PLYMOUTH=no) the messages stay: else the screen is blank.
 	GRUB_CMDLINE_LINUX_DEFAULT+=" splash plymouth.ignore-serial-consoles"
-	if [[ "${BUILD_DESKTOP}" == "yes" && "${PLYMOUTH}" == "yes" ]]; then
-		GRUB_CMDLINE_LINUX_DEFAULT+=" quiet vt.global_cursor_default=0"
+	if [[ "${PLYMOUTH}" == "yes" ]]; then
+		GRUB_CMDLINE_LINUX_DEFAULT+=" quiet"
+		[[ "${BUILD_DESKTOP}" == "yes" ]] && GRUB_CMDLINE_LINUX_DEFAULT+=" vt.global_cursor_default=0"
 	fi
 	# After 'quiet': the kernel applies both in order, and 'quiet' sets
 	# CONFIG_CONSOLE_LOGLEVEL_QUIET. The console prints levels below 3:
@@ -399,8 +402,19 @@ configure_grub() {
 		tmp="$(mktemp "$cfg.quiet.XXXXXX")" || exit 0
 		trap 'rm -f "$tmp"' EXIT
 		# grub-mkconfig writes more to <cfg>.new after this script, at its own offset.
-		# Keep the length: change "echo" to "#   " before a linux, initrd or devicetree line.
-		awk 'NR > 1 { if (prev ~ /^[ \t]*echo[ \t]/ && $0 ~ /^[ \t]*(linux|initrd|devicetree)/) sub(/echo/, "#   ", prev); print prev }
+		# Keep the length: change "echo" to "#   " before an initrd or devicetree line.
+		# The echo before the linux line becomes "clear", padded with spaces: it also
+		# removes "Booting `...'", which GRUB prints itself when it starts the entry.
+		# LC_ALL=C: length() and substr() count bytes, as the length check below.
+		LC_ALL=C awk 'NR > 1 {
+				if (prev ~ /^[ \t]*echo[ \t]/ && $0 ~ /^[ \t]*linux/) {
+					n = length(prev); match(prev, /^[ \t]*/)
+					line = substr(prev, 1, RLENGTH) "clear #"
+					while (length(line) < n) line = line " "
+					prev = substr(line, 1, n)
+				} else if (prev ~ /^[ \t]*echo[ \t]/ && $0 ~ /^[ \t]*(initrd|devicetree)/) sub(/echo/, "#   ", prev)
+				print prev
+			}
 			{ prev = $0 }
 			END { if (NR) print prev }' "$cfg" > "$tmp"
 		[ "$(wc -c < "$tmp")" -eq "$(wc -c < "$cfg")" ] || exit 0
