@@ -13,12 +13,12 @@ training failure instead of panicking so the retry chain can continue.
 Signed-off-by: Juan Sanchez Fuentes <juanesf91@gmail.com>
 ---
  arch/arm/include/asm/arch-sunxi/dram_dw_helpers.h |   3 +-
- arch/arm/mach-sunxi/Kconfig                       |  78 ++++++++++++++
- arch/arm/mach-sunxi/dram_dw_helpers.c             | 215 +++++++++++++++++++++-
+ arch/arm/mach-sunxi/Kconfig                       |  78 ++++++++
+ arch/arm/mach-sunxi/dram_dw_helpers.c             | 232 +++++++++++++++++++++-
  arch/arm/mach-sunxi/dram_sun50i_h6.c              |   3 +-
  arch/arm/mach-sunxi/dram_sun50i_h616.c            |   3 +-
- arch/arm/mach-sunxi/dram_sun55i_a523.c            |  82 +++++++--
- 6 files changed, 363 insertions(+), 21 deletions(-)
+ arch/arm/mach-sunxi/dram_sun55i_a523.c            |  82 ++++++--
+ 6 files changed, 380 insertions(+), 21 deletions(-)
 
 diff --git a/arch/arm/include/asm/arch-sunxi/dram_dw_helpers.h b/arch/arm/include/asm/arch-sunxi/dram_dw_helpers.h
 index bc9e0d868c5..39fb7c3bdbd 100644
@@ -127,7 +127,7 @@ index f945d1c54f5..6ff7cbe1189 100644
  	prompt "DRAM PHY pin mapping selection"
  	default DRAM_SUNXI_PHY_ADDR_MAP_0
 diff --git a/arch/arm/mach-sunxi/dram_dw_helpers.c b/arch/arm/mach-sunxi/dram_dw_helpers.c
-index d2af2d57fde..52fca59c70c 100644
+index d2af2d57fde..44212722d6a 100644
 --- a/arch/arm/mach-sunxi/dram_dw_helpers.c
 +++ b/arch/arm/mach-sunxi/dram_dw_helpers.c
 @@ -7,9 +7,13 @@
@@ -178,7 +178,7 @@ index d2af2d57fde..52fca59c70c 100644
  }
  
  static void mctl_write_pattern(void)
-@@ -84,6 +88,205 @@ static bool mctl_check_pattern(ulong offset)
+@@ -84,6 +88,222 @@ static bool mctl_check_pattern(ulong offset)
  	return true;
  }
  
@@ -296,24 +296,23 @@ index d2af2d57fde..52fca59c70c 100644
 +static bool mctl_test_region(ulong addr, u32 region)
 +{
 +	volatile u8 *p8 = (volatile u8 *)addr;
++	volatile u64 *p64 = (volatile u64 *)addr;
 +	u32 seed = 0x9e3779b9U ^ (u32)(addr >> 12);
 +	ulong p;
-+	u32 i;
++	u32 s = seed;
++	u32 base, i, j, lane, word;
++	u64 got, v0, v1, want;
++	u8 v;
 +	int bit;
 +
 +	for (p = addr; p < addr + MCTL_STRESS_WINDOW; p += 64) {
-+		u32 s = seed;
-+		u64 v0, v1;
-+
 +		mctl_lfsr_qwords(&s, &v0, &v1);
 +		mctl_burst_write(p, v0, v1, ~v0, ~v1);
 +	}
 +	dsb();
 +
++	s = seed;
 +	for (p = addr; p < addr + MCTL_STRESS_WINDOW; p += 64) {
-+		u32 s = seed;
-+		u64 v0, v1;
-+
 +		mctl_lfsr_qwords(&s, &v0, &v1);
 +		if (!mctl_burst_verify(p, v0, v1, ~v0, ~v1)) {
 +			printf("DRAM stress fail in region %u\n", region);
@@ -334,17 +333,35 @@ index d2af2d57fde..52fca59c70c 100644
 +		}
 +	}
 +
-+	for (i = 0; i < 256; i++)
-+		p8[i] = (u8)(i ^ 0x5aU);
-+	dsb();
-+
++	/*
++	 * Prime each word with byte writes, change one byte lane, then check
++	 * the complete word before moving to the next lane.
++	 */
 +	for (i = 0; i < 256; i++) {
-+		u8 want = (u8)(i ^ 0x5aU);
++		word = i >> 3;
++		lane = i & 7U;
++		base = word << 3;
++		want = 0;
 +
-+		if (p8[i] != want) {
++		for (j = 0; j < 8; j++) {
++			v = (u8)((base + j) ^ 0xa5U);
++			p8[base + j] = v;
++			want |= (u64)v << (j * 8);
++		}
++		dsb();
++
++		v = (u8)(i ^ 0x5aU);
++		p8[i] = v;
++		want &= ~(0xffULL << (lane * 8));
++		want |= (u64)v << (lane * 8);
++		dsb();
++
++		got = p64[word];
++		if (got != want) {
 +			printf("DRAM byte-mask fail in region %u byte %u: "
-+			       "exp=0x%02x got=0x%02x\n",
-+			       region, i, want, p8[i]);
++			       "exp=0x%016llx got=0x%016llx\n",
++			       region, i, (unsigned long long)want,
++			       (unsigned long long)got);
 +			return false;
 +		}
 +	}
