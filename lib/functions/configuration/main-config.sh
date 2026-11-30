@@ -64,6 +64,7 @@ function do_main_configuration() {
 
 	# Armbian config is central tool used in all builds. As its build externally, we have moved it to extension. Enable it here.
 	enable_extension "armbian-config"
+	enable_extension "armbian-firstrun-gui" # the first-run setup, from the Armbian repository
 
 	# Fix binman pkg_resources removal in setuptools >= 82. Can be removed when all U-Boot versions are >= v2025.10.
 	enable_extension "uboot-binman-fix-pkg-resources"
