@@ -24,15 +24,28 @@ MKFS_VERSION=$(LC_ALL=C mkfs --version 2>&1 | grep -Po 'util-linux\s+\K[0-9]+(\.
 # and script configuration
 . /usr/lib/armbian/armbian-common
 
-# The zram-config package is installed (also when held)
-zram_config_installed() {
-	[[ "$(dpkg-query -W -f='${db:Status-Status}' zram-config 2>/dev/null)" == "installed" ]]
+# A package is installed (also when held)
+pkg_installed() {
+	[[ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null)" == "installed" ]]
 }
 
-# Turn off the zram swap and free its devices. Fails if a device stays in use.
+zram_config_installed() { pkg_installed zram-config; }
+
+# The zram swap devices this service made. Other tools (zram-tools,
+# systemd-zram-generator) can have their own zram swap: stop leaves it alone.
+SWAP_STATE=/run/armbian-zram-config.swaps
+
+# Turn off the zram swap of this service and free its devices.
+# Fails if a device stays in use.
 deactivate_zram_swap() {
 	local dev failed=0
-	for dev in $(swapon --show=NAME --noheadings 2>/dev/null | grep '^/dev/zram'); do
+	if [[ ! -f "${SWAP_STATE}" ]]; then
+		# Swap from a version that kept no list: take all zram swap, if no other tool has some
+		pkg_installed zram-config || pkg_installed zram-tools || pkg_installed systemd-zram-generator && return 0
+		swapon --show=NAME --noheadings 2>/dev/null | grep '^/dev/zram' > "${SWAP_STATE}"
+	fi
+	while read -r dev; do
+		swapon --show=NAME --noheadings 2>/dev/null | grep -qx "${dev}" || continue
 		if ! swapoff "${dev}"; then
 			failed=1
 			continue
@@ -40,14 +53,13 @@ deactivate_zram_swap() {
 		# The device is busy for a moment after swapoff
 		udevadm settle 2>/dev/null
 		zramctl --reset "${dev}" || failed=1
-	done
+	done < "${SWAP_STATE}"
+	(( failed )) || rm -f "${SWAP_STATE}"
 	return ${failed}
 }
 
 # Stop also when disabled: a restart must not add a second swap.
-# Leave the swap of the zram-config package alone.
 if [[ "$1" == "stop" ]]; then
-	zram_config_installed && exit 0
 	deactivate_zram_swap
 	exit $?
 fi
@@ -143,7 +155,7 @@ activate_zram_swap() {
 		echo -n ${mem_per_zram_device} > /sys/block/${swap_device}/disksize
 		echo -n ${mem_limit_per_zram_device} > /sys/block/${swap_device}/mem_limit
 		mkswap /dev/${swap_device}
-		swapon -p ${SWAP_PRIORITY:=5} /dev/${swap_device}
+		swapon -p ${SWAP_PRIORITY:=5} /dev/${swap_device} && echo "/dev/${swap_device}" >> "${SWAP_STATE}"
 	done
 
 	# Swapping to HDDs is stupid so switch to settings made for flash memory and zram/zswap
