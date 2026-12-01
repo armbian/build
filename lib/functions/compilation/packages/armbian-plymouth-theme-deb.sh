@@ -16,23 +16,24 @@ compile_armbian-plymouth-theme() {
 	declare plymouth_theme_armbian_dir="armbian-plymouth-theme"
 	mkdir -p "${tmp_dir}/${plymouth_theme_armbian_dir}"
 
-	run_host_command_logged mkdir -p "${tmp_dir}/${plymouth_theme_armbian_dir}"/{DEBIAN,usr/share/plymouth/themes/armbian}
+	run_host_command_logged mkdir -p "${tmp_dir}/${plymouth_theme_armbian_dir}"/{DEBIAN,usr/share/plymouth/themes/armbian,usr/share/plymouth/themes/armbian-line}
 
 	cd "${tmp_dir}/${plymouth_theme_armbian_dir}" || exit_with_error "can't change directory"
 
-	# set up control file
+	# set up control file. fontconfig: the plymouth initramfs hook runs fc-cache; on Ubuntu
+	# nothing else pulls it into a minimal image.
 	cat <<- END > DEBIAN/control
 		Package: armbian-plymouth-theme
 		Version: ${artifact_version}
 		Architecture: all
 		Maintainer: $MAINTAINER <$MAINTAINERMAIL>
-		Depends: plymouth, plymouth-themes
+		Depends: plymouth, plymouth-themes, fontconfig
 		Section: universe/x11
 		Priority: optional
 		Description: boot animation, logger and I/O multiplexer - Armbian theme
 	END
 
-	run_host_command_logged cp "${SRC}"/packages/plymouth-theme-armbian/debian/{postinst,prerm,postrm} \
+	run_host_command_logged cp "${SRC}"/packages/plymouth-theme-armbian/debian/{postinst,prerm,postrm,triggers} \
 		"${tmp_dir}/${plymouth_theme_armbian_dir}"/DEBIAN/
 	chmod 755 "${tmp_dir}/${plymouth_theme_armbian_dir}"/DEBIAN/{postinst,prerm,postrm}
 
@@ -54,6 +55,18 @@ compile_armbian-plymouth-theme() {
 
 	run_host_command_logged cp "${SRC}"/packages/plymouth-theme-armbian/armbian.plymouth \
 		"${tmp_dir}/${plymouth_theme_armbian_dir}"/usr/share/plymouth/themes/armbian/
+
+	# CLI images: one progress line (armbian-line). The colors are 1x1 images.
+	run_host_command_logged cp "${SRC}"/packages/plymouth-theme-armbian/armbian-line/armbian-line.{plymouth,script} \
+		"${tmp_dir}/${plymouth_theme_armbian_dir}"/usr/share/plymouth/themes/armbian-line/
+	run_host_command_logged convert -size 1x1 "xc:#f26522" \
+		"${tmp_dir}/${plymouth_theme_armbian_dir}"/usr/share/plymouth/themes/armbian-line/fill.png
+	run_host_command_logged convert -size 1x1 "xc:#2a2a2a" \
+		"${tmp_dir}/${plymouth_theme_armbian_dir}"/usr/share/plymouth/themes/armbian-line/track.png
+
+	# Only failures from systemd on the console: no status lines around the splash.
+	run_host_command_logged install -Dm644 "${SRC}"/packages/plymouth-theme-armbian/systemd/armbian-plymouth.conf \
+		"${tmp_dir}/${plymouth_theme_armbian_dir}"/usr/lib/systemd/system.conf.d/armbian-plymouth.conf
 
 	run_host_command_logged install -Dm755 "${SRC}"/packages/plymouth-theme-armbian/initramfs-hook \
 		"${tmp_dir}/${plymouth_theme_armbian_dir}"/usr/share/initramfs-tools/hooks/armbian-plymouth-theme

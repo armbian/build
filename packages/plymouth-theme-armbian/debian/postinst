@@ -1,17 +1,66 @@
 #!/bin/sh -e
 
-if [ "x$1" = xconfigure ]; then
+# The theme follows the image: desktop images (a display manager) show the logo, CLI
+# images one progress line. The trigger runs it again when a desktop comes or goes.
+# A theme that the user selects stays: this script changes only its own last choice.
+state=/var/lib/armbian-plymouth-theme/theme
+
+current_theme() {
 	if which plymouth-set-default-theme >/dev/null 2>&1; then
-		# For Debian
-		plymouth-set-default-theme armbian
+		plymouth-set-default-theme 2>/dev/null || true
 	else
-		# For Ubuntu
-		update-alternatives \
-			--install /usr/share/plymouth/themes/default.plymouth default.plymouth \
-			/usr/share/plymouth/themes/armbian/armbian.plymouth 150
+		update-alternatives --query default.plymouth 2>/dev/null |
+			sed -n 's|^Value: .*/themes/\([^/]*\)/[^/]*$|\1|p'
+	fi
+}
+
+if [ "$1" = configure ] || [ "$1" = triggered ]; then
+	theme=armbian-line
+	for dm in /usr/bin/sddm /usr/sbin/lightdm /usr/sbin/gdm3 /usr/sbin/greetd \
+		/usr/lib/systemd/system/cosmic-greeter.service; do
+		[ -e "$dm" ] && theme=armbian
+	done
+
+	if ! which plymouth-set-default-theme >/dev/null 2>&1; then
+		# For Ubuntu: register both themes
+		for t in armbian armbian-line; do
+			update-alternatives --install /usr/share/plymouth/themes/default.plymouth default.plymouth \
+				/usr/share/plymouth/themes/$t/$t.plymouth 150
+		done
 	fi
 
-	if which update-initramfs >/dev/null 2>&1; then
-		update-initramfs -u
+	# Ours to change: a new install, the last choice of this script, or (an upgrade
+	# from a version without the state file) an Armbian theme.
+	current=$(current_theme)
+	manage=no
+	if [ "$1" = configure ] && [ -z "$2" ]; then
+		manage=yes
+	elif [ -f "$state" ]; then
+		[ "$current" = "$(cat "$state")" ] && manage=yes
+	else
+		case "$current" in armbian | armbian-line) manage=yes ;; esac
+	fi
+
+	changed=no
+	if [ "$manage" = yes ]; then
+		if [ "$current" != "$theme" ]; then
+			if which plymouth-set-default-theme >/dev/null 2>&1; then
+				# For Debian
+				plymouth-set-default-theme "$theme"
+			else
+				# For Ubuntu
+				update-alternatives --set default.plymouth /usr/share/plymouth/themes/$theme/$theme.plymouth
+			fi
+			changed=yes
+		fi
+		mkdir -p "${state%/*}"
+		echo "$theme" > "$state"
+	fi
+
+	# The initramfs holds the theme: new theme files (configure) or another theme.
+	if [ "$1" = configure ] || [ "$changed" = yes ]; then
+		if which update-initramfs >/dev/null 2>&1; then
+			update-initramfs -u
+		fi
 	fi
 fi

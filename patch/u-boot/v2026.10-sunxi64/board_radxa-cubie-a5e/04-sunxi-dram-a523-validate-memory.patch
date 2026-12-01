@@ -1,0 +1,554 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Juan Sanchez Fuentes <juanesf91@gmail.com>
+Date: Sat, 21 Nov 2026 19:10:00 -0300
+Subject: sunxi: dram: a523: validate memory before accepting DRAM timings
+
+Run a hardened memory test after A523 DRAM training. The test checks address
+aliasing, uses 64-byte AXI bursts with an LFSR, checks write-to-read
+turnaround with walking bits, and checks byte masks. Cover the FIT load
+regions, the rank boundary and the top of DRAM. Retry with the configured
+alternative parameter sets when the memory check fails. Return rank-width
+training failure instead of panicking so the retry chain can continue.
+
+Signed-off-by: Juan Sanchez Fuentes <juanesf91@gmail.com>
+---
+ arch/arm/include/asm/arch-sunxi/dram_dw_helpers.h |   3 +-
+ arch/arm/mach-sunxi/Kconfig                       |  78 ++++++++
+ arch/arm/mach-sunxi/dram_dw_helpers.c             | 232 +++++++++++++++++++++-
+ arch/arm/mach-sunxi/dram_sun50i_h6.c              |   3 +-
+ arch/arm/mach-sunxi/dram_sun50i_h616.c            |   3 +-
+ arch/arm/mach-sunxi/dram_sun55i_a523.c            |  82 ++++++--
+ 6 files changed, 380 insertions(+), 21 deletions(-)
+
+diff --git a/arch/arm/include/asm/arch-sunxi/dram_dw_helpers.h b/arch/arm/include/asm/arch-sunxi/dram_dw_helpers.h
+index bc9e0d868c5..39fb7c3bdbd 100644
+--- a/arch/arm/include/asm/arch-sunxi/dram_dw_helpers.h
++++ b/arch/arm/include/asm/arch-sunxi/dram_dw_helpers.h
+@@ -13,10 +13,11 @@
+ 
+ bool mctl_core_init(const struct dram_para *para,
+ 		    const struct dram_config *config);
+-void mctl_auto_detect_rank_width(const struct dram_para *para,
++bool mctl_auto_detect_rank_width(const struct dram_para *para,
+ 				 struct dram_config *config);
+ void mctl_auto_detect_dram_size(const struct dram_para *para,
+ 				struct dram_config *config);
+ unsigned long mctl_calc_size(const struct dram_config *config);
++bool mctl_mem_stress_test(ulong base, ulong size);
+ 
+ #endif
+diff --git a/arch/arm/mach-sunxi/Kconfig b/arch/arm/mach-sunxi/Kconfig
+index f945d1c54f5..6ff7cbe1189 100644
+--- a/arch/arm/mach-sunxi/Kconfig
++++ b/arch/arm/mach-sunxi/Kconfig
+@@ -228,6 +228,84 @@ config DRAM_SUNXI_TPR12_ALT
+ 	  Alternative TPR12 value, used together with TPR6_ALT, TPR10_ALT
+ 	  and TPR11_ALT.
+ 
++config DRAM_SUNXI_TPR_ORIG_PARAMETERS
++	bool "DRAM original TPR parameter set (second memory check retry)"
++	depends on MACH_SUN55I_A523 && DRAM_SUNXI_TPR_ALT_PARAMETERS
++	help
++	  Enable a second DRAM init fallback with the original board timings.
++	  sunxi_dram_init() retrains the DRAM with these values when both the
++	  primary and alternative parameter sets fail the memory check.
++
++config DRAM_SUNXI_TPR6_ORIG
++	hex "DRAM TPR6 parameter (original set)"
++	depends on DRAM_SUNXI_TPR_ORIG_PARAMETERS
++	default 0x0
++	help
++	  Original TPR6 value, used when the primary and alternative sets fail.
++
++config DRAM_SUNXI_TPR10_ORIG
++	hex "DRAM TPR10 parameter (original set)"
++	depends on DRAM_SUNXI_TPR_ORIG_PARAMETERS
++	default 0x0
++	help
++	  Original TPR10 value, used together with TPR6_ORIG, TPR11_ORIG
++	  and TPR12_ORIG.
++
++config DRAM_SUNXI_TPR11_ORIG
++	hex "DRAM TPR11 parameter (original set)"
++	depends on DRAM_SUNXI_TPR_ORIG_PARAMETERS
++	default 0x0
++	help
++	  Original TPR11 value, used together with TPR6_ORIG, TPR10_ORIG
++	  and TPR12_ORIG.
++
++config DRAM_SUNXI_TPR12_ORIG
++	hex "DRAM TPR12 parameter (original set)"
++	depends on DRAM_SUNXI_TPR_ORIG_PARAMETERS
++	default 0x0
++	help
++	  Original TPR12 value, used together with TPR6_ORIG, TPR10_ORIG
++	  and TPR11_ORIG.
++
++config DRAM_SUNXI_TPR_BOOT0_PARAMETERS
++	bool "DRAM boot0 TPR parameter set (third memory check retry)"
++	depends on MACH_SUN55I_A523 && DRAM_SUNXI_TPR_ALT_PARAMETERS
++	help
++	  Enable a third DRAM init fallback with timings used by vendor BOOT0.
++	  Some Cubie A5E v1.2 boards need these values. sunxi_dram_init()
++	  retrains the DRAM with these values when the earlier sets fail.
++
++config DRAM_SUNXI_TPR6_BOOT0
++	hex "DRAM TPR6 parameter (boot0 set)"
++	depends on DRAM_SUNXI_TPR_BOOT0_PARAMETERS
++	default 0x0
++	help
++	  Boot0 TPR6 value, used when the earlier parameter sets fail.
++
++config DRAM_SUNXI_TPR10_BOOT0
++	hex "DRAM TPR10 parameter (boot0 set)"
++	depends on DRAM_SUNXI_TPR_BOOT0_PARAMETERS
++	default 0x0
++	help
++	  Boot0 TPR10 value, used together with TPR6_BOOT0, TPR11_BOOT0
++	  and TPR12_BOOT0.
++
++config DRAM_SUNXI_TPR11_BOOT0
++	hex "DRAM TPR11 parameter (boot0 set)"
++	depends on DRAM_SUNXI_TPR_BOOT0_PARAMETERS
++	default 0x0
++	help
++	  Boot0 TPR11 value, used together with TPR6_BOOT0, TPR10_BOOT0
++	  and TPR12_BOOT0.
++
++config DRAM_SUNXI_TPR12_BOOT0
++	hex "DRAM TPR12 parameter (boot0 set)"
++	depends on DRAM_SUNXI_TPR_BOOT0_PARAMETERS
++	default 0x0
++	help
++	  Boot0 TPR12 value, used together with TPR6_BOOT0, TPR10_BOOT0
++	  and TPR11_BOOT0.
++
+ choice
+ 	prompt "DRAM PHY pin mapping selection"
+ 	default DRAM_SUNXI_PHY_ADDR_MAP_0
+diff --git a/arch/arm/mach-sunxi/dram_dw_helpers.c b/arch/arm/mach-sunxi/dram_dw_helpers.c
+index d2af2d57fde..44212722d6a 100644
+--- a/arch/arm/mach-sunxi/dram_dw_helpers.c
++++ b/arch/arm/mach-sunxi/dram_dw_helpers.c
+@@ -7,9 +7,13 @@
+  */
+ 
+ #include <init.h>
++#include <stdio.h>
+ #include <asm/arch/dram_dw_helpers.h>
++#include <asm/barriers.h>
++#include <asm/io.h>
++#include <linux/sizes.h>
+ 
+-void mctl_auto_detect_rank_width(const struct dram_para *para,
++bool mctl_auto_detect_rank_width(const struct dram_para *para,
+ 				 struct dram_config *config)
+ {
+ 	/* this is minimum size that it's supported */
+@@ -28,27 +32,27 @@ void mctl_auto_detect_rank_width(const struct dram_para *para,
+ 	config->bus_full_width = 1;
+ 	config->ranks = 2;
+ 	if (mctl_core_init(para, config))
+-		return;
++		return true;
+ 
+ 	debug("testing 32-bit width, rank = 1\n");
+ 	config->bus_full_width = 1;
+ 	config->ranks = 1;
+ 	if (mctl_core_init(para, config))
+-		return;
++		return true;
+ 
+ 	debug("testing 16-bit width, rank = 2\n");
+ 	config->bus_full_width = 0;
+ 	config->ranks = 2;
+ 	if (mctl_core_init(para, config))
+-		return;
++		return true;
+ 
+ 	debug("testing 16-bit width, rank = 1\n");
+ 	config->bus_full_width = 0;
+ 	config->ranks = 1;
+ 	if (mctl_core_init(para, config))
+-		return;
++		return true;
+ 
+-	panic("This DRAM setup is currently not supported.\n");
++	return false;
+ }
+ 
+ static void mctl_write_pattern(void)
+@@ -84,6 +88,222 @@ static bool mctl_check_pattern(ulong offset)
+ 	return true;
+ }
+ 
++#define MCTL_STRESS_WINDOW	SZ_256K
++
++/*
++ * Maximal 32-bit LFSR: x^32 + x^22 + x^2 + x + 1.
++ * The feedback bit combines taps 31, 30, 10 and 0.
++ */
++static inline u32 mctl_lfsr32(u32 state)
++{
++	u32 bit = ((state >> 0) ^ (state >> 10) ^ (state >> 30) ^
++		  (state >> 31)) & 1U;
++
++	return (state >> 1) | (bit << 31);
++}
++
++static void mctl_lfsr_qwords(u32 *state, u64 *v0, u64 *v1)
++{
++	u32 lo = *state;
++	u32 hi = mctl_lfsr32(lo);
++
++	*v0 = ((u64)hi << 32) | lo;
++	*state = mctl_lfsr32(hi);
++
++	lo = *state;
++	hi = mctl_lfsr32(lo);
++	*v1 = ((u64)hi << 32) | lo;
++	*state = mctl_lfsr32(hi);
++}
++
++/* Four stp instructions form a 64-byte AXI burst, like an IDMA line fill. */
++static void mctl_burst_write(ulong addr, u64 v0, u64 v1, u64 v2, u64 v3)
++{
++	asm volatile("stp %0, %1, [%4, #0]\n\t"
++		     "stp %2, %3, [%4, #16]\n\t"
++		     "stp %1, %0, [%4, #32]\n\t"
++		     "stp %3, %2, [%4, #48]\n\t"
++		     :
++		     : "r"(v0), "r"(v1), "r"(v2), "r"(v3), "r"(addr)
++		     : "memory");
++}
++
++static bool mctl_burst_verify(ulong addr, u64 v0, u64 v1, u64 v2, u64 v3)
++{
++	u64 r0, r1, r2, r3, r4, r5, r6, r7;
++
++	asm volatile("ldp %0, %1, [%8, #0]\n\t"
++		     "ldp %2, %3, [%8, #16]\n\t"
++		     "ldp %4, %5, [%8, #32]\n\t"
++		     "ldp %6, %7, [%8, #48]\n\t"
++		     : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
++		       "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7)
++		     : "r"(addr)
++		     : "memory");
++
++	if (r0 != v0 || r1 != v1 || r2 != v2 || r3 != v3 ||
++	    r4 != v1 || r5 != v0 || r6 != v3 || r7 != v2) {
++		printf("DRAM burst fail @0x%lx: xor0=0x%016llx xor1=0x%016llx\n",
++		       (unsigned long)addr, (unsigned long long)(r0 ^ v0),
++		       (unsigned long long)(r1 ^ v1));
++		return false;
++	}
++
++	return true;
++}
++
++/*
++ * Write a unique signature at every power-of-two boundary, then read all
++ * signatures. A broken row, bank or rank address bit overwrites another
++ * signature and makes the check fail.
++ */
++static bool mctl_test_aliasing(ulong base, ulong size)
++{
++	ulong offset;
++	u32 got;
++
++	writel(0x55aa00ffU, (void *)base);
++	for (offset = SZ_1M; offset < size; offset <<= 1)
++		writel((u32)offset ^ 0xa5a55a5aU, (void *)(base + offset));
++	writel((u32)(size - 64) ^ 0xa5a55a5aU, (void *)(base + size - 64));
++	dsb();
++
++	got = readl((void *)base);
++	if (got != 0x55aa00ffU) {
++		printf("DRAM alias fail at base: got 0x%08x\n", got);
++		return false;
++	}
++
++	for (offset = SZ_1M; offset < size; offset <<= 1) {
++		u32 want = (u32)offset ^ 0xa5a55a5aU;
++
++		got = readl((void *)(base + offset));
++		if (got != want) {
++			printf("DRAM alias fail off=0x%lx exp=0x%08x got=0x%08x\n",
++			       (unsigned long)offset, want, got);
++			return false;
++		}
++	}
++
++	got = readl((void *)(base + size - 64));
++	if (got != ((u32)(size - 64) ^ 0xa5a55a5aU)) {
++		printf("DRAM alias fail at end: got 0x%08x\n", got);
++		return false;
++	}
++
++	return true;
++}
++
++/*
++ * Exercise one window with burst writes, write-to-read turnaround, walking
++ * bits and byte writes. The SPL runs with D-cache off, so every access
++ * reaches DRAM.
++ */
++static bool mctl_test_region(ulong addr, u32 region)
++{
++	volatile u8 *p8 = (volatile u8 *)addr;
++	volatile u64 *p64 = (volatile u64 *)addr;
++	u32 seed = 0x9e3779b9U ^ (u32)(addr >> 12);
++	ulong p;
++	u32 s = seed;
++	u32 base, i, j, lane, word;
++	u64 got, v0, v1, want;
++	u8 v;
++	int bit;
++
++	for (p = addr; p < addr + MCTL_STRESS_WINDOW; p += 64) {
++		mctl_lfsr_qwords(&s, &v0, &v1);
++		mctl_burst_write(p, v0, v1, ~v0, ~v1);
++	}
++	dsb();
++
++	s = seed;
++	for (p = addr; p < addr + MCTL_STRESS_WINDOW; p += 64) {
++		mctl_lfsr_qwords(&s, &v0, &v1);
++		if (!mctl_burst_verify(p, v0, v1, ~v0, ~v1)) {
++			printf("DRAM stress fail in region %u\n", region);
++			return false;
++		}
++	}
++
++	for (bit = 0; bit < 64; bit++) {
++		u64 w = 1ULL << bit;
++		ulong target = addr + bit * 64;
++
++		mctl_burst_write(target, w, ~w, w << 1, ~(w << 1));
++		dsb();
++		if (!mctl_burst_verify(target, w, ~w, w << 1, ~(w << 1))) {
++			printf("DRAM walking-bit fail in region %u bit %d\n",
++			       region, bit);
++			return false;
++		}
++	}
++
++	/*
++	 * Prime each word with byte writes, change one byte lane, then check
++	 * the complete word before moving to the next lane.
++	 */
++	for (i = 0; i < 256; i++) {
++		word = i >> 3;
++		lane = i & 7U;
++		base = word << 3;
++		want = 0;
++
++		for (j = 0; j < 8; j++) {
++			v = (u8)((base + j) ^ 0xa5U);
++			p8[base + j] = v;
++			want |= (u64)v << (j * 8);
++		}
++		dsb();
++
++		v = (u8)(i ^ 0x5aU);
++		p8[i] = v;
++		want &= ~(0xffULL << (lane * 8));
++		want |= (u64)v << (lane * 8);
++		dsb();
++
++		got = p64[word];
++		if (got != want) {
++			printf("DRAM byte-mask fail in region %u byte %u: "
++			       "exp=0x%016llx got=0x%016llx\n",
++			       region, i, (unsigned long long)want,
++			       (unsigned long long)got);
++			return false;
++		}
++	}
++
++	return true;
++}
++
++bool mctl_mem_stress_test(ulong base, ulong size)
++{
++	static const ulong fit_offsets[3] = {
++		0x04000000, 0x08000000, 0x0a000000,
++	};
++	ulong windows[6];
++	u32 count = 0;
++	u32 i;
++
++	if (size < SZ_256M)
++		return false;
++
++	if (!mctl_test_aliasing(base, size))
++		return false;
++
++	windows[count++] = base + SZ_16M;
++	for (i = 0; i < ARRAY_SIZE(fit_offsets); i++)
++		windows[count++] = base + fit_offsets[i];
++	windows[count++] = base + size / 2 - SZ_128K;
++	windows[count++] = base + size - SZ_1M;
++
++	for (i = 0; i < count; i++) {
++		if (!mctl_test_region(windows[i], i))
++			return false;
++	}
++
++	return true;
++}
++
+ void mctl_auto_detect_dram_size(const struct dram_para *para,
+ 				struct dram_config *config)
+ {
+diff --git a/arch/arm/mach-sunxi/dram_sun50i_h6.c b/arch/arm/mach-sunxi/dram_sun50i_h6.c
+index ea26e6dd327..bcd56a8b48e 100644
+--- a/arch/arm/mach-sunxi/dram_sun50i_h6.c
++++ b/arch/arm/mach-sunxi/dram_sun50i_h6.c
+@@ -607,7 +607,8 @@ unsigned long sunxi_dram_init(void)
+ 	setbits_le32(prcm + CCU_PRCM_RES_CAL_CTRL, BIT(8));
+ 	clrbits_le32(prcm + CCU_PRCM_OHMS240, 0x3f);
+ 
+-	mctl_auto_detect_rank_width(&para, &config);
++	if (!mctl_auto_detect_rank_width(&para, &config))
++		panic("This DRAM setup is currently not supported.\n");
+ 	mctl_auto_detect_dram_size(&para, &config);
+ 
+ 	mctl_core_init(&para, &config);
+diff --git a/arch/arm/mach-sunxi/dram_sun50i_h616.c b/arch/arm/mach-sunxi/dram_sun50i_h616.c
+index 42a0550e015..7a99cd8a500 100644
+--- a/arch/arm/mach-sunxi/dram_sun50i_h616.c
++++ b/arch/arm/mach-sunxi/dram_sun50i_h616.c
+@@ -1349,7 +1349,8 @@ unsigned long sunxi_dram_init(void)
+ 	setbits_le32(prcm + CCU_PRCM_RES_CAL_CTRL, BIT(8));
+ 	clrbits_le32(prcm + CCU_PRCM_OHMS240, 0x3f);
+ 
+-	mctl_auto_detect_rank_width(&para, &config);
++	if (!mctl_auto_detect_rank_width(&para, &config))
++		panic("This DRAM setup is currently not supported.\n");
+ 	mctl_auto_detect_dram_size(&para, &config);
+ 
+ 	mctl_core_init(&para, &config);
+diff --git a/arch/arm/mach-sunxi/dram_sun55i_a523.c b/arch/arm/mach-sunxi/dram_sun55i_a523.c
+index 0c6b4b73f2f..73e4fab291c 100644
+--- a/arch/arm/mach-sunxi/dram_sun55i_a523.c
++++ b/arch/arm/mach-sunxi/dram_sun55i_a523.c
+@@ -1494,7 +1494,8 @@ static unsigned long dram_init_with_para(const struct dram_para *para,
+ 	setbits_le32(0x03000160, BIT(8));
+ 	clrbits_le32(0x03000168, 0x3f);
+ 
+-	mctl_auto_detect_rank_width(para, &config);
++	if (!mctl_auto_detect_rank_width(para, &config))
++		return 0;
+ 	mctl_auto_detect_dram_size(para, &config);
+ 
+ 	config.clk = CONFIG_DRAM_CLK;
+@@ -1508,25 +1509,53 @@ static unsigned long dram_init_with_para(const struct dram_para *para,
+ 	return mctl_calc_size(&config);
+ }
+ 
++static unsigned long dram_init_and_test(const struct dram_para *para,
++					u32 tpr11, u32 tpr12)
++{
++	unsigned long size;
++
++	printf("DRAM train type=%u clk=%u ODT=0x%08x TPR6=0x%08x TPR10=0x%08x TPR11=0x%08x TPR12=0x%08x TPR14=0x%08x\n",
++	       para->type, CONFIG_DRAM_CLK, CONFIG_DRAM_SUNXI_ODT_EN,
++	       para->tpr6, para->tpr10, tpr11, tpr12,
++	       CONFIG_DRAM_SUNXI_TPR14);
++	size = dram_init_with_para(para, tpr11, tpr12);
++	if (!size)
++		return 0;
++
++	printf("DRAM memory test started\n");
++	if (!mctl_mem_stress_test(CFG_SYS_SDRAM_BASE, size)) {
++		printf("DRAM memory test failed\n");
++		return 0;
++	}
++	printf("DRAM memory test passed\n");
++
++	return size;
++}
++
+ unsigned long sunxi_dram_init(void)
+ {
+ 	unsigned long size;
+ #if IS_ENABLED(CONFIG_DRAM_SUNXI_TPR_ALT_PARAMETERS)
+ 	struct dram_para para_alt;
+ #endif
++#if IS_ENABLED(CONFIG_DRAM_SUNXI_TPR_ORIG_PARAMETERS)
++	struct dram_para para_orig;
++#endif
++#if IS_ENABLED(CONFIG_DRAM_SUNXI_TPR_BOOT0_PARAMETERS)
++	struct dram_para para_boot0;
++#endif
+ 
+-	size = dram_init_with_para(&para, CONFIG_DRAM_SUNXI_TPR11,
+-				   CONFIG_DRAM_SUNXI_TPR12);
++	size = dram_init_and_test(&para, CONFIG_DRAM_SUNXI_TPR11,
++				  CONFIG_DRAM_SUNXI_TPR12);
+ 
+ #if IS_ENABLED(CONFIG_DRAM_SUNXI_TPR_ALT_PARAMETERS)
+ 	if (size == 0) {
+ 		/*
+-		 * The memory probe built into mctl_calc_size() failed with
+-		 * the default parameters. The defconfig can provide an
+-		 * alternative set of PHY timings
++		 * The memory check failed with the default parameters. The
++		 * defconfig can provide an alternative set of PHY timings
+ 		 * (CONFIG_DRAM_SUNXI_TPR*_ALT) for boards whose DRAM
+ 		 * variants need them; retrain the DRAM with that set and
+-		 * re-run the probe.
++		 * re-run the full check.
+ 		 */
+ 		printf("DRAM memory check failed, retrying with alternative parameters\n");
+ 
+@@ -1534,14 +1563,43 @@ unsigned long sunxi_dram_init(void)
+ 		para_alt.tpr6 = CONFIG_DRAM_SUNXI_TPR6_ALT;
+ 		para_alt.tpr10 = CONFIG_DRAM_SUNXI_TPR10_ALT;
+ 
+-		size = dram_init_with_para(&para_alt,
+-					   CONFIG_DRAM_SUNXI_TPR11_ALT,
+-					   CONFIG_DRAM_SUNXI_TPR12_ALT);
+-		if (size == 0)
+-			panic("DRAM unstable with both parameter sets\n");
++		size = dram_init_and_test(&para_alt,
++					  CONFIG_DRAM_SUNXI_TPR11_ALT,
++					  CONFIG_DRAM_SUNXI_TPR12_ALT);
+ 	}
+ #endif
+ 
++#if IS_ENABLED(CONFIG_DRAM_SUNXI_TPR_ORIG_PARAMETERS)
++	if (size == 0) {
++		printf("DRAM memory check failed, retrying with original parameters\n");
++
++		para_orig = para;
++		para_orig.tpr6 = CONFIG_DRAM_SUNXI_TPR6_ORIG;
++		para_orig.tpr10 = CONFIG_DRAM_SUNXI_TPR10_ORIG;
++
++		size = dram_init_and_test(&para_orig,
++					  CONFIG_DRAM_SUNXI_TPR11_ORIG,
++					  CONFIG_DRAM_SUNXI_TPR12_ORIG);
++	}
++#endif
++
++#if IS_ENABLED(CONFIG_DRAM_SUNXI_TPR_BOOT0_PARAMETERS)
++	if (size == 0) {
++		printf("DRAM memory check failed, retrying with boot0 parameters\n");
++
++		para_boot0 = para;
++		para_boot0.tpr6 = CONFIG_DRAM_SUNXI_TPR6_BOOT0;
++		para_boot0.tpr10 = CONFIG_DRAM_SUNXI_TPR10_BOOT0;
++
++		size = dram_init_and_test(&para_boot0,
++					  CONFIG_DRAM_SUNXI_TPR11_BOOT0,
++					  CONFIG_DRAM_SUNXI_TPR12_BOOT0);
++	}
++#endif
++
++	if (size == 0)
++		panic("DRAM unstable with all parameter sets\n");
++
+ 	sunxi_nsi_init();
+ 	init_something();
+ 

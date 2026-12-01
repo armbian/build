@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# @description Standard GRUB bootloader setup for UEFI-capable boards (amd64, arm64, loong64), with optional amd64 BIOS support and a `DISTRO_GENERIC_KERNEL` mode that boots the distro kernel instead of Armbian's. Installs `grub-efi`, generates `grub.cfg`, and sets `GRUB_GFXPAYLOAD_LINUX=text` with `splash plymouth.ignore-serial-consoles` to keep the framebuffer console on `fbcon` and kernel boot messages visible.
+# @description Standard GRUB bootloader setup for UEFI-capable boards (amd64, arm64, loong64), with optional amd64 BIOS support and a `DISTRO_GENERIC_KERNEL` mode that boots the distro kernel instead of Armbian's. Installs `grub-efi`, generates `grub.cfg`, and sets `GRUB_GFXPAYLOAD_LINUX=text` with `splash plymouth.ignore-serial-consoles loglevel=3` to keep the framebuffer console on `fbcon` with critical kernel messages only.
 
 # This runs *after* user_config. Don't change anything not coming from other variables or meant to be configured by the u ser.
 function extension_prepare_config__prepare_grub_standard() {
@@ -324,18 +324,25 @@ configure_grub() {
 	#      verbose/text theme", so a desktop installed later still
 	#      booted to a black/text screen.
 	#
-	# CLI images: NO 'quiet' and NO 'loglevel=3'. Plymouth still
-	# draws the splash on top of the kernel boot messages, but the
-	# messages remain visible underneath so users can see what their
-	# system is doing. Press Esc during boot to drop the splash and
-	# read the messages directly.
-	# Desktop images with Plymouth: a clean splash from GRUB to the
-	# desktop. No messages and no cursor; Esc still shows the boot log.
+	# All images: 'loglevel=3'. The console shows critical kernel messages only, during
+	# boot and after it. Kernel info and warning messages must not mix into the
+	# login prompt or the first-run setup. 'dmesg' and the journal keep them.
+	# With Plymouth: 'quiet'. A clean screen from GRUB to the splash (the logo on
+	# desktops, the progress line on CLI images), then to the desktop or the
+	# first-run wizard. The initramfs and the systemd boot status print nothing;
+	# systemd still shows failures, and Esc shows the boot log.
+	# Desktop images also hide the cursor. CLI images keep it for the console.
 	# Without Plymouth (PLYMOUTH=no) the messages stay: else the screen is blank.
 	GRUB_CMDLINE_LINUX_DEFAULT+=" splash plymouth.ignore-serial-consoles"
-	if [[ "${BUILD_DESKTOP}" == "yes" && "${PLYMOUTH}" == "yes" ]]; then
-		GRUB_CMDLINE_LINUX_DEFAULT+=" quiet loglevel=3 vt.global_cursor_default=0"
+	if [[ "${PLYMOUTH}" == "yes" ]]; then
+		GRUB_CMDLINE_LINUX_DEFAULT+=" quiet"
+		[[ "${BUILD_DESKTOP}" == "yes" ]] && GRUB_CMDLINE_LINUX_DEFAULT+=" vt.global_cursor_default=0"
 	fi
+	# After 'quiet': the kernel applies both in order, and 'quiet' sets
+	# CONFIG_CONSOLE_LOGLEVEL_QUIET. The console prints levels below 3:
+	# critical (2) and worse. Errors (3), often harmless firmware noise
+	# such as ACPI BIOS errors, go to 'dmesg' and the journal only.
+	GRUB_CMDLINE_LINUX_DEFAULT+=" loglevel=3"
 	if [[ "${ARCH}" == "amd64" ]]; then
 		GRUB_CMDLINE_LINUX_DEFAULT+=" i915.force_probe=*"
 	fi
@@ -395,8 +402,19 @@ configure_grub() {
 		tmp="$(mktemp "$cfg.quiet.XXXXXX")" || exit 0
 		trap 'rm -f "$tmp"' EXIT
 		# grub-mkconfig writes more to <cfg>.new after this script, at its own offset.
-		# Keep the length: change "echo" to "#   " before a linux, initrd or devicetree line.
-		awk 'NR > 1 { if (prev ~ /^[ \t]*echo[ \t]/ && $0 ~ /^[ \t]*(linux|initrd|devicetree)/) sub(/echo/, "#   ", prev); print prev }
+		# Keep the length: change "echo" to "#   " before an initrd or devicetree line.
+		# The echo before the linux line becomes "clear", padded with spaces: it also
+		# removes "Booting `...'", which GRUB prints itself when it starts the entry.
+		# LC_ALL=C: length() and substr() count bytes, as the length check below.
+		LC_ALL=C awk 'NR > 1 {
+				if (prev ~ /^[ \t]*echo[ \t]/ && $0 ~ /^[ \t]*linux/) {
+					n = length(prev); match(prev, /^[ \t]*/)
+					line = substr(prev, 1, RLENGTH) "clear #"
+					while (length(line) < n) line = line " "
+					prev = substr(line, 1, n)
+				} else if (prev ~ /^[ \t]*echo[ \t]/ && $0 ~ /^[ \t]*(initrd|devicetree)/) sub(/echo/, "#   ", prev)
+				print prev
+			}
 			{ prev = $0 }
 			END { if (NR) print prev }' "$cfg" > "$tmp"
 		[ "$(wc -c < "$tmp")" -eq "$(wc -c < "$cfg")" ] || exit 0

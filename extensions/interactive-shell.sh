@@ -52,9 +52,15 @@ function extension_prepare_config__interactive_shell() {
 function post_repo_customize_image__999_interactive_shell() {
 	interactive_shell_require_terminal
 
-	# The rootfs has no apt lists at this point. Fetch them, so that "apt install" works at once.
-	display_alert "Updating apt lists in the chroot" "${EXTENSION}" "info"
-	chroot_sdcard apt-get update || display_alert "apt-get update failed" "run it by hand in the shell" "wrn"
+	# The build mounts the host apt caches around this hook: the lists are there.
+	# Without the caches the rootfs has no lists: fetch them, so that "apt install" works at once.
+	declare apt_cache_mounted="no"
+	if mountpoint -q "${SDCARD}/var/lib/apt/lists"; then
+		apt_cache_mounted="yes"
+	else
+		display_alert "Updating apt lists in the chroot" "${EXTENSION}" "info"
+		chroot_sdcard apt-get update || display_alert "apt-get update failed" "run it by hand in the shell" "wrn"
+	fi
 
 	# Use a terminal type that the rootfs knows.
 	declare shell_term="${TERM:-xterm}"
@@ -87,6 +93,9 @@ function post_repo_customize_image__999_interactive_shell() {
 	interactive_shell_stop_leftovers
 
 	# Restore the apt state that the next build steps expect: no lists, no cached packages.
-	chroot_sdcard apt-get clean
-	run_host_command_logged rm -rf "${SDCARD}/var/lib/apt/lists"
+	# The mounted caches belong to the host: keep them.
+	if [[ "${apt_cache_mounted}" != "yes" ]]; then
+		chroot_sdcard apt-get clean
+		run_host_command_logged rm -rf "${SDCARD}/var/lib/apt/lists"
+	fi
 }

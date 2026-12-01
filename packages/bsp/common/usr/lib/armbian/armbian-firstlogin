@@ -311,10 +311,86 @@ set_shell() {
 
 }
 
+# List locales for a country code (all locales when empty). Prefer UTF-8.
+find_locales() {
+	local list
+	list=$(grep territory /usr/share/i18n/locales/* | grep _"$1" | cut -d ":" -f 1 | cut -d "/" -f 6 |
+		xargs -I{} grep {} /usr/share/i18n/SUPPORTED)
+	{ grep "UTF-8$" <<< "${list}" || echo "${list}"; } | cut -d " " -f 1
+}
+
+# Print "timezone|country code" for this machine. Try the next service when one
+# fails or is rate limited. Print nothing when all fail.
+# At first login, DNS or the network can still be starting: retry all services 3 times.
+# The clock can be wrong before NTP sync, then TLS fails: ip-api.com uses plain HTTP.
+# Cloudflare at 1.1.1.1 needs no DNS. It gives the country only; the timezone comes
+# from zone.tab when the country has one zone. -k: a wrong clock must not break it.
+# Failures go to the journal: journalctl -t armbian-firstlogin
+geolocate() {
+	local round url filter json rc tz cc dns_failed
+	local -a opts
+	echo -e "\nDetecting location ..." >&2
+	for round in 1 2 3; do
+		# a dead resolver makes each curl wait for its timeout: test DNS once per round
+		dns_failed=0
+		timeout 4 getent hosts ipinfo.io > /dev/null 2>&1 || dns_failed=1
+		while IFS=' ' read -r url filter; do
+			# DNS failed: use only services at an IP address
+			[[ ${dns_failed} == 1 && ! "${url}" =~ ^https?://[0-9.]+/ ]] && continue
+			opts=(--connect-timeout 3 --max-time 6 -s)
+			[[ "${filter}" == trace ]] && opts+=(-k)
+			json=$(curl "${opts[@]}" "${url}")
+			rc=$?
+			if [[ "${filter}" == trace ]]; then
+				cc=$(sed -n 's/^loc=//p' <<< "${json}")
+				tz=$(awk -F'\t' -v cc="${cc}" '$1 == cc {print $3}' /usr/share/zoneinfo/zone.tab 2> /dev/null)
+				[[ $(wc -l <<< "${tz}") == 1 ]] || tz=""
+			else
+				IFS='|' read -r tz cc < <(jq -r "${filter}" <<< "${json}" 2> /dev/null)
+			fi
+			[[ -n "${tz}" && -f "/usr/share/zoneinfo/${tz}" ]] || tz=""
+			[[ "${cc}" =~ ^[A-Z]{2}$ ]] || cc=""
+			if [[ -n "${tz}" || ( -n "${cc}" && "${filter}" == trace ) ]]; then
+				echo "${tz}|${cc}"
+				return 0
+			fi
+			logger -t armbian-firstlogin "geolocation: ${url} failed, try ${round}, curl exit ${rc}, reply: ${json:0:80}"
+		done <<- EOT
+			https://ipwhois.app/json/${PUBLIC_IP} "\(.timezone // "")|\(.country_code // "")"
+			https://ipinfo.io/json "\(.timezone // "")|\(.country // "")"
+			https://ipwho.is/ "\(.timezone.id // "")|\(.country_code // "")"
+			https://get.geojs.io/v1/ip/geo.json "\(.timezone // "")|\(.country_code // "")"
+			https://ipapi.co/json/ "\(.timezone // "")|\(.country_code // "")"
+			http://ip-api.com/json/ "\(.timezone // "")|\(.countryCode // "")"
+			https://1.1.1.1/cdn-cgi/trace trace
+		EOT
+		# no route to the internet: retries do not help
+		ip route get 1.1.1.1 > /dev/null 2>&1 || break
+		[[ ${round} -lt 3 ]] && sleep 5
+	done
+	return 1
+}
+
 set_timezone_and_locales() {
 
 	# Grab this machine's public IP address
 	PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
+
+	# Without a connection, wireless can help. Laptops can start with the radio blocked
+	# (rfkill): a soft block goes away here. A hard block (a switch or a key) stays: say so.
+	if [[ -z "$PUBLIC_IP" ]]; then
+		local _r _unblocked=0
+		for _r in /sys/class/rfkill/rfkill*; do
+			[[ "$(cat "${_r}/type" 2> /dev/null)" == wlan ]] || continue
+			if [[ "$(cat "${_r}/hard" 2> /dev/null)" == 1 ]]; then
+				echo -e "Wireless is \x1B[91moff\x1B[0m: turn it on with the switch or key of the device."
+			elif [[ "$(cat "${_r}/soft" 2> /dev/null)" == 1 ]] && echo 0 > "${_r}/soft" 2> /dev/null; then
+				_unblocked=1
+			fi
+		done
+		# the driver needs a moment before it can scan
+		[[ ${_unblocked} == 1 ]] && sleep 2
+	fi
 
 	# Check if we have wireless adaptor
 	WIFI_DEVICE=$(LC_ALL=C iw dev | awk '$1=="Interface"{print $2}' 2> /dev/null)
@@ -343,7 +419,7 @@ set_timezone_and_locales() {
 						scanning=$(( scanning + 1 ))
 						echo -e "\nMultiple wireless adaptors detected. Choose primary:\n"
 						WIFI_DEVICES=($(printf '%s\n' "${WIFI_DEVICE[@]}" | sed 's/^[ \t]*//' | sed 's/"//g' | sed 's/ESSID://' | awk 'BEGIN{FS=OFS=","} {$NF=++count OFS $NF} 1'))
-						for str in ${WIFI_DEVICES[@]}; do echo $str | sed "s/,/ \t /g"; done
+						for str in "${WIFI_DEVICES[@]}"; do echo "$str" | sed "s/,/ \t /g"; done
 						echo ""
 						read -r -p "Enter a number of wireles adaptor: " input
 						if [[ "$input" =~ ^[0-9]{,2}$ && -n "$input" ]] ; then break; fi
@@ -409,7 +485,7 @@ set_timezone_and_locales() {
 
 						# apply to netplan
 						systemctl daemon-reload
-						netplan apply --timeout 0 2>/dev/null
+						netplan apply 2>/dev/null
 
 						# wireless link probing
 						pinging=10
@@ -456,7 +532,7 @@ set_timezone_and_locales() {
 						if [[ ${broken} == 1 ]]; then
 							echo -e "\n\x1B[91mUnable to connect to Access Point\x1B[0m.\n"
 							rm -f /etc/netplan/30-wifis-dhcp.yaml
-							netplan apply --timeout 0 2>/dev/null
+							netplan apply 2>/dev/null
 							systemctl daemon-reload
 						fi
 
@@ -470,24 +546,19 @@ set_timezone_and_locales() {
 	sleep 3
 	[[ -z "$PUBLIC_IP" && -n "$WIFI_DEVICE" ]] && PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
 
-	# Call the geolocation API and capture the output
-	RES=$(
-		curl --max-time 5 -s "http://ipwhois.app/json/${PUBLIC_IP}" |
-			jq '.timezone, .country, .country_code' |
-			while read -r TIMEZONE; do
-				read -r COUNTRY
-				read -r COUNTRYCODE
-				echo "${TIMEZONE},${COUNTRY},${COUNTRYCODE}" | tr --delete '"\n'
-			done
-	)
-
-	TZDATA=$(echo "${RES}" | cut -d"," -f1)
-	CCODE=$(echo "${RES}" | cut -d"," -f3 | xargs)
+	# Geolocation. A failed lookup yields no usable values.
+	IFS='|' read -r TZDATA CCODE < <(geolocate)
+	GEO_FAILED=0
+	[[ -z "${TZDATA}${CCODE}" ]] && GEO_FAILED=1
 
 	unset response
 	while [[ ! "${response}" =~ ^(Y|y|N|n)$ ]]; do
-		if [ -z "${SET_LANG_BASED_ON_LOCATION}" ] && [ -n "${TZDATA}" ] && [[ $preset_unattended != 1 ]]; then
-			echo -e "Detected timezone: \x1B[92m$TZDATA\x1B[0m"
+		if [ -z "${SET_LANG_BASED_ON_LOCATION}" ] && [ -n "${TZDATA}${CCODE}" ] && [[ $preset_unattended != 1 ]]; then
+			if [[ -n "${TZDATA}" ]]; then
+				echo -e "Detected timezone: \x1B[92m$TZDATA\x1B[0m"
+			else
+				echo -e "Detected country: \x1B[92m$CCODE\x1B[0m"
+			fi
 			echo ""
 			read -r -p "Set user language based on your location? [Y/n] " response
 			response=${response:-Y}
@@ -502,11 +573,12 @@ set_timezone_and_locales() {
 		unset CCODE TZDATA
 	fi
 
-	LOCALES=$(grep territory /usr/share/i18n/locales/* | grep _"$CCODE" | cut -d ":" -f 1 | cut -d "/" -f 6 |
-		xargs -I{} grep {} /usr/share/i18n/SUPPORTED | grep "UTF-8$" | cut -d " " -f 1)
-	# UTF8 is not present everywhere so check again in case it returns empty value
-	[[ -z "$LOCALES" ]] && LOCALES=$(grep territory /usr/share/i18n/locales/* | grep _"$CCODE" | cut -d ":" -f 1 | cut -d "/" -f 6 |
-		xargs -I{} grep {} /usr/share/i18n/SUPPORTED | cut -d " " -f 1)
+	LOCALES=$(find_locales "${CCODE}")
+	# no locale for this country: offer all locales
+	if [[ -z "${LOCALES}" ]]; then
+		CCODE=""
+		LOCALES=$(find_locales "")
+	fi
 	readarray -t options <<< "${LOCALES}"
 
 	if [ -z $PRESET_LOCALE ];then
@@ -521,7 +593,13 @@ set_timezone_and_locales() {
 			fi
 		elif [[ "${#options[@]}" -gt 1 ]]; then
 			options+=("Skip generating locales")
-			echo -e "\nAt your location, more locales are possible:\n"
+			if [[ -n "${CCODE}" ]]; then
+				echo -e "\nAt your location, more locales are possible:\n"
+			elif [[ ${GEO_FAILED} == 1 ]]; then
+				echo -e "\nLocation not detected. Choose a locale:\n"
+			else
+				echo -e "\nChoose a locale:\n"
+			fi
 			PS3='Please enter your choice:'
 			select opt in "${options[@]}"; do
 				if [[ " ${options[*]} " == *" ${opt} "* ]]; then
@@ -795,6 +873,63 @@ apply_dotfiles() {
 	return 0
 }
 
+# Keyboard layout from PRESET_KEYBOARD_LAYOUT and PRESET_KEYBOARD_VARIANT (xkb names).
+# armbian-firstrun-gui sets them. The console and X11 read /etc/default/keyboard.
+set_keyboard() {
+	[[ -n "${PRESET_KEYBOARD_LAYOUT}" ]] || return 0
+	local _f="/etc/default/keyboard"
+	{
+		[[ -f "${_f}" ]] && grep -v -E '^(XKBLAYOUT|XKBVARIANT)=' "${_f}"
+		[[ -f "${_f}" ]] || printf 'XKBMODEL="pc105"\nXKBOPTIONS=""\nBACKSPACE="guess"\n'
+		echo "XKBLAYOUT=\"${PRESET_KEYBOARD_LAYOUT}\""
+		echo "XKBVARIANT=\"${PRESET_KEYBOARD_VARIANT}\""
+	} > "${_f}.tmp" && atomic_write "${_f}.tmp" "${_f}" 644 || return 1
+	echo -e "Keyboard: \x1B[92m${PRESET_KEYBOARD_LAYOUT}${PRESET_KEYBOARD_VARIANT:+ (${PRESET_KEYBOARD_VARIANT})}\x1B[0m"
+	# Console keymap now. Without console-setup it applies after the next boot.
+	# A failure does not stop the first login: the file above applies at the next boot.
+	if command -v setupcon > /dev/null; then
+		setupcon --save -k --force < /dev/null > /dev/null 2>&1 ||
+			echo "Warning: setupcon failed. The console keymap applies after the next boot."
+	fi
+	# X takes the layout from the udev properties of the input devices (keyboard(5)).
+	# The display manager starts later in this run: refresh the properties first.
+	if command -v udevadm > /dev/null; then
+		udevadm trigger --subsystem-match=input --action=change > /dev/null 2>&1 &&
+			udevadm settle --timeout=10 > /dev/null 2>&1
+	fi
+	return 0
+}
+
+# Ask the keyboard layout on a local console only. SSH and serial terminals
+# use the layout of the client computer, so the answer has no effect there.
+# Without setupcon the layout applies after the next boot: the passwords
+# would then be typed with another layout than the next login.
+ask_keyboard() {
+	[[ -z "${PRESET_KEYBOARD_LAYOUT}" && "${preset_unattended}" != 1 ]] || return 0
+	[[ "$(tty)" =~ ^/dev/tty[0-9]+$ ]] || return 0
+	command -v setupcon > /dev/null || return 0
+	local rules=/usr/share/X11/xkb/rules/base.lst current layout variant
+	[[ -r "${rules}" ]] || return 0
+	current=$(. /etc/default/keyboard 2> /dev/null; echo "${XKBLAYOUT:-us}")
+	echo ""
+	while :; do
+		read -r -p "Keyboard layout and variant, ? for a list [${current}]: " layout variant
+		[[ -n "${layout}" ]] || return 0
+		if [[ "${layout}" == "?" ]]; then
+			awk '/^! layout/{f=1; next} /^!/{f=0} f && NF {print $1}' "${rules}" | column | more
+			continue
+		fi
+		awk -v l="${layout}" -v v="${variant}" '
+			/^! layout/{s="l"; next} /^! variant/{s="v"; next} /^!/{s=""}
+			s=="l" && $1==l {lok=1}
+			s=="v" && $1==v && $2==l":" {vok=1}
+			END {exit !(lok && (v=="" || vok))}' "${rules}" && break
+		echo "Unknown layout or variant: ${layout} ${variant}"
+	done
+	PRESET_KEYBOARD_LAYOUT="${layout}"
+	PRESET_KEYBOARD_VARIANT="${variant}"
+}
+
 set_user_icon() {
     local U="$1"
     local ICON_SRC="/usr/share/armbian/armbian-user-icon.png"
@@ -824,9 +959,21 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 
 	. /root/.not_logged_in_yet
 
-	# most autologin consoles have nobody at them, so wait for Enter;
-	# a preset run has nobody to wait for, an ssh login already has a user
-	if [[ -z "${PRESET_ROOT_PASSWORD}${PRESET_USER_NAME}${PRESET_CONFIGURATION}${SSH_CONNECTION}" ]]; then
+	# A complete preset has nobody at the console. Resolve a remote preset
+	# before deciding, so a partial preset still waits for its missing input;
+	# an ssh login already has a user.
+	armbian_firstlogin_prepare_preset
+	if [[ -s /run/armbian-firstlogin-preset.conf ]]; then
+		. /run/armbian-firstlogin-preset.conf
+	fi
+	# tty1 with a screen and the text wizard: the setup starts at once, as the graphical
+	# wizard on desktop images. Other consoles (serial) wait for Enter: nobody may watch them.
+	firstlogin_now=0
+	if [[ "$(tty)" == /dev/tty1 ]] && command -v armbian-firstrun-gui > /dev/null &&
+		{ compgen -G '/dev/dri/card*' > /dev/null || [[ -e /dev/fb0 ]]; }; then
+		firstlogin_now=1
+	fi
+	if ! armbian_firstlogin_preset_unattended && [[ -z "${SSH_CONNECTION}" && ${firstlogin_now} == 0 ]]; then
 		echo -e "\nPress Enter to start the first login setup on this console."
 		until read -r -t 1 _; do
 			(($? > 128)) || exit 0 # not a timeout: the terminal is gone
@@ -835,31 +982,154 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		done
 	fi
 
-	exec 9<> /run/armbian-firstlogin.lock || exit 1
-	if ! flock -n 9; then
-		holder=$(< /run/armbian-firstlogin.lock)
-		echo -e "\nFirst login setup is already running on ${holder:-another console}.\n"
-		exit 0
+	# Another console takes the setup over: it reserved the next session. The reservation
+	# ends when its wizard holds the lock, else after 30 s.
+	firstlogin_reserved() {
+		local f=/run/armbian-firstrun-gui.takeover
+		[[ -f $f && "$(< $f)" != "$(tty)" && $(($(date +%s) - $(stat -c %Y $f))) -lt 30 ]]
+	}
+
+	# The text wizard runs on another console. While it asks, the setup can continue here:
+	# the other wizard ends. Else this console waits, and logs out when the setup is done.
+	# Returns when the other console left the setup unfinished.
+	firstlogin_elsewhere() {
+		local pid="" holder="" state="" reply i
+		# A takeover runs: its wizard starts in a moment.
+		for i in $(seq 1 30); do
+			firstlogin_reserved || break
+			sleep 1
+		done
+		[[ -f /run/armbian-firstrun-gui.text-pid ]] && read -r pid holder state < /run/armbian-firstrun-gui.text-pid
+		# During a takeover the reservation names the console.
+		[[ -z "${holder}" && -f /run/armbian-firstrun-gui.takeover ]] && holder=$(< /run/armbian-firstrun-gui.takeover)
+		[[ -z "${holder}" ]] && holder=$(< /run/armbian-firstlogin.lock)
+		# A console login starts with the automatic login line and old text: a clean screen.
+		[[ -z "${SSH_CONNECTION}" ]] && clear
+		echo -e "\nThe first-run setup runs on ${holder:-another console}."
+		if [[ "${state}" == asking ]]; then
+			# The answer can wait long: when the setup ends elsewhere meanwhile, log out.
+			echo -n "Continue it here? [y/N] "
+			reply=""
+			until read -r -t 1 reply; do
+				(($? > 128)) || break # not a timeout: the terminal is gone
+				if [[ ! -f /root/.not_logged_in_yet ]]; then
+					echo
+					[[ -z "${SSH_CONNECTION}" ]] && kill -HUP "$PPID"
+					exit 0
+				fi
+			done
+			# The reservation keeps the other console from starting its wizard again first.
+			[[ "${reply}" == [yY]* ]] && tty > /run/armbian-firstrun-gui.takeover
+			if [[ "${reply}" == [yY]* ]] && kill "${pid}" 2> /dev/null; then
+				for i in $(seq 1 20); do
+					flock -n /run/armbian-firstlogin.lock true && return 0
+					sleep 0.5
+				done
+			fi
+		fi
+		echo "This console logs out when the setup is complete."
+		trap '' INT
+		while [[ -f /root/.not_logged_in_yet ]] && { firstlogin_reserved || ! flock -n /run/armbian-firstlogin.lock true; }; do
+			sleep 1
+		done
+		trap '_firstlogin_cleanup; exit' HUP INT TERM
+		if [[ ! -f /root/.not_logged_in_yet ]]; then
+			[[ -z "${SSH_CONNECTION}" ]] && kill -HUP "$PPID"
+			exit 0
+		fi
+	}
+
+	# The text wizard of armbian-firstrun-gui: the pages of the graphical wizard on this
+	# terminal. It writes the answers as presets and runs this script, which applies them.
+	# One console at a time: the wizard holds the lock for its session. Without the
+	# wizard, or when it stops: the questions below. A preset with any credential keeps
+	# the questions below: the wizard would replace it. The wizard of the service on tty1
+	# that ended without a setup (Ctrl-C) leaves the questions below.
+	if [[ -z "${ARMBIAN_FIRSTLOGIN_LOCKED}" ]] && ! armbian_firstlogin_preset_unattended &&
+		[[ "${TERM:-dumb}" != dumb ]] &&
+		[[ -z "${PRESET_ROOT_PASSWORD}${PRESET_USER_NAME}${PRESET_USER_PASSWORD}" ]] &&
+		[[ ! -e /run/armbian-firstrun-gui.text-left ]] &&
+		command -v armbian-firstrun-gui > /dev/null &&
+		! grep -q 'armbian-firstrun-gui\.service' /proc/self/cgroup 2> /dev/null; then
+		while :; do
+			if firstlogin_reserved || { [[ -f /run/armbian-firstrun-gui.text-pid ]] && ! flock -n /run/armbian-firstlogin.lock true; }; then
+				firstlogin_elsewhere
+			fi
+			# SIGINT must not run the exit trap of this script: the questions below follow.
+			trap ':' INT
+			armbian-firstrun-gui --text
+			wizard_rc=$?
+			trap '_firstlogin_cleanup; exit' HUP INT TERM
+			case ${wizard_rc} in
+				# 3: another console holds the setup. 4: another console took it over.
+				3) [[ -f /run/armbian-firstrun-gui.text-pid ]] && continue ;;
+				4)
+					echo -e "\nThe setup continues on another console."
+					firstlogin_elsewhere
+					continue
+					;;
+			esac
+			break
+		done
+		if [[ ${wizard_rc} == 0 && ! -f /root/.not_logged_in_yet ]]; then
+			# A desktop started: a console login ends. Else the login shows the motd.
+			# The setup links display-manager.service and starts it with --no-block: the
+			# link counts, the unit can still be activating.
+			if [[ -e /etc/systemd/system/display-manager.service ]]; then
+				[[ -z "${SSH_CONNECTION}" ]] && kill -HUP "$PPID"
+				exit 0
+			fi
+			clear
+			run-parts --lsbsysinit /etc/update-motd.d 2> /dev/null
+			exit 0
+		fi
+		. /root/.not_logged_in_yet
 	fi
-	tty > /run/armbian-firstlogin.lock
+
+	# The text wizard runs this script with its answers and holds the lock for it.
+	if [[ "${ARMBIAN_FIRSTLOGIN_LOCKED}" != 1 ]]; then
+		exec 9<> /run/armbian-firstlogin.lock || exit 1
+		# The setup runs on another console: wait for it. A console logs out when it is
+		# done. When the other console leaves it unfinished, the setup continues here.
+		until flock -n 9; do
+			firstlogin_elsewhere
+		done
+		tty > /run/armbian-firstlogin.lock
+	fi
+	firstlogin_tty=$(< /run/armbian-firstlogin.lock)
 	# done elsewhere meanwhile: log a console out, keep an ssh shell
 	if [[ ! -f /root/.not_logged_in_yet ]]; then
 		[[ -z "${SSH_CONNECTION}" ]] && kill -HUP "$PPID"
 		exit 0
 	fi
 
+	# The graphical wizard can ask on the screen while a setup starts here, for
+	# example on a serial console that logged in before the wizard started. This
+	# setup holds the lock, so the wizard does not apply answers now: stop it.
+	# Not in the run of the wizard itself, which is in the cgroup of its service.
+	if ! grep -q 'armbian-firstrun-gui\.service' /proc/self/cgroup 2> /dev/null &&
+		systemctl -q is-active armbian-firstrun-gui.service 2> /dev/null; then
+		echo -e "\nThe setup on the screen stops. The setup continues here."
+		systemctl stop armbian-firstrun-gui.service
+	fi
+
 	. /root/.not_logged_in_yet
 
-	# override configuration from URL
+	# override configuration from URL; reuse the gadget helper's validated
+	# download when available so both stages evaluate the same configuration.
 	if [[ -n "${PRESET_CONFIGURATION}" ]]; then
 		_f="/root/.not_logged_in_yet"
-		if curl --retry 5 --connect-timeout 3 "${PRESET_CONFIGURATION}" > "${_f}.tmp" 2> /dev/null && bash -n "${_f}.tmp"; then
+		if [[ "${firstlogin_tty#/dev/}" == ttyGS* &&
+			-s /run/armbian-firstlogin-preset.conf && -s /run/armbian-firstlogin-preset.url &&
+			"$(< /run/armbian-firstlogin-preset.url)" == "${PRESET_CONFIGURATION}" ]]; then
+			atomic_write /run/armbian-firstlogin-preset.conf "${_f}" 600 || exit 1
+		elif curl --fail --location --retry 5 --connect-timeout 3 --max-time 60 "${PRESET_CONFIGURATION}" > "${_f}.tmp" 2> /dev/null && bash -n "${_f}.tmp"; then
 			atomic_write "${_f}.tmp" "${_f}" 600 || exit 1
-			. "${_f}"
 		else
 			rm -f "${_f}.tmp"
 			exit 1
 		fi
+		. "${_f}"
 	fi
 
 	# A preset (e.g. written by Armbian Imager) drives an unattended run: on a
@@ -878,6 +1148,18 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 	rm -f /etc/systemd/system/serial-getty@ttyGS0.service.d/override.conf
 	systemctl daemon-reload
 
+	# daemon-reload only changes future spawns. A gadget getty on another console
+	# may still be blocked in agetty -w with the old --autologin root arguments;
+	# its next CR would bypass login with the marker soon gone. Restart those
+	# gettys, but not this console: its login session belongs to the same running
+	# service even after agetty has exec'ed login. Once this session logs out, its
+	# next agetty uses the reloaded non-autologin configuration.
+	systemctl list-units 'serial-getty@ttyGS*.service' --state=running --no-legend --plain 2>/dev/null |
+		while read -r unit _; do
+			[[ $unit == "serial-getty@${firstlogin_tty#/dev/}.service" ]] && continue || true
+			systemctl try-restart "$unit"
+		done
+
 	declare desktop_dm="none"
 	declare -i desktop_is_sddm=0 desktop_is_lightdm=0 desktop_is_gdm3=0
 	if [[ -f /usr/bin/sddm ]]; then
@@ -891,6 +1173,10 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 	if [[ -f /usr/sbin/gdm3 ]]; then
 		desktop_dm="gdm3"
 		desktop_is_gdm3=1
+	fi
+	# COSMIC login screen on greetd.
+	if [[ -f /usr/lib/systemd/system/cosmic-greeter.service ]]; then
+		desktop_dm="cosmic-greeter"
 	fi
 
 	echo -e "\nWaiting for system to finish booting ..."
@@ -946,8 +1232,14 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 				sed -i 's|\(name="theme" type="string" value="\)[^"]*"|\1Default-xhdpi"|' "$XFCE_XFWM4"
 			fi
 
-			# Set a larger console font for framebuffer
-			if [[ -f /usr/share/consolefonts/Uni3-TerminusBold32x16.psf.gz ]]; then
+			# Larger console font. console-setup applies /etc/default/console-setup at
+			# each boot: a setfont alone is lost at the reboot and works on this tty only.
+			if [[ -f /etc/default/console-setup ]] && command -v setupcon > /dev/null &&
+				compgen -G "/usr/share/consolefonts/*-TerminusBold32x16.psf.gz" > /dev/null; then
+				sed -i -e 's/^FONTFACE=.*/FONTFACE="TerminusBold"/' -e 's/^FONTSIZE=.*/FONTSIZE="16x32"/' \
+					/etc/default/console-setup
+				setupcon --force --save -f < /dev/null > /dev/null 2>&1
+			elif [[ -f /usr/share/consolefonts/Uni3-TerminusBold32x16.psf.gz ]]; then
 				setfont /usr/share/consolefonts/Uni3-TerminusBold32x16.psf.gz
 			fi
 		fi
@@ -971,6 +1263,16 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		echo -e "Connect to Wi-Fi SSID: \e[1m\e[92m${WEB_SSID}\x1B[0m"
 		echo -e "Then open \e[1mhttp://10.42.0.1\x1B[0m in your browser"
 		echo -e "Or continue with CLI setup below...\n"
+	fi
+
+	# A password typed here must use the layout of the next console login:
+	# set the keymap first. With preset passwords (the graphical wizard), it
+	# comes after the locales, where the wizard expects the "Keyboard:" line.
+	keyboard_done=0
+	if [[ -z "$PRESET_ROOT_PASSWORD" || -z "$PRESET_USER_PASSWORD" ]]; then
+		ask_keyboard
+		set_keyboard || exit 1
+		keyboard_done=1
 	fi
 
 	[[ -z "$PRESET_ROOT_PASSWORD" ]] && echo "" # empty line
@@ -1077,6 +1379,7 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 	# ask user to select automated locales or not
 	trap '' 2
 	set_timezone_and_locales || exit 1
+	[[ "${keyboard_done}" == 1 ]] || set_keyboard || exit 1
 	trap - INT
 
 	if [[ ${USER_SHELL} == zsh ]]; then
@@ -1282,6 +1585,35 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 				rm /root/.desktop_autologin
 		else
 			systemctl -q enable armbian-disable-autologin.timer
+		fi
+		# logout if logged at console
+		who -la | grep root | grep -q tty1 && exit 1
+
+	elif [[ "${desktop_dm}" == "cosmic-greeter" ]] && [ -n "$RealName" ]; then
+
+		# 1st run goes without login. greetd runs [initial_session] once per boot.
+		# The package config stays unchanged: a drop-in points greetd to a copy.
+		{
+			cat /etc/greetd/cosmic-greeter.toml
+			printf '\n[initial_session]\ncommand = "start-cosmic"\nuser = "%s"\n' "$RealUserName"
+		} > /etc/greetd/armbian-autologin.toml
+		mkdir -p /etc/systemd/system/cosmic-greeter.service.d
+		cat <<- EOF > /etc/systemd/system/cosmic-greeter.service.d/armbian-autologin.conf
+			[Service]
+			ExecStart=
+			ExecStart=greetd --config /etc/greetd/armbian-autologin.toml
+		EOF
+		ln -sf /usr/lib/systemd/system/cosmic-greeter.service /etc/systemd/system/display-manager.service
+		systemctl daemon-reload
+
+		echo -e "\n\e[1m\e[39mNow starting desktop environment via ${desktop_dm}...\x1B[0m\n"
+		systemctl --no-block start cosmic-greeter 2>/dev/null
+
+		if [ -f /root/.desktop_autologin ]; then
+			rm /root/.desktop_autologin
+		else
+			# Start it now: greetd would log in again at the next boot.
+			systemctl -q enable --now armbian-disable-autologin.timer
 		fi
 		# logout if logged at console
 		who -la | grep root | grep -q tty1 && exit 1
