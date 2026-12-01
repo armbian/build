@@ -1,0 +1,867 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ROCKNIX / Armbian Community <builder@armbian.com>
+Date: Mon, 30 Nov 2026 00:18:00 +0100
+Subject: [PATCH 2/3] input: joystick: add Gameforce Ace joypad driver
+
+Single combined gamepad device (buttons + both sticks + analog
+triggers) for the Gameforce Ace, so SDL/Steam/emulators see one
+controller named "GameForce ACE Gamepad" instead of separate
+gpio-keys and adc-joystick devices.
+
+Modernized for Linux 6.18+ API using input_setup_polling() and
+gpiod descriptors, removing dependencies on legacy input-polldev
+and of_get_named_gpio_flags().
+---
+ drivers/input/joystick/Kconfig            |   9 +
+ drivers/input/joystick/Makefile           |   1 +
+ drivers/input/joystick/gameforce-joypad.c | 784 ++++++++++++++++++++++
+ drivers/input/joystick/gameforce-joypad.h |  17 +
+ 4 files changed, 811 insertions(+)
+ create mode 100644 drivers/input/joystick/gameforce-joypad.c
+ create mode 100644 drivers/input/joystick/gameforce-joypad.h
+
+diff --git a/drivers/input/joystick/Kconfig b/drivers/input/joystick/Kconfig
+index 7755e5b45..1f6549286 100644
+--- a/drivers/input/joystick/Kconfig
++++ b/drivers/input/joystick/Kconfig
+@@ -422,4 +422,13 @@ config JOYSTICK_SEESAW
+ 	  To compile this driver as a module, choose M here: the module will be
+ 	  called adafruit-seesaw.
+ 
++config JOYSTICK_GAMEFORCE_ACE
++	tristate "Gameforce Ace joypad"
++	depends on IIO
++	help
++	  Say Y here if you have a Gameforce Ace device.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called gameforce-joypad.
++
+ endif
+diff --git a/drivers/input/joystick/Makefile b/drivers/input/joystick/Makefile
+index 9976f596a..10722c5d3 100644
+--- a/drivers/input/joystick/Makefile
++++ b/drivers/input/joystick/Makefile
+@@ -21,6 +21,7 @@ obj-$(CONFIG_JOYSTICK_GRIP_MP)		+= grip_mp.o
+ obj-$(CONFIG_JOYSTICK_GUILLEMOT)	+= guillemot.o
+ obj-$(CONFIG_JOYSTICK_IFORCE)		+= iforce/
+ obj-$(CONFIG_JOYSTICK_INTERACT)		+= interact.o
++obj-$(CONFIG_JOYSTICK_GAMEFORCE_ACE)	+= gameforce-joypad.o
+ obj-$(CONFIG_JOYSTICK_JOYDUMP)		+= joydump.o
+ obj-$(CONFIG_JOYSTICK_MAGELLAN)		+= magellan.o
+ obj-$(CONFIG_JOYSTICK_MAPLE)		+= maplecontrol.o
+diff --git a/drivers/input/joystick/gameforce-joypad.c b/drivers/input/joystick/gameforce-joypad.c
+new file mode 100644
+index 000000000..111111111
+--- /dev/null
++++ b/drivers/input/joystick/gameforce-joypad.c
+@@ -0,0 +1,784 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * ROCKNIX joypad driver (modernized for mainline Linux 6.18+ API)
++ *
++ * Copyright (C) 2024 ROCKNIX (https://github.com/ROCKNIX)
++ */
++
++#include <linux/module.h>
++#include <linux/input.h>
++#include <linux/platform_device.h>
++#include <linux/iio/consumer.h>
++#include <linux/gpio/consumer.h>
++#include <linux/property.h>
++#include <linux/of.h>
++#include <linux/mutex.h>
++#include <linux/math.h>
++#include "gameforce-joypad.h"
++
++#define DRV_NAME "gameforce-joypad"
++
++#define ADC_MAX_VOLTAGE		1800
++#define ADC_DATA_TUNING(x, p)	(((x) * (p)) / 100)
++#define ADC_TUNING_DEFAULT	180
++
++struct bt_adc {
++	int value;
++	int report_type;
++	int max, min;
++	int cal;
++	int scale;
++	bool invert;
++	int channel;
++	int tuning_p, tuning_n;
++};
++
++struct bt_gpio {
++	const char *label;
++	struct gpio_desc *desc;
++	int report_type;
++	int linux_code;
++	int old_value;
++};
++
++struct joypad {
++	struct device *dev;
++	struct input_dev *input;
++	unsigned int poll_interval;
++
++	bool enable;
++
++	struct iio_channel *adc_ch[SARADC_CH_NUM];
++	int chan_count;
++	struct bt_adc *adcs;
++
++	bool invert_absx;
++	bool invert_absy;
++	bool invert_absrx;
++	bool invert_absry;
++	bool invert_absz;
++	bool invert_absrz;
++
++	int bt_gpio_count;
++	struct bt_gpio *gpios;
++
++	bool auto_repeat;
++
++	int bt_adc_fuzz, bt_adc_flat;
++	int bt_adc_scale;
++	int bt_adc_deadzone;
++
++	struct mutex lock;
++};
++
++static int joypad_adc_read(struct joypad *joypad, struct bt_adc *adc)
++{
++	int value;
++
++	if (iio_read_channel_processed(joypad->adc_ch[adc->channel], &value) < 0)
++		return 0;
++
++	return value * adc->scale;
++}
++
++/* SYSFS ATTRIBUTES */
++
++static ssize_t joypad_store_poll_interval(struct device *dev,
++					  struct device_attribute *attr,
++					  const char *buf, size_t count)
++{
++	struct joypad *joypad = dev_get_drvdata(dev);
++	unsigned int val;
++	int ret;
++
++	ret = kstrtouint(buf, 10, &val);
++	if (ret)
++		return ret;
++
++	mutex_lock(&joypad->lock);
++	joypad->poll_interval = val;
++	if (joypad->input)
++		input_set_poll_interval(joypad->input, val);
++	mutex_unlock(&joypad->lock);
++
++	return count;
++}
++
++static ssize_t joypad_show_poll_interval(struct device *dev,
++					 struct device_attribute *attr, char *buf)
++{
++	struct joypad *joypad = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", joypad->poll_interval);
++}
++static DEVICE_ATTR(poll_interval, 0644, joypad_show_poll_interval, joypad_store_poll_interval);
++
++static ssize_t joypad_store_adc_fuzz(struct device *dev,
++				     struct device_attribute *attr,
++				     const char *buf, size_t count)
++{
++	struct joypad *joypad = dev_get_drvdata(dev);
++	int val, ret;
++
++	ret = kstrtoint(buf, 10, &val);
++	if (ret)
++		return ret;
++
++	mutex_lock(&joypad->lock);
++	joypad->bt_adc_fuzz = val;
++	mutex_unlock(&joypad->lock);
++
++	return count;
++}
++
++static ssize_t joypad_show_adc_fuzz(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct joypad *joypad = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", joypad->bt_adc_fuzz);
++}
++static DEVICE_ATTR(adc_fuzz, 0644, joypad_show_adc_fuzz, joypad_store_adc_fuzz);
++
++static ssize_t joypad_store_adc_flat(struct device *dev,
++				     struct device_attribute *attr,
++				     const char *buf, size_t count)
++{
++	struct joypad *joypad = dev_get_drvdata(dev);
++	int val, ret;
++
++	ret = kstrtoint(buf, 10, &val);
++	if (ret)
++		return ret;
++
++	mutex_lock(&joypad->lock);
++	joypad->bt_adc_flat = val;
++	mutex_unlock(&joypad->lock);
++
++	return count;
++}
++
++static ssize_t joypad_show_adc_flat(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct joypad *joypad = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", joypad->bt_adc_flat);
++}
++static DEVICE_ATTR(adc_flat, 0644, joypad_show_adc_flat, joypad_store_adc_flat);
++
++static ssize_t joypad_store_adc_scale(struct device *dev,
++				      struct device_attribute *attr,
++				      const char *buf, size_t count)
++{
++	struct joypad *joypad = dev_get_drvdata(dev);
++	int val, ret;
++
++	ret = kstrtoint(buf, 10, &val);
++	if (ret)
++		return ret;
++
++	mutex_lock(&joypad->lock);
++	joypad->bt_adc_scale = val;
++	mutex_unlock(&joypad->lock);
++
++	return count;
++}
++
++static ssize_t joypad_show_adc_scale(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct joypad *joypad = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", joypad->bt_adc_scale);
++}
++static DEVICE_ATTR(adc_scale, 0644, joypad_show_adc_scale, joypad_store_adc_scale);
++
++static ssize_t joypad_store_adc_deadzone(struct device *dev,
++					 struct device_attribute *attr,
++					 const char *buf, size_t count)
++{
++	struct joypad *joypad = dev_get_drvdata(dev);
++	int val, ret;
++
++	ret = kstrtoint(buf, 10, &val);
++	if (ret)
++		return ret;
++
++	mutex_lock(&joypad->lock);
++	joypad->bt_adc_deadzone = val;
++	mutex_unlock(&joypad->lock);
++
++	return count;
++}
++
++static ssize_t joypad_show_adc_deadzone(struct device *dev,
++					struct device_attribute *attr, char *buf)
++{
++	struct joypad *joypad = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", joypad->bt_adc_deadzone);
++}
++static DEVICE_ATTR(adc_deadzone, 0644, joypad_show_adc_deadzone, joypad_store_adc_deadzone);
++
++static ssize_t joypad_store_enable(struct device *dev,
++				   struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct joypad *joypad = dev_get_drvdata(dev);
++	bool val;
++	int ret;
++
++	ret = kstrtobool(buf, &val);
++	if (ret)
++		return ret;
++
++	mutex_lock(&joypad->lock);
++	joypad->enable = val;
++	mutex_unlock(&joypad->lock);
++
++	return count;
++}
++
++static ssize_t joypad_show_enable(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct joypad *joypad = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", joypad->enable);
++}
++static DEVICE_ATTR(enable, 0644, joypad_show_enable, joypad_store_enable);
++
++static ssize_t joypad_store_adc_cal(struct device *dev,
++				    struct device_attribute *attr,
++				    const char *buf, size_t count)
++{
++	struct joypad *joypad = dev_get_drvdata(dev);
++	bool calibration;
++	int ret;
++
++	ret = kstrtobool(buf, &calibration);
++	if (ret)
++		return ret;
++
++	if (calibration) {
++		int nbtn;
++
++		mutex_lock(&joypad->lock);
++		for (nbtn = 0; nbtn < joypad->chan_count; nbtn++) {
++			struct bt_adc *adc = &joypad->adcs[nbtn];
++
++			adc->value = joypad_adc_read(joypad, adc);
++			if (!adc->value) {
++				dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
++					__func__, nbtn);
++				continue;
++			}
++			adc->cal = adc->value;
++		}
++		mutex_unlock(&joypad->lock);
++	}
++	return count;
++}
++
++static ssize_t joypad_show_adc_cal(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct joypad *joypad = dev_get_drvdata(dev);
++	int nbtn;
++	ssize_t pos = 0;
++
++	for (nbtn = 0; nbtn < joypad->chan_count; nbtn++) {
++		struct bt_adc *adc = &joypad->adcs[nbtn];
++
++		pos += sysfs_emit_at(buf, pos, "adc[%d]->cal = %d\n",
++				     nbtn, adc->cal);
++	}
++	pos += sysfs_emit_at(buf, pos, "adc scale = %d\n", joypad->bt_adc_scale);
++	return pos;
++}
++static DEVICE_ATTR(adc_cal, 0644, joypad_show_adc_cal, joypad_store_adc_cal);
++
++static struct attribute *joypad_attrs[] = {
++	&dev_attr_poll_interval.attr,
++	&dev_attr_adc_fuzz.attr,
++	&dev_attr_adc_flat.attr,
++	&dev_attr_adc_scale.attr,
++	&dev_attr_adc_deadzone.attr,
++	&dev_attr_enable.attr,
++	&dev_attr_adc_cal.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(joypad);
++
++/* INPUT POLLING CALLBACKS */
++
++static void joypad_gpio_check(struct input_dev *input)
++{
++	struct joypad *joypad = input_get_drvdata(input);
++	int nbtn, value;
++
++	for (nbtn = 0; nbtn < joypad->bt_gpio_count; nbtn++) {
++		struct bt_gpio *gpio = &joypad->gpios[nbtn];
++
++		value = gpiod_get_value_cansleep(gpio->desc);
++		if (value < 0) {
++			dev_err_ratelimited(joypad->dev, "failed to get gpio state\n");
++			continue;
++		}
++		if (value != gpio->old_value) {
++			input_event(input, gpio->report_type,
++				    gpio->linux_code, value ? 1 : 0);
++			gpio->old_value = value;
++		}
++	}
++	input_sync(input);
++}
++
++static void joypad_adc_check(struct input_dev *input)
++{
++	struct joypad *joypad = input_get_drvdata(input);
++	int nbtn, mag;
++
++	for (nbtn = 0; nbtn < joypad->chan_count; nbtn += 2) {
++		struct bt_adc *adcx = &joypad->adcs[nbtn];
++		struct bt_adc *adcy = &joypad->adcs[nbtn + 1];
++		int valx, valy;
++
++		adcx->value = joypad_adc_read(joypad, adcx);
++		if (!adcx->value) {
++			dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
++					    __func__, nbtn);
++			continue;
++		}
++		adcx->value -= adcx->cal;
++
++		adcy->value = joypad_adc_read(joypad, adcy);
++		if (!adcy->value) {
++			dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
++					    __func__, nbtn + 1);
++			continue;
++		}
++		adcy->value -= adcy->cal;
++
++		/* Scaled Radial Deadzone */
++		mag = int_sqrt((adcx->value * adcx->value) + (adcy->value * adcy->value));
++		if (joypad->bt_adc_deadzone) {
++			if (mag <= joypad->bt_adc_deadzone) {
++				adcx->value = 0;
++				adcy->value = 0;
++			} else {
++				adcx->value = (((adcx->max * adcx->value) / mag) *
++					       (mag - joypad->bt_adc_deadzone)) /
++					      (adcx->max - joypad->bt_adc_deadzone);
++				adcy->value = (((adcy->max * adcy->value) / mag) *
++					       (mag - joypad->bt_adc_deadzone)) /
++					      (adcy->max - joypad->bt_adc_deadzone);
++			}
++		}
++
++		/* ADC data tuning */
++		if (adcx->tuning_n && adcx->value < 0)
++			adcx->value = ADC_DATA_TUNING(adcx->value, adcx->tuning_n);
++		if (adcx->tuning_p && adcx->value > 0)
++			adcx->value = ADC_DATA_TUNING(adcx->value, adcx->tuning_p);
++		if (adcy->tuning_n && adcy->value < 0)
++			adcy->value = ADC_DATA_TUNING(adcy->value, adcy->tuning_n);
++		if (adcy->tuning_p && adcy->value > 0)
++			adcy->value = ADC_DATA_TUNING(adcy->value, adcy->tuning_p);
++
++		/* Clamp to [min, max] */
++		adcx->value = clamp(adcx->value, adcx->min, adcx->max);
++		adcy->value = clamp(adcy->value, adcy->min, adcy->max);
++
++		valx = adcx->invert ? -adcx->value : adcx->value;
++		valy = adcy->invert ? -adcy->value : adcy->value;
++
++		if ((adcx->report_type == ABS_Z || adcx->report_type == ABS_RZ) && valx < 0)
++			valx = 0;
++		if ((adcy->report_type == ABS_Z || adcy->report_type == ABS_RZ) && valy < 0)
++			valy = 0;
++
++		input_report_abs(input, adcx->report_type, valx);
++		input_report_abs(input, adcy->report_type, valy);
++	}
++	input_sync(input);
++}
++
++static void joypad_poll(struct input_dev *input)
++{
++	struct joypad *joypad = input_get_drvdata(input);
++
++	if (joypad->enable) {
++		joypad_adc_check(input);
++		joypad_gpio_check(input);
++	}
++}
++
++static int joypad_open(struct input_dev *input)
++{
++	struct joypad *joypad = input_get_drvdata(input);
++	int nbtn;
++
++	for (nbtn = 0; nbtn < joypad->bt_gpio_count; nbtn++) {
++		struct bt_gpio *gpio = &joypad->gpios[nbtn];
++		gpio->old_value = 0;
++	}
++	for (nbtn = 0; nbtn < joypad->chan_count; nbtn++) {
++		struct bt_adc *adc = &joypad->adcs[nbtn];
++
++		adc->value = joypad_adc_read(joypad, adc);
++		if (!adc->value) {
++			dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
++				__func__, nbtn);
++			continue;
++		}
++		adc->cal = adc->value;
++		dev_info(joypad->dev, "%s : adc[%d] adc->cal = %d\n",
++			 __func__, nbtn, adc->cal);
++	}
++
++	joypad_adc_check(input);
++	joypad_gpio_check(input);
++
++	mutex_lock(&joypad->lock);
++	joypad->enable = true;
++	mutex_unlock(&joypad->lock);
++
++	dev_info(joypad->dev, "%s : opened\n", __func__);
++	return 0;
++}
++
++static void joypad_close(struct input_dev *input)
++{
++	struct joypad *joypad = input_get_drvdata(input);
++
++	mutex_lock(&joypad->lock);
++	joypad->enable = false;
++	mutex_unlock(&joypad->lock);
++
++	dev_info(joypad->dev, "%s : closed\n", __func__);
++}
++
++/* SETUP FUNCTIONS */
++
++static int joypad_iochannel_setup(struct device *dev, struct joypad *joypad)
++{
++	enum iio_chan_type type;
++	unsigned char cnt;
++	const char *uname;
++	int ret;
++
++	for (cnt = 0; cnt < joypad->chan_count; cnt++) {
++		ret = of_property_read_string_index(dev->of_node,
++						    "io-channel-names", cnt, &uname);
++		if (ret < 0) {
++			dev_err(dev, "invalid channel name index[%d]\n", cnt);
++			return -EINVAL;
++		}
++
++		joypad->adc_ch[cnt] = devm_iio_channel_get(dev, uname);
++		if (IS_ERR(joypad->adc_ch[cnt]))
++			return dev_err_probe(dev, PTR_ERR(joypad->adc_ch[cnt]),
++					     "iio channel get error\n");
++
++		if (!joypad->adc_ch[cnt]->indio_dev)
++			return -ENXIO;
++
++		if (iio_get_channel_type(joypad->adc_ch[cnt], &type))
++			return -EINVAL;
++
++		if (type != IIO_VOLTAGE) {
++			dev_err(dev, "Incompatible channel type %d\n", type);
++			return -EINVAL;
++		}
++	}
++	return 0;
++}
++
++static int joypad_adc_setup(struct device *dev, struct joypad *joypad)
++{
++	int nbtn;
++
++	joypad->adcs = devm_kcalloc(dev, joypad->chan_count,
++				    sizeof(struct bt_adc), GFP_KERNEL);
++	if (!joypad->adcs)
++		return -ENOMEM;
++
++	for (nbtn = 0; nbtn < joypad->chan_count; nbtn++) {
++		struct bt_adc *adc = &joypad->adcs[nbtn];
++
++		adc->scale = joypad->bt_adc_scale;
++		adc->max = (ADC_MAX_VOLTAGE / 2);
++		adc->min = -(ADC_MAX_VOLTAGE / 2);
++		if (adc->scale) {
++			adc->max *= adc->scale;
++			adc->min *= adc->scale;
++		}
++		adc->channel = nbtn;
++		adc->invert = false;
++
++		switch (nbtn) {
++		case 0:
++			adc->invert = joypad->invert_absry;
++			adc->report_type = ABS_RY;
++			if (device_property_read_u32(dev, "abs_ry-p-tuning", &adc->tuning_p))
++				adc->tuning_p = ADC_TUNING_DEFAULT;
++			if (device_property_read_u32(dev, "abs_ry-n-tuning", &adc->tuning_n))
++				adc->tuning_n = ADC_TUNING_DEFAULT;
++			break;
++		case 1:
++			adc->invert = joypad->invert_absrx;
++			adc->report_type = ABS_RX;
++			if (device_property_read_u32(dev, "abs_rx-p-tuning", &adc->tuning_p))
++				adc->tuning_p = ADC_TUNING_DEFAULT;
++			if (device_property_read_u32(dev, "abs_rx-n-tuning", &adc->tuning_n))
++				adc->tuning_n = ADC_TUNING_DEFAULT;
++			break;
++		case 2:
++			adc->invert = joypad->invert_absy;
++			adc->report_type = ABS_Y;
++			if (device_property_read_u32(dev, "abs_y-p-tuning", &adc->tuning_p))
++				adc->tuning_p = ADC_TUNING_DEFAULT;
++			if (device_property_read_u32(dev, "abs_y-n-tuning", &adc->tuning_n))
++				adc->tuning_n = ADC_TUNING_DEFAULT;
++			break;
++		case 3:
++			adc->invert = joypad->invert_absx;
++			adc->report_type = ABS_X;
++			if (device_property_read_u32(dev, "abs_x-p-tuning", &adc->tuning_p))
++				adc->tuning_p = ADC_TUNING_DEFAULT;
++			if (device_property_read_u32(dev, "abs_x-n-tuning", &adc->tuning_n))
++				adc->tuning_n = ADC_TUNING_DEFAULT;
++			break;
++		case 4:
++			adc->invert = joypad->invert_absz;
++			adc->report_type = ABS_Z;
++			if (device_property_read_u32(dev, "abs_z-p-tuning", &adc->tuning_p))
++				adc->tuning_p = ADC_TUNING_DEFAULT;
++			if (device_property_read_u32(dev, "abs_z-n-tuning", &adc->tuning_n))
++				adc->tuning_n = ADC_TUNING_DEFAULT;
++			break;
++		case 5:
++			adc->invert = joypad->invert_absrz;
++			adc->report_type = ABS_RZ;
++			if (device_property_read_u32(dev, "abs_rz-p-tuning", &adc->tuning_p))
++				adc->tuning_p = ADC_TUNING_DEFAULT;
++			if (device_property_read_u32(dev, "abs_rz-n-tuning", &adc->tuning_n))
++				adc->tuning_n = ADC_TUNING_DEFAULT;
++			break;
++		default:
++			dev_err(dev, "%s io channel count(%d) error!", __func__, nbtn);
++			return -EINVAL;
++		}
++	}
++	return 0;
++}
++
++static int joypad_gpio_setup(struct device *dev, struct joypad *joypad)
++{
++	struct fwnode_handle *child;
++	int nbtn = 0;
++
++	joypad->gpios = devm_kcalloc(dev, joypad->bt_gpio_count,
++				     sizeof(struct bt_gpio), GFP_KERNEL);
++	if (!joypad->gpios)
++		return -ENOMEM;
++
++	device_for_each_child_node(dev, child) {
++		struct bt_gpio *gpio = &joypad->gpios[nbtn++];
++
++		fwnode_property_read_string(child, "label", &gpio->label);
++
++		gpio->desc = devm_fwnode_gpiod_get(dev, child, NULL, GPIOD_IN,
++						   gpio->label);
++		if (IS_ERR(gpio->desc)) {
++			fwnode_handle_put(child);
++			return dev_err_probe(dev, PTR_ERR(gpio->desc),
++					     "Failed to get GPIO for %s\n",
++					     gpio->label ?: "button");
++		}
++
++		if (fwnode_property_read_u32(child, "linux,code", &gpio->linux_code)) {
++			dev_err(dev, "Button %s without keycode\n",
++				gpio->label ?: "unknown");
++			fwnode_handle_put(child);
++			return -EINVAL;
++		}
++
++		if (fwnode_property_read_u32(child, "linux,input-type",
++					     &gpio->report_type))
++			gpio->report_type = EV_KEY;
++	}
++
++	if (nbtn == 0)
++		return -EINVAL;
++
++	return 0;
++}
++
++static int joypad_input_setup(struct device *dev, struct joypad *joypad)
++{
++	struct input_dev *input;
++	const char *joypad_name = DRV_NAME;
++	int nbtn, error;
++	u32 joypad_vendor = 0;
++	u32 joypad_revision = 0;
++	u32 joypad_product = 0;
++
++	input = devm_input_allocate_device(dev);
++	if (!input)
++		return -ENOMEM;
++
++	input_set_drvdata(input, joypad);
++
++	device_property_read_string(dev, "joypad-name", &joypad_name);
++	input->name = joypad_name;
++	input->phys = DRV_NAME "/input0";
++
++	device_property_read_u32(dev, "joypad-vendor", &joypad_vendor);
++	device_property_read_u32(dev, "joypad-revision", &joypad_revision);
++	device_property_read_u32(dev, "joypad-product", &joypad_product);
++
++	input->id.bustype = BUS_USB;
++	input->id.vendor  = (u16)joypad_vendor;
++	input->id.product = (u16)joypad_product;
++	input->id.version = (u16)joypad_revision;
++
++	input->open = joypad_open;
++	input->close = joypad_close;
++
++	/* IIO ADC key setup */
++	__set_bit(EV_ABS, input->evbit);
++	for (nbtn = 0; nbtn < joypad->chan_count; nbtn++) {
++		struct bt_adc *adc = &joypad->adcs[nbtn];
++		int abs_min = (adc->report_type == ABS_Z || adc->report_type == ABS_RZ) ? 0 : adc->min;
++
++		input_set_abs_params(input, adc->report_type,
++				     abs_min, adc->max,
++				     joypad->bt_adc_fuzz,
++				     joypad->bt_adc_flat);
++	}
++
++	/* GPIO key setup */
++	__set_bit(EV_KEY, input->evbit);
++	for (nbtn = 0; nbtn < joypad->bt_gpio_count; nbtn++) {
++		struct bt_gpio *gpio = &joypad->gpios[nbtn];
++
++		input_set_capability(input, gpio->report_type, gpio->linux_code);
++	}
++
++	if (joypad->auto_repeat)
++		__set_bit(EV_REP, input->evbit);
++
++	error = input_setup_polling(input, joypad_poll);
++	if (error) {
++		dev_err(dev, "unable to setup polling, err=%d\n", error);
++		return error;
++	}
++
++	input_set_poll_interval(input, joypad->poll_interval ? joypad->poll_interval : 16);
++
++	error = input_register_device(input);
++	if (error) {
++		dev_err(dev, "unable to register input device, err=%d\n", error);
++		return error;
++	}
++
++	joypad->input = input;
++	return 0;
++}
++
++static int joypad_dt_parse(struct device *dev, struct joypad *joypad)
++{
++	int error = 0;
++
++	device_property_read_u32(dev, "button-adc-fuzz", &joypad->bt_adc_fuzz);
++	device_property_read_u32(dev, "button-adc-flat", &joypad->bt_adc_flat);
++	device_property_read_u32(dev, "button-adc-scale", &joypad->bt_adc_scale);
++	device_property_read_u32(dev, "button-adc-deadzone", &joypad->bt_adc_deadzone);
++
++	joypad->chan_count = of_property_count_strings(dev->of_node, "io-channel-names");
++	device_property_read_u32(dev, "poll-interval", &joypad->poll_interval);
++	joypad->auto_repeat = device_property_present(dev, "autorepeat");
++
++	joypad->invert_absx = device_property_present(dev, "invert-absx");
++	joypad->invert_absy = device_property_present(dev, "invert-absy");
++	joypad->invert_absz = device_property_present(dev, "invert-absz");
++	joypad->invert_absrx = device_property_present(dev, "invert-absrx");
++	joypad->invert_absry = device_property_present(dev, "invert-absry");
++	joypad->invert_absrz = device_property_present(dev, "invert-absrz");
++
++	joypad->bt_gpio_count = device_get_child_node_count(dev);
++
++	if (joypad->chan_count <= 0 || joypad->bt_gpio_count == 0) {
++		dev_err(dev, "adc key = %d, gpio key = %d error!",
++			joypad->chan_count, joypad->bt_gpio_count);
++		return -EINVAL;
++	}
++
++	error = joypad_adc_setup(dev, joypad);
++	if (error)
++		return error;
++
++	error = joypad_iochannel_setup(dev, joypad);
++	if (error)
++		return error;
++
++	error = joypad_gpio_setup(dev, joypad);
++	if (error)
++		return error;
++
++	dev_info(dev, "%s : adc key cnt = %d, gpio key cnt = %d\n",
++		 __func__, joypad->chan_count, joypad->bt_gpio_count);
++
++	return 0;
++}
++
++static int joypad_probe(struct platform_device *pdev)
++{
++	struct joypad *joypad;
++	struct device *dev = &pdev->dev;
++	int error;
++
++	joypad = devm_kzalloc(dev, sizeof(*joypad), GFP_KERNEL);
++	if (!joypad)
++		return -ENOMEM;
++
++	joypad->dev = dev;
++
++	error = joypad_dt_parse(dev, joypad);
++	if (error)
++		return dev_err_probe(dev, error, "dt parse error\n");
++
++	mutex_init(&joypad->lock);
++	platform_set_drvdata(pdev, joypad);
++
++	error = joypad_input_setup(dev, joypad);
++	if (error)
++		return dev_err_probe(dev, error, "input setup failed\n");
++
++	dev_info(dev, "%s : probe success\n", __func__);
++	return 0;
++}
++
++static const struct of_device_id joypad_of_match[] = {
++	{ .compatible = "gameforce-joypad" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, joypad_of_match);
++
++static struct platform_driver joypad_driver = {
++	.probe = joypad_probe,
++	.driver = {
++		.name = DRV_NAME,
++		.of_match_table = joypad_of_match,
++		.dev_groups = joypad_groups,
++	},
++};
++module_platform_driver(joypad_driver);
++
++MODULE_AUTHOR("ROCKNIX");
++MODULE_DESCRIPTION("GameForce ACE joypad driver");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:" DRV_NAME);
+diff --git a/drivers/input/joystick/gameforce-joypad.h b/drivers/input/joystick/gameforce-joypad.h
+new file mode 100644
+index 000000000..eb460b8d2
+--- /dev/null
++++ b/drivers/input/joystick/gameforce-joypad.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * ROCKNIX joypad driver
++ *
++ * Copyright (C) 2024 ROCKNIX (https://github.com/ROCKNIX)
++ */
++
++#define SARADC_CH0      0
++#define SARADC_CH1      1
++#define SARADC_CH2      2
++#define SARADC_CH3      3
++#define SARADC_CH4      4
++#define SARADC_CH5      5
++#define SARADC_CH6      6
++#define SARADC_CH7      7
++
++#define SARADC_CH_NUM 8
+-- 
+2.43.0
