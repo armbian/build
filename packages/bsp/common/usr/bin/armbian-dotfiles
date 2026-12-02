@@ -64,7 +64,7 @@ TOKENS='gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|glpat-[A-Za-z0-9_
 # Never in the repository: rsync patterns. "/x": x in $HOME only. "x": x at any depth.
 EXCLUDE=(
 	# This tool
-	/.armbian-dotfiles /.armbian-dotfiles.log /.armbian-dotfiles-backup /.git /.gitignore
+	/.armbian-dotfiles /.armbian-dotfiles.log /.armbian-dotfiles-backup /.armbian-dotfiles.lock /.git /.gitignore
 	# Keys, tokens and passwords
 	/.ssh /.gnupg /.password-store /.pki /.netrc /.git-credentials /.Xauthority /.ICEauthority
 	/.docker/config.json /.kube /.aws /.azure /.config/gcloud /.config/gh /.config/hub
@@ -128,12 +128,29 @@ is_dotfile() {
 	local i
 	[[ $1 != "$IGNORE" && $1 != "$INCLUDE_FILE" && $1 != "$TB_FILE" && $1 != .git/* && $1 != .gitignore ]] || return 1
 	is_secret "$1" && return 1
+	is_ignored "$1" && return 1
 	[[ $1 == .* ]] && return 0
 	while IFS= read -r i; do
 		i=${i#/}
 		i=${i%/}
 		[[ $1 == "$i" || $1 == "$i"/* ]] && return 0
 	done < <(list_file "$INCLUDE_FILE")
+	return 1
+}
+
+# A path that this system keeps out: the ignore list, and the settings of one system.
+# rsync patterns: "/x" is x in $HOME only, "x" is x at any depth. A directory includes its files.
+is_ignored() {
+	local p
+	while IFS= read -r p; do
+		p=${p%/}
+		if [[ $p == /* ]]; then
+			p=${p#/}
+			[[ $1 == $p || $1 == $p/* ]] && return 0
+		else
+			[[ $1 == $p || $1 == */$p || $1 == $p/* || $1 == */$p/* ]] && return 0
+		fi
+	done < <(printf '%s\n' "${MACHINE[@]}"; list_file "$IGNORE")
 	return 1
 }
 
@@ -388,9 +405,9 @@ net() {
 	fi
 }
 
-# Files of the ignore list that are not in the history: a commit that a token stopped
-# left them in the clone. rsync keeps them there. Files in the history stay: a removal
-# would remove them on the other systems too.
+# Files of the ignore list: a commit that a token stopped left them in the clone, and rsync
+# keeps them there. Files that are not in the history go. Files in the history stay: a
+# removal would remove them on the other systems too.
 prune_ignored() {
 	local p specs=()
 	while IFS= read -r p; do
@@ -402,7 +419,10 @@ prune_ignored() {
 		fi
 	done < <(list_file "$IGNORE")
 	((${#specs[@]})) || return 0
-	g clean -q -f -- "${specs[@]}"
+	g clean -q -f -- "${specs[@]}" || return 1
+	# Files in the history: the clone keeps the committed version. A token that a stopped
+	# commit left in the clone does not stop every next commit.
+	g ls-files -z -- "${specs[@]}" | xargs -0 -r git -C "$REPO" checkout -q --
 }
 
 # Commit the dotfiles of $HOME. Dry run: list them.
@@ -413,7 +433,7 @@ commit() {
 	g add -A || return 1
 	# Guard: a file with a token stops the commit.
 	local found
-	found=$(g diff --cached --name-only --diff-filter=AM -z | xargs -0 -r git -C "$REPO" grep --cached -lIE "$TOKENS" --)
+	found=$(g diff --cached --name-only --no-renames --diff-filter=AM -z | xargs -0 -r git -C "$REPO" grep --cached -lIE "$TOKENS" --)
 	if [[ -n $found ]]; then
 		g reset -q
 		echo "These files look like they have a token or a key:" >&2
@@ -733,6 +753,17 @@ if [[ $1 == --dry-run || $1 == -n ]]; then
 	echo "Dry run: nothing changes."
 	[[ $1 == init || $1 == create ]] || dry_copy
 fi
+
+# One run at a time: the token scan, the commit and the push of one run must not mix with
+# another run (the user service at login and logout, a command in a terminal).
+case $1 in
+	init | create | pull | push | add | sync)
+		if [[ -z $DRY ]]; then
+			exec 9>> "$HOME/.armbian-dotfiles.lock" || die "Cannot open $HOME/.armbian-dotfiles.lock"
+			flock -w 120 9 || die "Another armbian-dotfiles runs. Try again later."
+		fi
+		;;
+esac
 
 case $1 in
 	init) cmd_init "$2" ;;
