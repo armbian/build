@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# @description Enables Magic SysRq over the serial console so an operator can sync, remount read-only and reboot a hung headless board. Sets the `MAGIC_SYSRQ`/`MAGIC_SYSRQ_SERIAL` kernel options with a non-empty `SYSRQ_SERIAL_SEQUENCE` (default `sysrq`), raises U-Boot `BOOTDELAY` to 5, and writes `kernel.sysrq=1` for the full command set.
+# @description Enables Magic SysRq over the serial console so an operator can sync, remount read-only, reboot or enter KDB on a hung headless board. `SYSRQ_SERIAL_DEFAULT=on` (default) enables every SysRq command from boot, so BREAK followed by a command key acts at once; `off` keeps SysRq disabled until BREAK and `SYSRQ_SERIAL_SEQUENCE` (default `sysrq`) enable it, for consoles that pick up line noise. Also raises U-Boot `BOOTDELAY` to 5.
 
 #
 # SPDX-License-Identifier: GPL-2.0
@@ -18,51 +18,81 @@
 # `kernel-debug-tiers` extension which adds BTF, hung-task detection,
 # pstore/ramoops, and KGDB symbol resolution.
 #
-# Mainline kernels ship CONFIG_MAGIC_SYSRQ_SERIAL_SEQUENCE empty by default,
-# which disables BREAK-triggered SysRq entirely. From lib/Kconfig.debug:
-# "If unsure, leave an empty string and the option will not be enabled."
-# (https://elixir.bootlin.com/linux/latest/source/lib/Kconfig.debug#L698)
-# The serial driver requires a non-empty sequence after BREAK so that random
-# line noise cannot trigger a reboot. This extension fills that in with a
-# deliberate sequence that is vanishingly unlikely in normal serial traffic.
+# How the kernel treats BREAK on the serial console (serial_core, sysrq.c):
+# - kernel.sysrq != 0: the first key after BREAK is a SysRq command. A bitmask
+#   value (Debian/Ubuntu ship 176: sync, remount, reboot/poweroff) refuses the
+#   commands it does not include, `g` (KDB) among them.
+# - kernel.sysrq == 0: a single key after BREAK is ignored. BREAK followed by
+#   CONFIG_MAGIC_SYSRQ_SERIAL_SEQUENCE, each key within 5 s of the previous one,
+#   sets kernel.sysrq to 1 until reboot; then BREAK and a key run a command.
+#   An empty sequence leaves no way to enable SysRq from the serial console.
+# The sequence came from boards whose disconnected serial line produces BREAK
+# and garbage (commit 68af43173d3f): SysRq stays off, so noise cannot reboot
+# the board, and an operator can still turn it on in the field.
+#
+# SYSRQ_SERIAL_DEFAULT selects one of these modes:
+#
+#   on  (default) — for lab and debugging consoles that an operator watches.
+#       MAGIC_SYSRQ_DEFAULT_ENABLE=1 and kernel.sysrq = 1: every command, KDB
+#       included, from boot. A BREAK the operator did not intend, for example
+#       from replugging the serial adapter, followed by a stray character runs
+#       that character as a command.
+#   off — for boards whose console may be disconnected, floating or noisy.
+#       MAGIC_SYSRQ_DEFAULT_ENABLE=0 and kernel.sysrq = 0, overriding the
+#       distribution mask: stray BREAKs do nothing until the operator sends the
+#       sequence.
 #
 # Usage — add to your userpatches config (e.g. `userpatches/config-my.conf`):
 #
 #     enable_extension "sysrq-serial-trigger"
+#     # SYSRQ_SERIAL_DEFAULT=off       # optional, see above
+#     # SYSRQ_SERIAL_SEQUENCE=sysrq    # optional, the enabling sequence
 #
 # Or pass on the build CLI for a one-off run:
 #
 #     ./compile.sh build BOARD=helios64 BRANCH=edge \
-#         ENABLE_EXTENSIONS=sysrq-serial-trigger
+#         ENABLE_EXTENSIONS=sysrq-serial-trigger SYSRQ_SERIAL_DEFAULT=off
 #
-# Operator workflow (picocom default escape Ctrl-A):
-#     Ctrl-A \      (send BREAK)
-#     sysrq         (the magic sequence, default value of SYSRQ_SERIAL_SEQUENCE)
-#     b             (or any other SysRq command — see Documentation/admin-guide/sysrq.rst)
+# Operator workflow (picocom escape Ctrl-A, BREAK is `Ctrl-A \`; tio `Ctrl-T b`):
+#   on:  BREAK, then a command key — `h` lists the commands, `s` syncs,
+#        `g` enters KDB (needs kgdboc), `b` reboots.
+#   off: BREAK, then type the sequence (`sysrq`); the kernel logs
+#        "SysRq is enabled by magic sequence". Then BREAK and a command key.
+#   The serial adapter has to send a real BREAK. Some cannot: a CP2102N needs
+#   an external pull-down on TXD for it (datasheet section "Sending Break
+#   Signaling").
 #
-# To experiment with a different sequence, override SYSRQ_SERIAL_SEQUENCE
-# from the build CLI; pick something that does not occur in normal output of
-# anything you care about (logging, dialog, etc.).
+# To use a different sequence, override SYSRQ_SERIAL_SEQUENCE; pick something
+# that does not occur in normal output of anything you care about (logging,
+# dialog, etc.).
+
+function _sysrq_serial_trigger_check_default() {
+	case "${1}" in
+		on | off) ;;
+		*) exit_with_error "${EXTENSION}: SYSRQ_SERIAL_DEFAULT='${1}' is invalid" "use on (lab and debugging, the default) or off (SysRq enabled by BREAK and SYSRQ_SERIAL_SEQUENCE)" ;;
+	esac
+}
 
 function custom_kernel_config__sysrq_serial_trigger() {
+	declare mode="${SYSRQ_SERIAL_DEFAULT:-on}"
+	_sysrq_serial_trigger_check_default "${mode}"
 	# Default "sysrq": printable, easy to type, and passes through Bash/sed without
 	# escaping. Kernel matches bytes verbatim against serial input after BREAK.
-	# `:-` substitutes only when SYSRQ_SERIAL_SEQUENCE is unset; an explicit
-	# empty value would otherwise silently write MAGIC_SYSRQ_SERIAL_SEQUENCE=""
-	# which lib/Kconfig.debug documents as disabling BREAK-triggered SysRq
-	# entirely. Refuse empty loudly so the operator fixes the config rather
-	# than getting a silently-disabled SysRq path.
-	declare seq="${SYSRQ_SERIAL_SEQUENCE:-sysrq}"
-	if [[ -z "${seq}" ]]; then
-		exit_with_error "${EXTENSION}: SYSRQ_SERIAL_SEQUENCE must not be empty" \
-			"empty would write MAGIC_SYSRQ_SERIAL_SEQUENCE=\"\" and disable BREAK-triggered SysRq; pick any non-empty sequence (default: SYSRQ_SERIAL_SEQUENCE=sysrq)"
+	declare seq="${SYSRQ_SERIAL_SEQUENCE-sysrq}"
+	if [[ "${mode}" == "off" && -z "${seq}" ]]; then
+		exit_with_error "${EXTENSION}: SYSRQ_SERIAL_SEQUENCE must not be empty with SYSRQ_SERIAL_DEFAULT=off" \
+			"SysRq starts disabled and only the sequence after BREAK enables it; pick a non-empty sequence (default: sysrq)"
 	fi
-	display_alert "${EXTENSION}: enabling SysRq over serial" "sequence='${seq}' after BREAK" "info"
+	display_alert "${EXTENSION}: enabling SysRq over serial" "SYSRQ_SERIAL_DEFAULT=${mode}, sequence='${seq}' after BREAK" "info"
 	opts_y+=("MAGIC_SYSRQ" "MAGIC_SYSRQ_SERIAL")
-	# 1 = SYSRQ_ENABLE_ALL (kernel special-case, not bit 1); enables all SysRq
-	# commands regardless of the runtime kernel.sysrq sysctl value at boot.
+	# 1 = SYSRQ_ENABLE_ALL (kernel special-case, not bit 1); 0 = disabled until
+	# kernel.sysrq or the serial sequence enables it.
 	# shellcheck disable=SC2034 # opts_val is read by armbian_kernel_config_apply_opts_from_arrays
-	opts_val["MAGIC_SYSRQ_DEFAULT_ENABLE"]="1"
+	if [[ "${mode}" == "on" ]]; then
+		opts_val["MAGIC_SYSRQ_DEFAULT_ENABLE"]="1"
+	else
+		opts_val["MAGIC_SYSRQ_DEFAULT_ENABLE"]="0"
+	fi
 	# Armbian has no opts_str[] equivalent for string kconfig options — opts_val[]
 	# dispatches via --set-val which truncates strings to "" (it is designed for
 	# numeric/hex values only). Use kernel_config_set_string directly; it calls
@@ -92,20 +122,25 @@ function post_config_uboot_target__sysrq_serial_uboot_autoboot() {
 	run_host_command_logged ./scripts/config --enable CONFIG_AUTOBOOT_NEVER_TIMEOUT
 }
 
-# Distro defaults (Debian/Ubuntu /usr/lib/sysctl.d/55-magic-sysrq.conf) cap
-# kernel.sysrq at 176 — enough for `s`/`u`/`b` but not `t`/`m`/`f`/`w` which
-# are the actually useful debug commands when a kernel is misbehaving. A
-# headless box with serial-console SysRq is exactly the case where the full
-# set should be available, so override to 1 (all functions). The 60- prefix
-# beats the 55- distro file in sysctl.d lexical order.
+# Distro defaults (Debian/Ubuntu /usr/lib/sysctl.d/55-magic-sysrq.conf) set
+# kernel.sysrq to 176. The 60- file overrides it in sysctl.d lexical order:
+# 1 enables every command for SYSRQ_SERIAL_DEFAULT=on; 0 for off, because
+# with a bitmask the serial sequence never runs and `g` (KDB) stays refused.
 function post_customize_image__sysrq_serial_trigger_userland() {
 	declare conf="${SDCARD}/etc/sysctl.d/60-armbian-sysrq.conf"
-	display_alert "${EXTENSION}: enabling full kernel.sysrq" "${conf##*/} (kernel.sysrq=1)" "info"
-	cat > "${conf}" <<- 'SYSCTL_CONF'
-		# Installed by the Armbian sysrq-serial-trigger extension.
-		# Overrides /usr/lib/sysctl.d/55-magic-sysrq.conf (default 176)
-		# to enable the full SysRq command set — needed for serial-console
-		# debugging (process dumps, blocked-task list, OOM kill, etc.).
-		kernel.sysrq = 1
+	declare mode="${SYSRQ_SERIAL_DEFAULT:-on}" value
+	_sysrq_serial_trigger_check_default "${mode}"
+	if [[ "${mode}" == "on" ]]; then
+		value=1
+	else
+		value=0
+	fi
+	display_alert "${EXTENSION}: setting kernel.sysrq" "${conf##*/} (kernel.sysrq=${value}, SYSRQ_SERIAL_DEFAULT=${mode})" "info"
+	cat > "${conf}" <<- SYSCTL_CONF
+		# Installed by the Armbian sysrq-serial-trigger extension
+		# (SYSRQ_SERIAL_DEFAULT=${mode}); overrides 55-magic-sysrq.conf (176).
+		# 1: every SysRq command, BREAK and a key on the serial console.
+		# 0: disabled until BREAK and the serial sequence enable it.
+		kernel.sysrq = ${value}
 	SYSCTL_CONF
 }
