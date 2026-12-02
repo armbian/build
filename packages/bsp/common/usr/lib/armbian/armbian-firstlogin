@@ -674,6 +674,21 @@ set_timezone_and_locales() {
 	fi
 }
 
+# Download SSH keys from URL $1 to $2.tmp. 0: a valid key. 1: an HTTP error or no key
+# (an error page, an empty answer). 2: no network: the first login must run again.
+download_keys() {
+	local rc=0
+	curl -fsSL --retry 5 --connect-timeout 3 "$1" > "$2.tmp" 2> /dev/null || rc=$?
+	if ((rc == 0)) && ssh-keygen -lf "$2.tmp" > /dev/null 2>&1; then
+		return 0
+	fi
+	rm -f "$2.tmp"
+	case $rc in
+		5 | 6 | 7 | 28 | 35 | 52 | 56) return 2 ;;
+	esac
+	return 1
+}
+
 add_user() {
 	read -r -t 0 _
 	REPEATS=3
@@ -772,11 +787,16 @@ add_user() {
 				mkdir -p /home/"$RealUserName"/.ssh/ || return 1
 				chown "$RealUserName:$RealUserName" /home/"$RealUserName"/.ssh/ || return 1
 				chmod 700 /home/"$RealUserName"/.ssh/ || return 1
-				if curl --retry 5 --connect-timeout 3 "${PRESET_USER_KEY}" > "${_f}.tmp" 2> /dev/null; then
+				# No key in the answer: the account works without the keys. No network: try again.
+				local _rc=0
+				download_keys "${PRESET_USER_KEY}" "${_f}" || _rc=$?
+				if ((_rc == 0)); then
 					atomic_write "${_f}.tmp" "${_f}" 600 "$RealUserName:$RealUserName" || return 1
-				else
-					rm -f "${_f}.tmp"
+				elif ((_rc == 2)); then
+					echo -e "\e[0;31mError:\x1B[0m cannot reach ${PRESET_USER_KEY}."
 					return 1
+				else
+					echo -e "\e[0;31mWarning:\x1B[0m no SSH key at ${PRESET_USER_KEY}. The account has no SSH keys."
 				fi
 			fi
 
@@ -890,6 +910,152 @@ ask_keyboard() {
 	done
 	PRESET_KEYBOARD_LAYOUT="${layout}"
 	PRESET_KEYBOARD_VARIANT="${variant}"
+}
+
+# GitHub sign-in of armbian-firstrun-gui. PRESET_GIT_HOME holds the SSH key of this
+# device (on the account for signed commits), known_hosts lines for github.com, the
+# login name and the commit email. With the file "push", the key is on the account for
+# push too, and hosts.yml holds the gh login. Without it, the device only signs commits.
+# Git settings that already exist (from dotfiles) stay. A failure does not stop the setup.
+# Git identity of a looked-up account without a GitHub sign-in: PRESET_GIT_EMAIL (the
+# public email, or the noreply address) and the full name. No signing. Settings that
+# exist (from dotfiles) stay.
+set_git_identity() {
+	local user="${RealUserName:-}" email="${PRESET_GIT_EMAIL:-}" home
+	[[ -n $user && -n $email && -z ${PRESET_GIT_HOME:-} ]] || return 0
+	command -v git > /dev/null || return 0
+	home="/home/$user"
+	local key value
+	for key in user.name user.email; do
+		runuser -u "$user" -- env HOME="$home" git config --global --get "$key" > /dev/null && continue
+		[[ $key == user.name ]] && value="${RealName:-$user}" || value="$email"
+		runuser -u "$user" -- env HOME="$home" git config --global "$key" "$value" ||
+			echo "Warning: git $key not set"
+	done
+}
+
+set_git_account() {
+	local src="${PRESET_GIT_HOME:-}" user="${RealUserName:-}"
+	[[ -n $src && -n $user ]] || return 0
+	if [[ $src != /run/armbian-firstrun-gui.git || -L $src || ! -d $src ]]; then
+		echo "Warning: PRESET_GIT_HOME is not the wizard directory, GitHub setup skipped"
+		return 0
+	fi
+	local home="/home/$user" group login email key ok=1 pub=1 push=0 sshcfg=1
+	[[ -e $src/push ]] && push=1
+	# Copy a file of the preset for the user. A temporary name first: a failed copy
+	# leaves no partial file that a new run would keep.
+	_install() {
+		install -m "$1" -o "$user" -g "$group" "$2" "$3.tmp" && mv -f "$3.tmp" "$3" || { rm -f "$3.tmp"; false; }
+	}
+	# Append a line. A file without a final newline gets one first.
+	_append() {
+		{ [[ ! -s $2 || -z $(tail -c 1 "$2") ]] || echo; echo "$1"; } >> "$2"
+	}
+	# Append a line with the permissions of the user: root does not change the owner.
+	_append_user() {
+		runuser -u "$user" -- bash -c '{ [[ ! -s $2 || -z $(tail -c 1 "$2") ]] || echo; echo "$1"; } >> "$2"' _ "$1" "$2"
+	}
+	group=$(id -gn "$user") || return 0
+	login=$(< "$src/login") || ok=0
+	email=$(< "$src/email") || ok=0
+	# Without an email, git gets no identity and no signer entry. The files stay for a new try.
+	[[ -n $email ]] || ok=0
+	echo "GitHub: setting up the account ${login} on this device"
+
+	mkdir -p "$home/.ssh" && chown "$user:$group" "$home/.ssh" && chmod 700 "$home/.ssh" || ok=0
+	# An existing default key stays: the device key then gets its own name, and SSH
+	# uses it for github.com. A new run after a failure finds the same key again.
+	key="$home/.ssh/id_ed25519"
+	if [[ -e $key ]] && ! cmp -s "$key" "$src/id_ed25519"; then
+		key="$home/.ssh/id_ed25519_github"
+		if [[ -e $key ]] && ! cmp -s "$key" "$src/id_ed25519"; then
+			echo "Warning: $key exists, GitHub setup skipped"
+			unset -f _append _append_user _install
+			return 0
+		fi
+	fi
+	# OpenSSH tries the identities in order: a key from the dotfiles for another account
+	# can log in first. The device key must be the first identity for a push (git@github.com).
+	local first
+	first=$(runuser -u "$user" -- env HOME="$home" ssh -G git@github.com 2> /dev/null | grep -m1 '^identityfile ')
+	first=${first#identityfile }
+	if ((push)) && [[ $first != "$key" && $first != "~/.ssh/${key##*/}" ]]; then
+		# The block goes first. "Host *" then gives the rest of the file its global scope again.
+		runuser -u "$user" -- bash -c 'old=$(cat "$1" 2> /dev/null) || old=
+			{ printf "Host github.com\n\tIdentityFile %s\n" "$2"; [[ -z $old ]] || printf "Host *\n%s\n" "$old"; } > "$1" &&
+			chmod 600 "$1"' _ "$home/.ssh/config" "$key" || ok=0 sshcfg=0
+	fi
+	# Signing needs both halves of the key.
+	_install 600 "$src/id_ed25519" "$key" || ok=0 pub=0
+	_install 644 "$src/id_ed25519.pub" "$key.pub" || ok=0 pub=0
+	local line
+	while IFS= read -r line; do
+		grep -qxF -- "$line" "$home/.ssh/known_hosts" 2> /dev/null || _append "$line" "$home/.ssh/known_hosts" || ok=0
+	done < "$src/known_hosts" || ok=0
+	[[ -e $home/.ssh/known_hosts ]] && chown "$user:$group" "$home/.ssh/known_hosts"
+
+	# The gh login: gh works at once, also when it is installed later.
+	if [[ -f $src/hosts.yml && ! -e $home/.config/gh/hosts.yml ]]; then
+		mkdir -p "$home/.config/gh" &&
+			_install 600 "$src/hosts.yml" "$home/.config/gh/hosts.yml" &&
+			chown "$user:$group" "$home/.config" "$home/.config/gh" || ok=0
+	fi
+
+	if command -v git > /dev/null; then
+		_git_get() { runuser -u "$user" -- env HOME="$home" git config --global --get "$1"; }
+		# A failed write counts as a failure of the setup.
+		_git_set() {
+			_git_get "$1" > /dev/null && return 0
+			runuser -u "$user" -- env HOME="$home" git config --global "$1" "$2" && return 0
+			ok=0
+			return 1
+		}
+		_git_set user.name "${RealName:-$login}"
+		[[ -z $email ]] || _git_set user.email "$email"
+		# Pushes to GitHub use the key of this device. Clones stay anonymous.
+		((!pub || !push || !sshcfg)) || _git_set url.git@github.com:.pushInsteadOf https://github.com/
+		# Sign with the key of this device, unless the dotfiles chose another signing key
+		# or another format (OpenPGP). The key of this device: a new run completes the setup.
+		local format signing
+		format=$(_git_get gpg.format) || true
+		signing=$(_git_get user.signingkey) || true
+		if ((!pub)); then
+			ok=0
+		elif [[ (-z $signing || $signing == "$key.pub") && (-z $format || $format == ssh) ]]; then
+			# Signing on only when the key settings are written.
+			if _git_set gpg.format ssh && _git_set user.signingkey "$key.pub"; then
+				_git_set commit.gpgSign true
+				_git_set tag.gpgSign true
+			fi
+			# Local check of the signatures: git log --show-signature. Existing entries stay.
+			_git_set gpg.ssh.allowedSignersFile "$home/.ssh/allowed_signers"
+			local signers entry
+			signers=$(_git_get gpg.ssh.allowedSignersFile) || true
+			signers="${signers/#\~/$home}"
+			entry="$email namespaces=\"git\" $(< "$key.pub")"
+			# A relative path is in each repository: it stays as it is.
+			if [[ -n $email && $signers == /* ]] && ! grep -qxF -- "$entry" "$signers" 2> /dev/null; then
+				# A shared file (for example /etc/git/allowed_signers) keeps its owner and mode.
+				if ! _append_user "$entry" "$signers" 2> /dev/null; then
+					echo "Warning: $user cannot write $signers, no signer entry"
+					[[ $signers != "$home/.ssh/allowed_signers" ]] || ok=0
+				fi
+			fi
+		fi
+		unset -f _git_get _git_set
+	else
+		# No git: no identity and no signing. The files stay for a new try.
+		echo "Warning: git is not installed, Git setup skipped"
+		ok=0
+	fi
+	unset -f _append _append_user _install
+	# Keep the files after a failure: nothing is lost before a new try. A reboot clears /run.
+	if ((ok)); then
+		rm -rf "$src"
+	else
+		echo "Warning: GitHub setup incomplete, the files stay in $src"
+	fi
 }
 
 set_user_icon() {
@@ -1154,7 +1320,7 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		systemctl is-enabled --quiet NetworkManager &&
 		! systemctl is-enabled --quiet NetworkManager-wait-online
 	then
-		systemctl enable NetworkManager-wait-online
+		systemctl enable --quiet NetworkManager-wait-online
 		# @TODO: determine if there is any value in starting it now
 		echo "Waiting for network startup to complete..."
 		systemctl start NetworkManager-wait-online
@@ -1164,7 +1330,7 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		systemctl is-enabled --quiet systemd-networkd &&
 		! systemctl is-enabled --quiet systemd-networkd-wait-online
 	then
-		systemctl enable systemd-networkd-wait-online
+		systemctl enable --quiet systemd-networkd-wait-online
 		# @TODO: determine if there is any value in starting it now
 		echo "Waiting for network startup to complete..."
 		systemctl start systemd-networkd-wait-online
@@ -1258,11 +1424,16 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 			if [[ -n "${PRESET_ROOT_KEY}" ]]; then
 				mkdir -p /root/.ssh/
 				_f="/root/.ssh/authorized_keys"
-				if curl --retry 5 --connect-timeout 3 "${PRESET_ROOT_KEY}" > "${_f}.tmp" 2> /dev/null; then
+				# As for PRESET_USER_KEY. No network: the first login runs again at the next login.
+				_rc=0
+				download_keys "${PRESET_ROOT_KEY}" "${_f}" || _rc=$?
+				if ((_rc == 0)); then
 					atomic_write "${_f}.tmp" "${_f}" 600 || exit 1
-				else
-					rm -f "${_f}.tmp"
+				elif ((_rc == 2)); then
+					echo -e "\e[0;31mError:\x1B[0m cannot reach ${PRESET_ROOT_KEY}. Retrying on next login."
 					exit 1
+				else
+					echo -e "\e[0;31mWarning:\x1B[0m no SSH key at ${PRESET_ROOT_KEY}. Root has no new SSH keys."
 				fi
 			fi
 		fi
@@ -1372,14 +1543,128 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		rm -f "${_f}.tmp"
 		exit 1
 	fi
+	# The SSH keys of the account (PRESET_USER_KEY) open root too, whatever the local
+	# username is. Keys that root has already stay.
+	_k="/home/${RealUserName}/.ssh/authorized_keys"
+	if [[ -n "${PRESET_USER_KEY:-}" && -n "${RealUserName:-}" && -s "${_k}" ]]; then
+		mkdir -p /root/.ssh && chmod 700 /root/.ssh || exit 1
+		_f=/root/.ssh/authorized_keys
+		# A temporary file: a power loss leaves no half line.
+		(
+			# A failed copy or write ends the subshell: the original file stays.
+			if [[ -s "${_f}" ]]; then
+				cat "${_f}" || exit 1
+				# A file without a final newline gets one first.
+				[[ -z "$(tail -c 1 "${_f}")" ]] || echo || exit 1
+			fi
+			while IFS= read -r _line || [[ -n "${_line}" ]]; do
+				[[ -n "${_line}" && "${_line}" != \#* ]] || continue
+				grep -qxF -- "${_line}" "${_f}" 2> /dev/null || echo "${_line}" || exit 1
+			done < "${_k}" || exit 1
+		) > "${_f}.tmp" && atomic_write "${_f}.tmp" "${_f}" 600 || { rm -f "${_f}.tmp"; exit 1; }
+	fi
+	# PRESET_DISABLE_ROOT_SSH_PASSWORD=yes: root logs in over SSH with a key only. Else nothing changes. The
+	# drop-in is read before "PermitRootLogin yes" of the image: sshd uses the first value.
+	if [[ "${PRESET_DISABLE_ROOT_SSH_PASSWORD:-}" == yes ]]; then
+		# Without a key, key-only would close root SSH: an empty or failed key download
+		# gives an empty list. Keys that root had before count too.
+		# Only valid keys without options count: sshd can refuse or limit a key with options.
+		# Only key types that sshd accepts for root count: no certificates, no DSA. An RSA key
+		# works with rsa-sha2-256 or rsa-sha2-512. ssh-keygen gets the key type and the key data only.
+		_n=$({
+			ssh -Q key-plain
+			echo --
+			sshd -T -C user=root,host=localhost,addr=127.0.0.1 | awk '$1 ~ /^pubkeyaccepted(algorithms|keytypes)$/ { gsub(",", "\n", $2); print $2 }'
+			echo --
+			cat /root/.ssh/authorized_keys
+		} 2> /dev/null | awk '
+			$0 == "--" { part++; next }
+			part == 0 { t[$1]; next }
+			part == 1 { a[$1]; if ($1 ~ /^rsa-sha2-(256|512)$/) a["ssh-rsa"]; next }
+			($1 in t) && ($1 in a) && !($2 in t) { print $1, $2 }' | ssh-keygen -lf - 2> /dev/null | wc -l)
+		# "01-": before other drop-ins, for example 50-cloud-init.conf. The first value wins.
+		# A drop-in of an earlier run goes when key-only is not possible: the warnings stay true.
+		_f="/etc/ssh/sshd_config.d/01-armbian-root-ssh.conf"
+		if ((${_n:-0} == 0)); then
+			rm -f "${_f}"
+			echo "Warning: root has no SSH key, root password login over SSH stays"
+		elif command -v sshd > /dev/null && ! sshd -t 2> /dev/null; then
+			rm -f "${_f}"
+			echo "Warning: the sshd configuration has an error, root password login over SSH stays"
+		elif command -v sshd > /dev/null && ! sshd -T -C user=root,host=localhost,addr=127.0.0.1 2> /dev/null |
+			awk '$1 == "authorizedkeysfile" { for (i = 2; i <= NF; i++) if ($i ~ /^(\.ssh|%h\/\.ssh|\/root\/\.ssh)\/authorized_keys$/) f = 1 } END { exit !f }'; then
+			# The keys above are in a file that sshd does not read for root.
+			rm -f "${_f}"
+			echo "Warning: sshd reads the SSH keys of root from another file, root password login over SSH stays"
+		elif command -v sshd > /dev/null && [[ $(sshd -T -C user=root,host=localhost,addr=127.0.0.1 2> /dev/null |
+			awk '$1 == "pubkeyauthentication" { print $2 }') != yes ]]; then
+			# Without key login, key-only would close root SSH.
+			rm -f "${_f}"
+			echo "Warning: sshd does not accept SSH keys for root, root password login over SSH stays"
+		elif command -v sshd > /dev/null && ! sshd -T -C user=root,host=localhost,addr=127.0.0.1 2> /dev/null |
+			awk '$1 == "authenticationmethods" {
+				# "any", or one list without password and keyboard-interactive: a key alone is enough.
+				for (i = 2; i <= NF; i++) {
+					if ($i == "any") f = 1
+					n = split($i, m, ","); k = 1
+					for (j = 1; j <= n; j++) if (m[j] ~ /^(password|keyboard-interactive)/) k = 0
+					if (k) f = 1
+				}
+			} END { exit !f }'; then
+			# AuthenticationMethods needs a password too: key-only would close root SSH.
+			rm -f "${_f}"
+			echo "Warning: sshd needs a password for root (AuthenticationMethods), root password login over SSH stays"
+		elif grep -qE '^[[:blank:]]*Include[[:blank:]]+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config; then
+			if printf '%s\n' "# armbian-firstlogin: root logs in over SSH with a key only. Read before sshd_config: this value wins." \
+				"PermitRootLogin prohibit-password" > "${_f}.tmp"; then
+				atomic_write "${_f}.tmp" "${_f}" 644 || exit 1
+			else
+				rm -f "${_f}.tmp"
+				exit 1
+			fi
+			# A configuration that sshd refuses must not stop SSH: the drop-in goes again.
+			if command -v sshd > /dev/null && ! sshd -t 2> /dev/null; then
+				rm -f "${_f}"
+				echo "Warning: sshd does not accept the configuration, root password login over SSH stays"
+			else
+				_root_ssh_key_only=1
+			fi
+		else
+			echo "Warning: sshd_config does not include sshd_config.d, root password login over SSH stays"
+		fi
+	fi
 	# Restart ssh.service; on failure preserve /root/.not_logged_in_yet so
 	# firstlogin reruns for recovery. Unlike reload, restart succeeds on an
 	# inactive unit, so this does not loop on a fresh image.
 	systemctl restart ssh.service || exit 1
+	# The effective value: another setting can still win (a Match block, the user's file).
+	if [[ "${_root_ssh_key_only:-}" == 1 ]] && command -v sshd > /dev/null; then
+		# Root from this host (Match User root), over SSH from the client's address too
+		# (Match Address), and the global value.
+		_value=$({
+			for _a in 127.0.0.1 ${SSH_CONNECTION:+"${SSH_CONNECTION%% *}"}; do
+				sshd -T -C "user=root,host=localhost,addr=${_a}"
+			done
+			sshd -T
+		} 2> /dev/null | awk '$1 == "permitrootlogin" && $2 == "yes" { print; exit }')
+		if [[ -n "${_value}" ]]; then
+			echo "Warning: root password login over SSH is still allowed: another sshd setting wins"
+		fi
+		# A Match Host block depends on the name of the client: sshd -T cannot check it here.
+		if cat /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2> /dev/null |
+			grep -qiE '^[[:blank:]]*Match[[:blank:]]+(.*[[:blank:]])?Host([[:blank:]]|=)'; then
+			echo "Warning: a Match Host block in the sshd configuration can allow root password login. Check it."
+		fi
+	fi
 	# All critical configuration is complete. The EXIT trap may now safely
 	# remove the marker; subsequent failures (DM startup, etc.) should not
 	# force a full firstlogin rerun.
 	FIRSTLOGIN_SUCCESS=1
+
+	# Git and GitHub setup last: dotfiles applied before it can bring a .gitconfig.
+	# Settings that exist stay. A failure does not stop the first login.
+	set_git_account
+	set_git_identity
 
 	# rpardini: hacks per-dm, very much legacy stuff that works by a miracle
 	if [[ "${desktop_dm}" == "lightdm" ]] && [ -n "$RealName" ]; then
