@@ -126,7 +126,7 @@ function post_family_tweaks__xiaomi-sheng_local_packages() {
 	# ALSA UCM and Qualcomm sensor configuration, packaged exactly as
 	# debian-sheng ships them (dpkg-deb --build on the vendored trees).
 	local pkg deb
-	for pkg in alsa-xiaomi-sheng sheng-sensors-files; do
+	for pkg in sheng-sensors-files; do
 		[[ -d "${SRC}/packages/bsp/xiaomi-sheng/localdebs/${pkg}" ]] || continue
 		deb="/tmp/armbian-${pkg}.deb"
 		display_alert "$BOARD" "Building local package ${pkg}" "info"
