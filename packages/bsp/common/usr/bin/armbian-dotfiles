@@ -42,7 +42,7 @@ INCLUDE=(
 	.zshrc .zprofile .zshenv .zlogin .p10k.zsh
 	.gitconfig .gitignore_global .config/git
 	.vimrc .gvimrc .nanorc .editorconfig .selected_editor .config/nvim .config/micro
-	.tmux.conf .screenrc .config/tmux .wgetrc .curlrc
+	.tmux.conf .screenrc .config/tmux
 	.Xresources .xinitrc .xprofile
 	.config/fish .config/starship.toml .config/htop .config/btop .config/fastfetch .config/neofetch
 	.config/mc .config/ranger .config/lf .config/mpv .config/fontconfig
@@ -69,6 +69,7 @@ EXCLUDE=(
 	/.ssh /.gnupg /.password-store /.pki /.netrc /.git-credentials /.Xauthority /.ICEauthority
 	/.docker/config.json /.kube /.aws /.azure /.config/gcloud /.config/gh /.config/hub
 	/.config/rclone/rclone.conf /.npmrc /.pypirc /.cargo/credentials /.cargo/credentials.toml
+	/.wgetrc /.curlrc
 	/.local/share/keyrings /.config/pulse/cookie /.config/git/credentials
 	'*.pem' '*.key' '*.p12' '*.pfx' 'id_rsa*' 'id_dsa*' 'id_ecdsa*' 'id_ed25519*'
 	# Browsers and mail: cookies, sessions and saved passwords
@@ -121,9 +122,19 @@ remote_parts() {
 	esac
 }
 
-# A path of the repository that goes into $HOME: it starts with a dot.
+# A path of the repository that goes into $HOME: it starts with a dot, or "add" put it
+# (or a directory above it) into the include list. Never the files of the repository itself.
 is_dotfile() {
-	[[ $1 == .* && $1 != "$IGNORE" && $1 != "$INCLUDE_FILE" && $1 != "$TB_FILE" && $1 != .git/* && $1 != .gitignore ]]
+	local i
+	[[ $1 != "$IGNORE" && $1 != "$INCLUDE_FILE" && $1 != "$TB_FILE" && $1 != .git/* && $1 != .gitignore ]] || return 1
+	is_secret "$1" && return 1
+	[[ $1 == .* ]] && return 0
+	while IFS= read -r i; do
+		i=${i#/}
+		i=${i%/}
+		[[ $1 == "$i" || $1 == "$i"/* ]] && return 0
+	done < <(list_file "$INCLUDE_FILE")
+	return 1
 }
 
 # A git status letter as a word.
@@ -377,10 +388,28 @@ net() {
 	fi
 }
 
+# Files of the ignore list that are not in the history: a commit that a token stopped
+# left them in the clone. rsync keeps them there. Files in the history stay: a removal
+# would remove them on the other systems too.
+prune_ignored() {
+	local p specs=()
+	while IFS= read -r p; do
+		p=${p%/}
+		if [[ $p == /* ]]; then
+			specs+=(":(glob)${p#/}" ":(glob)${p#/}/**")
+		else
+			specs+=(":(glob)**/$p" ":(glob)**/$p/**")
+		fi
+	done < <(list_file "$IGNORE")
+	((${#specs[@]})) || return 0
+	g clean -q -f -- "${specs[@]}"
+}
+
 # Commit the dotfiles of $HOME. Dry run: list them.
 commit() {
 	local st p
 	snapshot || die "rsync failed"
+	prune_ignored || return 1
 	g add -A || return 1
 	# Guard: a file with a token stops the commit.
 	local found
