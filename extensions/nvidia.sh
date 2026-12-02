@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# @description Installs the NVIDIA proprietary driver and builds its kernel module via DKMS, blacklisting `nouveau`. Auto-detects the highest `nvidia-dkms-<N>` in the chroot's apt index (or uses `NVIDIA_DRIVER_VERSION`/Debian `nvidia-kernel-dkms`), forces `INSTALL_HEADERS=yes`, and ships an `armbian-nvidia-autodetect` service: on GPU-less hosts it blacklists the driver at boot and removes it at the next shutdown. Skipped on minimal images and on kernels without a working headers package.
+# @description Installs the NVIDIA proprietary driver and builds its kernel module via DKMS, blacklisting `nouveau`. Auto-detects the highest `nvidia-dkms-<N>` in the chroot's apt index (or uses `NVIDIA_DRIVER_VERSION`/Debian `nvidia-kernel-dkms`), forces `INSTALL_HEADERS=yes`, and ships an `armbian-nvidia-autodetect` service: on GPU-less hosts it blacklists the driver at boot and removes it at the next shutdown. Keeps the driver out of the initramfs. Skipped on minimal images and on kernels without a working headers package.
 
 function extension_finish_config__build_nvidia_kernel_module() {
 	# Deny on minimal CLI images
@@ -50,6 +50,29 @@ function post_repo_customize_image__build_nvidia_kernel_module() {
 		blacklist nvidia_modeset
 		blacklist nvidia_uvm
 	EOF
+
+	# Keep the driver out of the initramfs: about 130 MB with its firmware.
+	# The driver loads from the root file system, before the display manager.
+	# The hook of nvidia-kernel-common adds it also when it is blacklisted.
+	mkdir -p "${SDCARD}/etc/initramfs-tools/hooks"
+	cat <<- 'EOF' > "${SDCARD}/etc/initramfs-tools/hooks/zz-armbian-no-nvidia"
+		#!/bin/sh
+		# Installed by build/extensions/nvidia.sh: no NVIDIA driver in the initramfs.
+		PREREQ="framebuffer-nvidia"
+		prereqs() { echo "$PREREQ"; }
+		case "$1" in
+		prereqs)
+			prereqs
+			exit 0
+			;;
+		esac
+		# New initramfs-tools: hooks queue the modules. mkinitramfs copies them after the hooks.
+		[ -f "${__MODULES_TO_ADD:-}" ] && sed -i '/^nvidia/d' "${__MODULES_TO_ADD}"
+		# Old initramfs-tools: hooks copy the modules at once.
+		find "${DESTDIR}" -path '*/updates/dkms/nvidia*' -name '*.ko*' -delete
+		rm -rf "${DESTDIR}/usr/lib/firmware/nvidia" "${DESTDIR}/lib/firmware/nvidia"
+	EOF
+	chmod 0755 "${SDCARD}/etc/initramfs-tools/hooks/zz-armbian-no-nvidia"
 
 	# Resolve which nvidia-dkms / nvidia-driver package(s) to install.
 	# Four cases:
@@ -153,8 +176,8 @@ function post_family_tweaks__build_nvidia_kernel_module_autodetect() {
 
 # -----------------------------------------------------------------------------
 # Runtime: the driver is installed by default. On a host without NVIDIA
-# hardware, the boot only blacklists the modules. The package removal takes
-# about a minute, so it runs at the next shutdown or reboot, not at boot.
+# hardware, the boot only blacklists the modules. The DKMS removal runs after
+# the display manager starts. The package removal runs at the next shutdown.
 # A live system (boot=live) keeps the packages: the removal frees nothing there.
 # -----------------------------------------------------------------------------
 function install_armbian_nvidia_autodetect_helper() {
@@ -166,8 +189,8 @@ function install_armbian_nvidia_autodetect_helper() {
 		#!/bin/sh
 		# armbian-nvidia-autodetect: installed by build/extensions/nvidia.sh.
 		# start: NVIDIA GPU (PCI vendor 10de) present: enable the driver.
-		#        Else blacklist the driver, remove it from DKMS and mark its
-		#        packages for removal.
+		#        Else blacklist the driver and mark its packages for removal.
+		# dkms:  after the display manager, remove the driver from DKMS.
 		# stop:  at shutdown, remove the marked packages.
 
 		BLACKLIST=/etc/modprobe.d/armbian-nvidia-disabled.conf
@@ -228,14 +251,19 @@ function install_armbian_nvidia_autodetect_helper() {
 				if [ -n "$(installed)" ]; then
 					mkdir -p "${MARK%/*}"
 					: > "$MARK"
-					# Kernel upgrades before the shutdown then do not rebuild the driver.
-					for src in /var/lib/dkms/nvidia*/*/source; do
-						[ -e "$src" ] || continue
-						ver=${src%/source}
-						mod=${ver%/*}
-						dkms remove "${mod##*/}/${ver##*/}" --all > /dev/null 2>&1 || true
-					done
+					systemctl --no-block start armbian-nvidia-dkms.service 2> /dev/null || true
 				fi
+				;;
+			dkms)
+				# Kernel upgrades before the shutdown then do not rebuild the driver.
+				# A separate unit runs this after the desktop starts: it takes seconds.
+				[ -f "$MARK" ] || exit 0
+				for src in /var/lib/dkms/nvidia*/*/source; do
+					[ -e "$src" ] || continue
+					ver=${src%/source}
+					mod=${ver%/*}
+					dkms remove "${mod##*/}/${ver##*/}" --all > /dev/null 2>&1 || true
+				done
 				;;
 			stop)
 				[ -f "$MARK" ] || exit 0
@@ -287,6 +315,20 @@ function install_armbian_nvidia_autodetect_helper() {
 		[Install]
 		WantedBy=multi-user.target
 	AUTODETECT_SERVICE
+
+	# Started by "armbian-nvidia-autodetect start". Not enabled.
+	cat <<- 'DKMS_SERVICE' > "${SDCARD}/etc/systemd/system/armbian-nvidia-dkms.service"
+		[Unit]
+		Description=Remove the unused NVIDIA driver from DKMS
+		Documentation=https://github.com/armbian/build/blob/main/extensions/nvidia.sh
+		After=armbian-nvidia-autodetect.service display-manager.service
+
+		[Service]
+		Type=oneshot
+		ExecStart=/usr/lib/armbian/armbian-nvidia-autodetect dkms
+		Nice=10
+		IOSchedulingClass=idle
+	DKMS_SERVICE
 
 	chroot_sdcard "systemctl enable armbian-nvidia-autodetect.service" ||
 		display_alert "Could not enable armbian-nvidia-autodetect.service in chroot" "${EXTENSION}" "warn"
