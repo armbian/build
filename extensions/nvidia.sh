@@ -277,8 +277,9 @@ function install_armbian_nvidia_autodetect_helper() {
 				# No triggers: the initramfs has no NVIDIA driver (see the hook).
 				# The rebuild waits for the next package job.
 				# The purge can be done already: autoremove then cleans up.
+				# -y: apt rejects a plan that removes a held package.
 				# shellcheck disable=SC2086 # word splitting is intended
-				if sim=$(LC_ALL=C apt-get -s autoremove --purge $pkgs 2> /dev/null); then
+				if sim=$(LC_ALL=C apt-get -s -y autoremove --purge $pkgs 2> /dev/null); then
 					list=$(printf '%s\n' "$sim" | awk '$1 == "Purg" {print $2}')
 				else
 					list=failed

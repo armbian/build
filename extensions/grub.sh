@@ -404,8 +404,11 @@ configure_grub() {
 		grep -q "osprober-" "$cfg" || exit 0
 		cat <<- EOF
 			set timeout_style=menu
-			if [ "\${timeout}" -lt 10 ]; then
-			  set timeout=10
+			# timeout=-1 (recordfail): wait for the user. Keep it.
+			if [ "\${timeout}" -ge 0 ]; then
+			  if [ "\${timeout}" -lt 10 ]; then
+			    set timeout=10
+			  fi
 			fi
 		EOF
 	grubOtherOs
