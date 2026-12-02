@@ -272,8 +272,10 @@ function install_armbian_nvidia_autodetect_helper() {
 				splash display-message "Removing NVIDIA drivers, please wait ..."
 				# A power cut during an earlier removal leaves dpkg interrupted.
 				dpkg --configure -a > /dev/null 2>&1 || true
-				# Apt gives the packages and their unused dependencies. One dpkg run
-				# rebuilds the initramfs once; apt rebuilds it after each phase.
+				# Apt gives the packages and their unused dependencies. Apt rebuilds
+				# the initramfs after each phase, so use one dpkg run.
+				# No triggers: the initramfs has no NVIDIA driver (see the hook).
+				# The rebuild waits for the next package job.
 				# The purge can be done already: autoremove then cleans up.
 				# shellcheck disable=SC2086 # word splitting is intended
 				if sim=$(LC_ALL=C apt-get -s autoremove --purge $pkgs 2> /dev/null); then
@@ -283,7 +285,12 @@ function install_armbian_nvidia_autodetect_helper() {
 				fi
 				# shellcheck disable=SC2086 # word splitting is intended
 				if [ "$list" != failed ] && { [ -z "$list" ] ||
-					DEBIAN_FRONTEND=noninteractive dpkg --purge $list > /dev/null 2>&1; }; then
+					DEBIAN_FRONTEND=noninteractive dpkg --purge --no-triggers $list > /dev/null 2>&1; }; then
+					# Run the other triggers now (ldconfig, icon cache): they are fast.
+					pending=$(dpkg-query -W -f '${Package} ${db:Status-Status}\n' |
+						awk '$2 == "triggers-pending" && $1 != "initramfs-tools" {print $1}')
+					# shellcheck disable=SC2086 # word splitting is intended
+					[ -z "$pending" ] || dpkg --triggers-only $pending > /dev/null 2>&1 || true
 					rm -f "$MARK"
 					log "removed"
 				else
