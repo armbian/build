@@ -43,22 +43,33 @@ function pre_config_uboot_target__gameforce_ace_boot_order() {
 	regular_git diff -u include/configs/rockchip-common.h || true
 }
 
-
 function post_family_config__gameforce_ace_virtual_keyboard() {
 	[[ "${BUILD_DESKTOP}" == "yes" && "${DESKTOP_ENVIRONMENT}" == kde* ]] || return 0
-	display_alert "$BOARD" "adding plasma-keyboard (virtual keyboard)" "info"
-	add_packages_to_image plasma-keyboard
+	local vkbd_pkg="plasma-keyboard"
+	case "${RELEASE}" in
+		bookworm|trixie|noble) vkbd_pkg="maliit-keyboard" ;;
+	esac
+	display_alert "$BOARD" "adding ${vkbd_pkg} (virtual keyboard)" "info"
+	add_packages_to_image "${vkbd_pkg}"
 }
 
 function post_family_tweaks__gameforce_ace() {
 	# Make plasma-keyboard KWin's input method by default (same as
 	# System Settings > Keyboard > Virtual Keyboard). Users can still change it.
 	if [[ "${BUILD_DESKTOP}" == "yes" && "${DESKTOP_ENVIRONMENT}" == kde* ]]; then
-		mkdir -p "${SDCARD}/etc/xdg"
-		cat <<- 'ACE_EOF' >> "${SDCARD}/etc/xdg/kwinrc"
-			[Wayland]
-			InputMethod[$e]=/usr/share/applications/org.kde.plasma.keyboard.desktop
-		ACE_EOF
+		local vkbd_desktop=""
+		if [[ -f "${SDCARD}/usr/share/applications/org.kde.plasma.keyboard.desktop" ]]; then
+			vkbd_desktop="/usr/share/applications/org.kde.plasma.keyboard.desktop"
+		elif [[ -f "${SDCARD}/usr/share/applications/com.github.maliit.keyboard.desktop" ]]; then
+			vkbd_desktop="/usr/share/applications/com.github.maliit.keyboard.desktop"
+		fi
+		if [[ -n "${vkbd_desktop}" ]]; then
+			mkdir -p "${SDCARD}/etc/xdg"
+			cat <<- ACE_EOF >> "${SDCARD}/etc/xdg/kwinrc"
+				[Wayland]
+				InputMethod[\$e]=${vkbd_desktop}
+			ACE_EOF
+		fi
 	fi
 	
 	return 0
