@@ -168,19 +168,17 @@ function pre_umount_final_image__xiaomi-sheng_persist_fstab() {
 function post_family_tweaks__xiaomi-sheng_rootfs() {
 	xiaomi-sheng_is_userspace_supported_alert || return 0
 
-	mv "${SDCARD}"/etc/apt/sources.list.d/armbian.sources.disabled \
-		"${SDCARD}"/etc/apt/sources.list.d/armbian.sources
+	# All packages below are in Debian trixie main. Do not enable the Armbian
+	# repo during the rootfs build: apt.armbian.com is not needed and can be
+	# unreachable (502), which fails the build. unudhcpd is Armbian-only and
+	# only serves USB-gadget networking; this board does not use it.
 	do_with_retries 3 chroot_sdcard_apt_get_update
 	do_with_retries 3 chroot_sdcard_apt_get_install \
-		alsa-ucm-conf qbootctl qrtr-tools unudhcpd dropbear-bin rfkill
+		alsa-ucm-conf qbootctl qrtr-tools dropbear-bin rfkill
 
 	# Touch: Qualcomm SSC userspace (libssc) + NT36532E touch host processor.
 	install_deb_chroot "${SRC}/packages/bsp/xiaomi-sheng/libssc_0.4.2-1_arm64.deb"
 	install_deb_chroot "${SRC}/packages/bsp/xiaomi-sheng/xiaomi-sheng-thp_0.3.9_arm64.deb"
-
-	mv "${SDCARD}"/etc/apt/sources.list.d/armbian.sources \
-		"${SDCARD}"/etc/apt/sources.list.d/armbian.sources.disabled
-	do_with_retries 3 chroot_sdcard_apt_get_update
 
 	mkdir -p "${SDCARD}/mnt/sheng-persist" "${SDCARD}/usr/lib/firmware/ath12k/WCN7850/hw2.0"
 	ln -fs /mnt/sheng-persist/kiwi_v2/wlan_mac.bin \
