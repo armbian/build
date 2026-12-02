@@ -11,7 +11,7 @@ declare -g BOARD_VENDOR="xiaomi"
 declare -g BOARD_MAINTAINER="xindaowei0"
 declare -g INTRODUCED="2024"
 declare -g BOARDFAMILY="sm8550-sheng"
-declare -g KERNEL_TARGET="current,edge"
+declare -g KERNEL_TARGET="current"
 declare -g KERNEL_TEST_TARGET="current"
 declare -g EXTRAWIFI="no"
 declare -g BOOTCONFIG="none"
@@ -72,16 +72,6 @@ function post_family_tweaks_bsp__xiaomi-sheng_assets() {
 		$destination/etc/modprobe.d/sheng-wlan.conf
 	install -Dm644 $SRC/packages/bsp/xiaomi-sheng/usr/lib/systemd/system/sheng-wlan.service \
 		$destination/usr/lib/systemd/system/sheng-wlan.service
-
-	# Xiaomi MiPPS/PPS charger authentication (needs the edge kernel).
-	if [[ "$BRANCH" == "edge" ]]; then
-		install -Dm755 $SRC/packages/bsp/xiaomi-sheng/xiaomi-mipps-auth \
-			$destination/usr/libexec/xiaomi-mipps-auth
-		install -Dm644 $SRC/packages/bsp/xiaomi-sheng/xiaomi-mipps-auth.service \
-			$destination/usr/lib/systemd/system/xiaomi-mipps-auth.service
-		install -Dm644 $SRC/packages/bsp/xiaomi-sheng/90-xiaomi-mipps-auth.rules \
-			$destination/usr/lib/udev/rules.d/90-xiaomi-mipps-auth.rules
-	fi
 
 	# Update the ABL boot image from the kernel postinst (no extra tooling).
 	install -Dm655 $SRC/packages/bsp/xiaomi-sheng/zz-update-abl-kernel \
@@ -151,7 +141,6 @@ function post_family_tweaks__xiaomi-sheng_rootfs() {
 	chroot_sdcard systemctl enable qbootctl.service
 	chroot_sdcard systemctl enable sheng-ucm-init.service
 	chroot_sdcard systemctl enable sheng-wlan.service
-	[[ "$BRANCH" == "edge" ]] && chroot_sdcard systemctl enable xiaomi-mipps-auth.service
 	return 0
 }
 
