@@ -190,18 +190,3 @@ function post_family_tweaks__xiaomi-sheng_rootfs() {
 	chroot_sdcard systemctl enable sheng-diag.service
 	return 0
 }
-
-# ---------------------------------------------------------------------------
-# Armbian repo: apt.armbian.com returns 502 from the build runners. Use the
-# Tsinghua mirror for the rootfs cache build and the image build.
-# ---------------------------------------------------------------------------
-function custom_apt_repo__xiaomi-sheng_mirror() {
-	local sources
-	for sources in \
-		"${SDCARD}/etc/apt/sources.list.d/armbian.sources" \
-		"${SDCARD}/etc/apt/sources.list.d/armbian.sources.disabled"; do
-		[[ -f "${sources}" ]] || continue
-		sed -i 's#^URIs:.*#URIs: http://mirrors.tuna.tsinghua.edu.cn/armbian#' "${sources}"
-	done
-	return 0
-}
