@@ -222,6 +222,14 @@ function install_armbian_nvidia_autodetect_helper() {
 				awk 'substr($1, 2, 1) != "n" {print $2}' | tr '\n' ' '
 		}
 
+		# Packages that apt purges with the driver packages: their unused dependencies too.
+		# -y: apt rejects a plan that removes a held package. "failed": no plan.
+		plan() {
+			# shellcheck disable=SC2086 # word splitting is intended
+			sim=$(LC_ALL=C apt-get -s -y autoremove --purge $1 2> /dev/null) || { echo failed; return; }
+			printf '%s\n' "$sim" | awk '$1 == "Purg" {print $2}'
+		}
+
 		case "${1:-start}" in
 			start)
 				command -v lspci > /dev/null 2>&1 || exit 0
@@ -277,12 +285,20 @@ function install_armbian_nvidia_autodetect_helper() {
 				# No triggers: the initramfs has no NVIDIA driver (see the hook).
 				# The rebuild waits for the next package job.
 				# The purge can be done already: autoremove then cleans up.
-				# -y: apt rejects a plan that removes a held package.
-				# shellcheck disable=SC2086 # word splitting is intended
-				if sim=$(LC_ALL=C apt-get -s -y autoremove --purge $pkgs 2> /dev/null); then
-					list=$(printf '%s\n' "$sim" | awk '$1 == "Purg" {print $2}')
-				else
-					list=failed
+				list=$(plan "$pkgs")
+				# Apt also purges packages of the user that need a driver library, for
+				# example nvidia-cuda-dev. Then keep the libraries and these packages.
+				user=$(apt-mark showmanual 2> /dev/null | awk -v list="$list" -v pkgs="$pkgs" '
+					BEGIN {
+						n = split(pkgs, p, " "); for (i = 1; i <= n; i++) { sub(/:.*/, "", p[i]); req[p[i]] = 1 }
+						n = split(list, l, "\n"); for (i = 1; i <= n; i++) { sub(/:.*/, "", l[i]); purge[l[i]] = 1 }
+					}
+					{ sub(/:.*/, "", $1); if (($1 in purge) && !($1 in req)) print $1 }' | tr '\n' ' ')
+				if [ "$list" != failed ] && [ -n "$user" ]; then
+					log "keeping the NVIDIA libraries for ${user% }"
+					# shellcheck disable=SC2086 # word splitting is intended
+					pkgs=$(printf '%s\n' $pkgs | grep -v '^libnvidia-compute' | tr '\n' ' ')
+					list=$(plan "$pkgs")
 				fi
 				# shellcheck disable=SC2086 # word splitting is intended
 				if [ "$list" != failed ] && { [ -z "$list" ] ||
@@ -291,9 +307,12 @@ function install_armbian_nvidia_autodetect_helper() {
 					pending=$(dpkg-query -W -f '${Package} ${db:Status-Status}\n' |
 						awk '$2 == "triggers-pending" && $1 != "initramfs-tools" {print $1}')
 					# shellcheck disable=SC2086 # word splitting is intended
-					[ -z "$pending" ] || dpkg --triggers-only $pending > /dev/null 2>&1 || true
-					rm -f "$MARK"
-					log "removed"
+					if [ -z "$pending" ] || dpkg --triggers-only $pending > /dev/null 2>&1; then
+						rm -f "$MARK"
+						log "removed"
+					else
+						log "triggers failed; they run again at the next shutdown"
+					fi
 				else
 					log "removal failed; it runs again at the next shutdown"
 				fi
