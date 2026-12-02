@@ -1,0 +1,276 @@
+From f30092c7e42573b92f53376f4e3150340592a676 Mon Sep 17 00:00:00 2001
+From: Jianfeng Liu <liujianfeng1994@gmail.com>
+Date: Fri, 11 Dec 2026 11:14:54 +0800
+Subject: [PATCH] arm: qcom: select the Elish panel from ABL bootargs
+
+Read the panel identifier from the original ABL FDT before relocation and use the detected BOE or CSOT panel in the EFI payload DT.
+
+Set the live model before SMBIOS initialization so SMBIOS and the payload DT use the same product name. Keep the default DT for unknown or ambiguous input.
+---
+ arch/arm/mach-snapdragon/Makefile    |   1 +
+ arch/arm/mach-snapdragon/board.c     |  18 +++++
+ arch/arm/mach-snapdragon/elish.c     | 112 +++++++++++++++++++++++++++
+ arch/arm/mach-snapdragon/elish.h     |  17 ++++
+ arch/arm/mach-snapdragon/of_fixup.c  |  22 +++++-
+ arch/arm/mach-snapdragon/qcom-priv.h |   2 +
+ 6 files changed, 170 insertions(+), 2 deletions(-)
+ create mode 100644 arch/arm/mach-snapdragon/elish.c
+ create mode 100644 arch/arm/mach-snapdragon/elish.h
+
+diff --git a/arch/arm/mach-snapdragon/Makefile b/arch/arm/mach-snapdragon/Makefile
+index 343e825c6fd..92e0bc16916 100644
+--- a/arch/arm/mach-snapdragon/Makefile
++++ b/arch/arm/mach-snapdragon/Makefile
+@@ -3,5 +3,6 @@
+ # (C) Copyright 2015 Mateusz Kulikowski <mateusz.kulikowski@gmail.com>
+ 
+ obj-y += board.o
++obj-y += elish.o
+ obj-$(CONFIG_EFI_HAVE_CAPSULE_SUPPORT) += capsule_update.o
+ obj-$(CONFIG_OF_LIVE) += of_fixup.o
+diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
+index 35735f1551c..8af2bfbb4ba 100644
+--- a/arch/arm/mach-snapdragon/board.c
++++ b/arch/arm/mach-snapdragon/board.c
+@@ -39,6 +39,9 @@ DECLARE_GLOBAL_DATA_PTR;
+ 
+ enum qcom_boot_source qcom_boot_source __section(".data") = 0;
+ 
++/* Preserve ABL's detection across BSS clearing and relocation. */
++enum qcom_elish_panel qcom_elish_panel __section(".data") = QCOM_ELISH_PANEL_UNKNOWN;
++
+ static struct mm_region rbx_mem_map[CONFIG_NR_DRAM_BANKS + 2] = { { 0 } };
+ 
+ struct mm_region *mem_map = rbx_mem_map;
+@@ -258,6 +261,9 @@ int board_fdt_blob_setup(void **fdtp)
+ 		ret = 0;
+ 	}
+ 
++	if (!fdt_node_check_compatible(*fdtp, 0, "xiaomi,elish"))
++		qcom_elish_panel = qcom_elish_detect_panel(external_valid ? external_fdt : NULL);
++
+ 	qcom_psci_fixup(*fdtp);
+ 
+ 	return ret;
+@@ -572,6 +578,18 @@ int board_late_init(void)
+ 		       fdt32_to_cpu(fdt_blob->totalsize));
+ 
+ 	configure_env();
++	if (!fdt_node_check_compatible(gd->fdt_blob, 0, "xiaomi,elish")) {
++		const char *panel = "unknown";
++
++		if (qcom_elish_panel != QCOM_ELISH_PANEL_UNKNOWN) {
++			panel = qcom_elish_panel == QCOM_ELISH_PANEL_BOE ? "BOE" : "CSOT";
++			env_set("fdtfile", qcom_elish_panel == QCOM_ELISH_PANEL_BOE ?
++				"qcom/sm8250-xiaomi-elish-boe.dtb" :
++				"qcom/sm8250-xiaomi-elish-csot.dtb");
++		}
++		printf("ELISH panel: source=ABL-bootargs; detected=%s%s\n", panel,
++		       qcom_elish_panel == QCOM_ELISH_PANEL_UNKNOWN ? "; keeping image DT" : "");
++	}
+ 	qcom_late_init();
+ 
+ 	qcom_show_boot_source();
+diff --git a/arch/arm/mach-snapdragon/elish.c b/arch/arm/mach-snapdragon/elish.c
+new file mode 100644
+index 00000000000..ba64d8ea856
+--- /dev/null
++++ b/arch/arm/mach-snapdragon/elish.c
+@@ -0,0 +1,112 @@
++// SPDX-License-Identifier: GPL-2.0+
++
++#include <linux/libfdt.h>
++
++#include "elish.h"
++
++enum qcom_elish_panel qcom_elish_detect_panel(const void *abl_fdt)
++{
++	static const char key[] = "msm_drm.dsi_display0=";
++	static const char boe[] = "qcom,mdss_dsi_k81_35_02_0b_dual_cphy_video";
++	static const char csot[] = "qcom,mdss_dsi_k81_42_02_0a_dual_cphy_video";
++	enum qcom_elish_panel panel = QCOM_ELISH_PANEL_UNKNOWN;
++	const char *arg, *value;
++	int chosen, size;
++	size_t len, value_len;
++	bool found = false;
++
++	if (!abl_fdt || fdt_check_header(abl_fdt))
++		return QCOM_ELISH_PANEL_UNKNOWN;
++
++	chosen = fdt_path_offset(abl_fdt, "/chosen");
++	if (chosen < 0)
++		return QCOM_ELISH_PANEL_UNKNOWN;
++	arg = fdt_getprop(abl_fdt, chosen, "bootargs", &size);
++	if (!arg || size <= 0 || arg[size - 1])
++		return QCOM_ELISH_PANEL_UNKNOWN;
++
++	while (*arg) {
++		arg += strspn(arg, " \t\r\n");
++		len = strcspn(arg, " \t\r\n");
++		if (len >= sizeof(key) - 1 &&
++		    !strncmp(arg, key, sizeof(key) - 1)) {
++			/* Do not guess if the bootloader supplied duplicate options. */
++			if (found)
++				return QCOM_ELISH_PANEL_UNKNOWN;
++			found = true;
++			value = arg + sizeof(key) - 1;
++			/* ABL may append ':' and a display configuration suffix. */
++			value_len = strcspn(value, ": \t\r\n");
++			if (value_len == sizeof(boe) - 1 &&
++			    !strncmp(value, boe, value_len))
++				panel = QCOM_ELISH_PANEL_BOE;
++			else if (value_len == sizeof(csot) - 1 &&
++				 !strncmp(value, csot, value_len))
++				panel = QCOM_ELISH_PANEL_CSOT;
++		}
++		arg += len;
++	}
++
++	return panel;
++}
++
++const char *qcom_elish_get_model(enum qcom_elish_panel panel)
++{
++	switch (panel) {
++	case QCOM_ELISH_PANEL_BOE:
++		return "Xiaomi Mi Pad 5 Pro (BOE)";
++	case QCOM_ELISH_PANEL_CSOT:
++		return "Xiaomi Mi Pad 5 Pro (CSOT)";
++	default:
++		return NULL;
++	}
++}
++
++int qcom_elish_fixup_fdt(void *fdt, enum qcom_elish_panel panel)
++{
++	static const char boe[] = "xiaomi,elish-boe\0xiaomi,elish\0qcom,sm8250";
++	static const char csot[] = "xiaomi,elish-csot\0xiaomi,elish\0qcom,sm8250";
++	static const char boe_panel[] = "xiaomi,elish-boe-nt36523\0novatek,nt36523";
++	static const char csot_panel[] = "xiaomi,elish-csot-nt36523\0novatek,nt36523";
++	const char *compat, *model, *panel_compat;
++	int ret, node, compat_size, panel_size;
++
++	if (fdt_node_check_compatible(fdt, 0, "xiaomi,elish"))
++		return 0;
++
++	switch (panel) {
++	case QCOM_ELISH_PANEL_BOE:
++		compat = boe;
++		compat_size = sizeof(boe);
++		panel_compat = boe_panel;
++		panel_size = sizeof(boe_panel);
++		break;
++	case QCOM_ELISH_PANEL_CSOT:
++		compat = csot;
++		compat_size = sizeof(csot);
++		panel_compat = csot_panel;
++		panel_size = sizeof(csot_panel);
++		break;
++	default:
++		return 0;
++	}
++	model = qcom_elish_get_model(panel);
++
++	ret = fdt_setprop(fdt, 0, "compatible", compat, compat_size);
++	if (ret)
++		return ret;
++	ret = fdt_setprop_string(fdt, 0, "model", model);
++	if (ret)
++		return ret;
++
++	/* Keep the firmware's panel node consistent with its detected identity. */
++	node = fdt_node_offset_by_compatible(fdt, -1, "xiaomi,elish-boe-nt36523");
++	if (node == -FDT_ERR_NOTFOUND)
++		node = fdt_node_offset_by_compatible(fdt, -1, "xiaomi,elish-csot-nt36523");
++	if (node == -FDT_ERR_NOTFOUND)
++		return 0;
++	if (node < 0)
++		return node;
++
++	return fdt_setprop(fdt, node, "compatible", panel_compat, panel_size);
++}
+diff --git a/arch/arm/mach-snapdragon/elish.h b/arch/arm/mach-snapdragon/elish.h
+new file mode 100644
+index 00000000000..03163471619
+--- /dev/null
++++ b/arch/arm/mach-snapdragon/elish.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __QCOM_ELISH_H__
++#define __QCOM_ELISH_H__
++
++enum qcom_elish_panel {
++	QCOM_ELISH_PANEL_UNKNOWN,
++	QCOM_ELISH_PANEL_BOE,
++	QCOM_ELISH_PANEL_CSOT,
++};
++
++extern enum qcom_elish_panel qcom_elish_panel;
++
++enum qcom_elish_panel qcom_elish_detect_panel(const void *abl_fdt);
++const char *qcom_elish_get_model(enum qcom_elish_panel panel);
++int qcom_elish_fixup_fdt(void *fdt, enum qcom_elish_panel panel);
++
++#endif /* __QCOM_ELISH_H__ */
+diff --git a/arch/arm/mach-snapdragon/of_fixup.c b/arch/arm/mach-snapdragon/of_fixup.c
+index 374e6262db4..afeee6a6f6f 100644
+--- a/arch/arm/mach-snapdragon/of_fixup.c
++++ b/arch/arm/mach-snapdragon/of_fixup.c
+@@ -31,6 +31,8 @@
+ #include <tee/optee.h>
+ #include <time.h>
+ 
++#include "elish.h"
++
+ /**
+  * find_ssphy_node() - Find the super-speed PHY node referenced by DWC3
+  * @dwc3: DWC3 device node
+@@ -267,9 +269,25 @@ static void add_optee_node(struct device_node *root)
+ 		debug(#func " took %lluus\n", timer_get_us() - start); \
+ 	} while (0)
+ 
++static int fixup_elish_model(struct device_node *root)
++{
++	const char *model = qcom_elish_get_model(qcom_elish_panel);
++
++	if (!model || !of_device_is_compatible(root, "xiaomi,elish", NULL, NULL))
++		return 0;
++
++	/* SMBIOS reads the live tree before the payload DT fixups run. */
++	return of_write_prop(root, "model", strlen(model) + 1, model);
++}
++
+ static int qcom_of_fixup_nodes(void * __maybe_unused ctx, struct event *event)
+ {
+ 	struct device_node *root = event->data.of_live_built.root;
++	int ret;
++
++	ret = fixup_elish_model(root);
++	if (ret)
++		return ret;
+ 
+ 	time_call(fixup_usb_nodes, root);
+ 
+@@ -281,7 +299,7 @@ static int qcom_of_fixup_nodes(void * __maybe_unused ctx, struct event *event)
+ 
+ EVENT_SPY_FULL(EVT_OF_LIVE_BUILT, qcom_of_fixup_nodes);
+ 
+-int ft_board_setup(void __maybe_unused *blob, struct bd_info __maybe_unused *bd)
++int ft_board_setup(void *blob, struct bd_info __maybe_unused *bd)
+ {
+-	return 0;
++	return qcom_elish_fixup_fdt(blob, qcom_elish_panel);
+ }
+diff --git a/arch/arm/mach-snapdragon/qcom-priv.h b/arch/arm/mach-snapdragon/qcom-priv.h
+index b8bf574e8bb..c48b2cdb53d 100644
+--- a/arch/arm/mach-snapdragon/qcom-priv.h
++++ b/arch/arm/mach-snapdragon/qcom-priv.h
+@@ -3,6 +3,8 @@
+ #ifndef __QCOM_PRIV_H__
+ #define __QCOM_PRIV_H__
+ 
++#include "elish.h"
++
+ /**
+  * enum qcom_boot_source - Track where we got loaded from.
+  * Used for capsule update logic.
