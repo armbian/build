@@ -148,6 +148,21 @@ function post_family_tweaks__xiaomi-sheng_local_packages() {
 }
 
 # ---------------------------------------------------------------------------
+# persist mount: appended after Armbian rebuilt /etc/fstab (create_fs wipes it
+# during image assembly), otherwise the stock persist partition -- and the
+# original WLAN MAC inside it -- is never mounted.
+# ---------------------------------------------------------------------------
+function pre_umount_final_image__xiaomi-sheng_persist_fstab() {
+	[[ -f "${SDCARD}/etc/fstab" ]] || return 0
+	if ! grep -q "PARTLABEL=persist" "${SDCARD}/etc/fstab"; then
+		echo "PARTLABEL=persist /mnt/sheng-persist ext4 ro,noload,nosuid,nodev,noexec,nofail,x-systemd.device-timeout=10s 0 0" \
+			>> "${SDCARD}/etc/fstab"
+		display_alert "$BOARD" "Added persist mount to /etc/fstab" "info"
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------------------
 # Rootfs: userspace daemons, persist mount, services
 # ---------------------------------------------------------------------------
 function post_family_tweaks__xiaomi-sheng_rootfs() {
@@ -167,11 +182,6 @@ function post_family_tweaks__xiaomi-sheng_rootfs() {
 		"${SDCARD}"/etc/apt/sources.list.d/armbian.sources.disabled
 	do_with_retries 3 chroot_sdcard_apt_get_update
 
-	# persist (stock Android partition, read-only) holds the WLAN MAC.
-	if ! grep -q "PARTLABEL=persist" "${SDCARD}/etc/fstab"; then
-		echo "PARTLABEL=persist /mnt/sheng-persist ext4 ro,noload,nosuid,nodev,noexec,nofail,x-systemd.device-timeout=10s 0 0" \
-			>> "${SDCARD}/etc/fstab"
-	fi
 	mkdir -p "${SDCARD}/mnt/sheng-persist" "${SDCARD}/usr/lib/firmware/ath12k/WCN7850/hw2.0"
 	ln -fs /mnt/sheng-persist/kiwi_v2/wlan_mac.bin \
 		"${SDCARD}/usr/lib/firmware/ath12k/WCN7850/hw2.0/wlan_mac.bin"
