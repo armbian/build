@@ -192,13 +192,16 @@ function post_family_tweaks__xiaomi-sheng_rootfs() {
 }
 
 # ---------------------------------------------------------------------------
-# Armbian repo: apt.armbian.com is not reachable from the build (502). Point
-# the shipped source at the Tsinghua mirror, which also helps Chinese users.
+# Armbian repo: apt.armbian.com returns 502 from the build runners. Use the
+# Tsinghua mirror for the rootfs cache build and the image build.
 # ---------------------------------------------------------------------------
 function custom_apt_repo__xiaomi-sheng_mirror() {
-	[[ "${CUSTOM_REPO_WHEN:-}" == "image-late" ]] || return 0
-	local sources="${SDCARD}/etc/apt/sources.list.d/armbian.sources"
-	[[ -f "${sources}" ]] || return 0
-	sed -i 's#^URIs:.*#URIs: http://mirrors.tuna.tsinghua.edu.cn/armbian#' "${sources}"
-	display_alert "$BOARD" "Using Tsinghua mirror for the Armbian repo" "info"
+	local sources
+	for sources in \
+		"${SDCARD}/etc/apt/sources.list.d/armbian.sources" \
+		"${SDCARD}/etc/apt/sources.list.d/armbian.sources.disabled"; do
+		[[ -f "${sources}" ]] || continue
+		sed -i 's#^URIs:.*#URIs: http://mirrors.tuna.tsinghua.edu.cn/armbian#' "${sources}"
+	done
+	return 0
 }
