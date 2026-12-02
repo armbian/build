@@ -1,0 +1,95 @@
+name: Build Armbian image (Xiaomi Pad 6S Pro / sheng, ABL boot)
+
+on:
+  push:
+    branches: [sheng-abl, sheng-clean]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Kernel branch (current = sheng-7.3.6, edge = sheng-7.1.8)"
+        type: choice
+        options: [current, edge]
+        default: current
+      release:
+        description: "Userspace"
+        type: choice
+        options: [trixie, noble]
+        default: trixie
+      minimal:
+        description: "Minimal image (no desktop)"
+        type: boolean
+        default: true
+
+concurrency:
+  group: sheng-${{ inputs.branch || 'current' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
+          sudo apt-get purge -y -qq firefox google-chrome-stable microsoft-edge-stable 2>/dev/null || true
+          sudo docker system prune -af || true
+          df -h / | tail -1
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Cross-compile prerequisites
+        run: |
+          set -x
+          sudo apt-get update -qq || sudo apt-get update || true
+          for i in 1 2 3; do
+            if sudo apt-get install -y -qq qemu-user-static binfmt-support; then break; fi
+            echo "apt install failed (attempt $i), retrying"; sleep 10
+          done
+          (sudo systemctl restart systemd-binfmt 2>/dev/null || true)
+          ls -l /usr/bin/qemu-aarch64-static || true
+          git fetch --tags --force --quiet || true
+
+      - name: Build image
+        shell: bash
+        run: |
+          set -x
+          ./compile.sh \
+            BOARD=xiaomi-sheng \
+            BRANCH=${{ inputs.branch || 'current' }} \
+            RELEASE=${{ inputs.release || 'trixie' }} \
+            BUILD_MINIMAL=${{ inputs.minimal == false && 'no' || 'yes' }} \
+            BUILD_DESKTOP=no \
+            KERNEL_CONFIGURE=no \
+            KERNEL_BTF=no \
+            CLEAN_LEVEL="" \
+            PROGRESS_DISPLAY=plain \
+            COMPRESS_OUTPUTIMAGE=xz
+
+      - name: Show results
+        if: always()
+        run: |
+          df -h / | tail -1
+          ls -lh output/images/ 2>/dev/null || true
+
+      - name: Upload images
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-${{ inputs.branch || 'current' }}-${{ inputs.release || 'trixie' }}
+          path: output/images/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ inputs.branch || 'current' }}
+          path: output/logs/
+          retention-days: 7
+          if-no-files-found: warn
