@@ -56,12 +56,10 @@ function post_family_tweaks__gameforce_ace() {
 	if [[ "${BUILD_DESKTOP}" == "yes" && "${DESKTOP_ENVIRONMENT}" == kde* ]]; then
 		mkdir -p "${SDCARD}/etc/xdg"
 		cat <<- 'ACE_EOF' >> "${SDCARD}/etc/xdg/kwinrc"
-[Wayland]
-InputMethod[$e]=/usr/share/applications/org.kde.plasma.keyboard.desktop
-VirtualKeyboardEnabled=true
-ACE_EOF
+			[Wayland]
+			InputMethod[$e]=/usr/share/applications/org.kde.plasma.keyboard.desktop
+		ACE_EOF
 	fi
 	
-
 	return 0
 }
