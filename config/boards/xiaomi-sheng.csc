@@ -190,3 +190,15 @@ function post_family_tweaks__xiaomi-sheng_rootfs() {
 	chroot_sdcard systemctl enable sheng-diag.service
 	return 0
 }
+
+# ---------------------------------------------------------------------------
+# Armbian repo: apt.armbian.com is not reachable from the build (502). Point
+# the shipped source at the Tsinghua mirror, which also helps Chinese users.
+# ---------------------------------------------------------------------------
+function custom_apt_repo__xiaomi-sheng_mirror() {
+	[[ "${CUSTOM_REPO_WHEN:-}" == "image-late" ]] || return 0
+	local sources="${SDCARD}/etc/apt/sources.list.d/armbian.sources"
+	[[ -f "${sources}" ]] || return 0
+	sed -i 's#^URIs:.*#URIs: http://mirrors.tuna.tsinghua.edu.cn/armbian#' "${sources}"
+	display_alert "$BOARD" "Using Tsinghua mirror for the Armbian repo" "info"
+}
