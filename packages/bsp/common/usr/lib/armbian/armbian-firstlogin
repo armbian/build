@@ -892,6 +892,152 @@ ask_keyboard() {
 	PRESET_KEYBOARD_VARIANT="${variant}"
 }
 
+# GitHub sign-in of armbian-firstrun-gui. PRESET_GIT_HOME holds the SSH key of this
+# device (on the account for signed commits), known_hosts lines for github.com, the
+# login name and the commit email. With the file "push", the key is on the account for
+# push too, and hosts.yml holds the gh login. Without it, the device only signs commits.
+# Git settings that already exist (from dotfiles) stay. A failure does not stop the setup.
+# Git identity of a looked-up account without a GitHub sign-in: PRESET_GIT_EMAIL (the
+# public email, or the noreply address) and the full name. No signing. Settings that
+# exist (from dotfiles) stay.
+set_git_identity() {
+	local user="${RealUserName:-}" email="${PRESET_GIT_EMAIL:-}" home
+	[[ -n $user && -n $email && -z ${PRESET_GIT_HOME:-} ]] || return 0
+	command -v git > /dev/null || return 0
+	home="/home/$user"
+	local key value
+	for key in user.name user.email; do
+		runuser -u "$user" -- env HOME="$home" git config --global --get "$key" > /dev/null && continue
+		[[ $key == user.name ]] && value="${RealName:-$user}" || value="$email"
+		runuser -u "$user" -- env HOME="$home" git config --global "$key" "$value" ||
+			echo "Warning: git $key not set"
+	done
+}
+
+set_git_account() {
+	local src="${PRESET_GIT_HOME:-}" user="${RealUserName:-}"
+	[[ -n $src && -n $user ]] || return 0
+	if [[ $src != /run/armbian-firstrun-gui.git || -L $src || ! -d $src ]]; then
+		echo "Warning: PRESET_GIT_HOME is not the wizard directory, GitHub setup skipped"
+		return 0
+	fi
+	local home="/home/$user" group login email key ok=1 pub=1 push=0 sshcfg=1
+	[[ -e $src/push ]] && push=1
+	# Copy a file of the preset for the user. A temporary name first: a failed copy
+	# leaves no partial file that a new run would keep.
+	_install() {
+		install -m "$1" -o "$user" -g "$group" "$2" "$3.tmp" && mv -f "$3.tmp" "$3" || { rm -f "$3.tmp"; false; }
+	}
+	# Append a line. A file without a final newline gets one first.
+	_append() {
+		{ [[ ! -s $2 || -z $(tail -c 1 "$2") ]] || echo; echo "$1"; } >> "$2"
+	}
+	# Append a line with the permissions of the user: root does not change the owner.
+	_append_user() {
+		runuser -u "$user" -- bash -c '{ [[ ! -s $2 || -z $(tail -c 1 "$2") ]] || echo; echo "$1"; } >> "$2"' _ "$1" "$2"
+	}
+	group=$(id -gn "$user") || return 0
+	login=$(< "$src/login") || ok=0
+	email=$(< "$src/email") || ok=0
+	# Without an email, git gets no identity and no signer entry. The files stay for a new try.
+	[[ -n $email ]] || ok=0
+	echo "GitHub: setting up the account ${login} on this device"
+
+	mkdir -p "$home/.ssh" && chown "$user:$group" "$home/.ssh" && chmod 700 "$home/.ssh" || ok=0
+	# An existing default key stays: the device key then gets its own name, and SSH
+	# uses it for github.com. A new run after a failure finds the same key again.
+	key="$home/.ssh/id_ed25519"
+	if [[ -e $key ]] && ! cmp -s "$key" "$src/id_ed25519"; then
+		key="$home/.ssh/id_ed25519_github"
+		if [[ -e $key ]] && ! cmp -s "$key" "$src/id_ed25519"; then
+			echo "Warning: $key exists, GitHub setup skipped"
+			unset -f _append _append_user _install
+			return 0
+		fi
+	fi
+	# OpenSSH tries the identities in order: a key from the dotfiles for another account
+	# can log in first. The device key must be the first identity for a push (git@github.com).
+	local first
+	first=$(runuser -u "$user" -- env HOME="$home" ssh -G git@github.com 2> /dev/null | grep -m1 '^identityfile ')
+	first=${first#identityfile }
+	if ((push)) && [[ $first != "$key" && $first != "~/.ssh/${key##*/}" ]]; then
+		# The block goes first. "Host *" then gives the rest of the file its global scope again.
+		runuser -u "$user" -- bash -c 'old=$(cat "$1" 2> /dev/null) || old=
+			{ printf "Host github.com\n\tIdentityFile %s\n" "$2"; [[ -z $old ]] || printf "Host *\n%s\n" "$old"; } > "$1" &&
+			chmod 600 "$1"' _ "$home/.ssh/config" "$key" || ok=0 sshcfg=0
+	fi
+	# Signing needs both halves of the key.
+	_install 600 "$src/id_ed25519" "$key" || ok=0 pub=0
+	_install 644 "$src/id_ed25519.pub" "$key.pub" || ok=0 pub=0
+	local line
+	while IFS= read -r line; do
+		grep -qxF -- "$line" "$home/.ssh/known_hosts" 2> /dev/null || _append "$line" "$home/.ssh/known_hosts" || ok=0
+	done < "$src/known_hosts" || ok=0
+	[[ -e $home/.ssh/known_hosts ]] && chown "$user:$group" "$home/.ssh/known_hosts"
+
+	# The gh login: gh works at once, also when it is installed later.
+	if [[ -f $src/hosts.yml && ! -e $home/.config/gh/hosts.yml ]]; then
+		mkdir -p "$home/.config/gh" &&
+			_install 600 "$src/hosts.yml" "$home/.config/gh/hosts.yml" &&
+			chown "$user:$group" "$home/.config" "$home/.config/gh" || ok=0
+	fi
+
+	if command -v git > /dev/null; then
+		_git_get() { runuser -u "$user" -- env HOME="$home" git config --global --get "$1"; }
+		# A failed write counts as a failure of the setup.
+		_git_set() {
+			_git_get "$1" > /dev/null && return 0
+			runuser -u "$user" -- env HOME="$home" git config --global "$1" "$2" && return 0
+			ok=0
+			return 1
+		}
+		_git_set user.name "${RealName:-$login}"
+		[[ -z $email ]] || _git_set user.email "$email"
+		# Pushes to GitHub use the key of this device. Clones stay anonymous.
+		((!pub || !push || !sshcfg)) || _git_set url.git@github.com:.pushInsteadOf https://github.com/
+		# Sign with the key of this device, unless the dotfiles chose another signing key
+		# or another format (OpenPGP). The key of this device: a new run completes the setup.
+		local format signing
+		format=$(_git_get gpg.format) || true
+		signing=$(_git_get user.signingkey) || true
+		if ((!pub)); then
+			ok=0
+		elif [[ (-z $signing || $signing == "$key.pub") && (-z $format || $format == ssh) ]]; then
+			# Signing on only when the key settings are written.
+			if _git_set gpg.format ssh && _git_set user.signingkey "$key.pub"; then
+				_git_set commit.gpgSign true
+				_git_set tag.gpgSign true
+			fi
+			# Local check of the signatures: git log --show-signature. Existing entries stay.
+			_git_set gpg.ssh.allowedSignersFile "$home/.ssh/allowed_signers"
+			local signers entry
+			signers=$(_git_get gpg.ssh.allowedSignersFile) || true
+			signers="${signers/#\~/$home}"
+			entry="$email namespaces=\"git\" $(< "$key.pub")"
+			# A relative path is in each repository: it stays as it is.
+			if [[ -n $email && $signers == /* ]] && ! grep -qxF -- "$entry" "$signers" 2> /dev/null; then
+				# A shared file (for example /etc/git/allowed_signers) keeps its owner and mode.
+				if ! _append_user "$entry" "$signers" 2> /dev/null; then
+					echo "Warning: $user cannot write $signers, no signer entry"
+					[[ $signers != "$home/.ssh/allowed_signers" ]] || ok=0
+				fi
+			fi
+		fi
+		unset -f _git_get _git_set
+	else
+		# No git: no identity and no signing. The files stay for a new try.
+		echo "Warning: git is not installed, Git setup skipped"
+		ok=0
+	fi
+	unset -f _append _append_user _install
+	# Keep the files after a failure: nothing is lost before a new try. A reboot clears /run.
+	if ((ok)); then
+		rm -rf "$src"
+	else
+		echo "Warning: GitHub setup incomplete, the files stay in $src"
+	fi
+}
+
 set_user_icon() {
     local U="$1"
     local ICON_SRC="/usr/share/armbian/armbian-user-icon.png"
@@ -1380,6 +1526,11 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 	# remove the marker; subsequent failures (DM startup, etc.) should not
 	# force a full firstlogin rerun.
 	FIRSTLOGIN_SUCCESS=1
+
+	# Git and GitHub setup last: dotfiles applied before it can bring a .gitconfig.
+	# Settings that exist stay. A failure does not stop the first login.
+	set_git_account
+	set_git_identity
 
 	# rpardini: hacks per-dm, very much legacy stuff that works by a miracle
 	if [[ "${desktop_dm}" == "lightdm" ]] && [ -n "$RealName" ]; then
