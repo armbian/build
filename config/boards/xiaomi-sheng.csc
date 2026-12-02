@@ -111,6 +111,36 @@ function post_family_tweaks_bsp__xiaomi-sheng_initrd() {
 }
 
 # ---------------------------------------------------------------------------
+# Device packages from the port's debian-sheng tree + firmware overlay
+# ---------------------------------------------------------------------------
+function post_family_tweaks__xiaomi-sheng_local_packages() {
+	xiaomi-sheng_is_userspace_supported_alert || return 0
+
+	# ALSA UCM and Qualcomm sensor configuration, packaged exactly as
+	# debian-sheng ships them (dpkg-deb --build on the vendored trees).
+	local pkg deb
+	for pkg in alsa-xiaomi-sheng sheng-sensors-files; do
+		[[ -d "${SRC}/packages/bsp/xiaomi-sheng/localdebs/${pkg}" ]] || continue
+		deb="/tmp/armbian-${pkg}.deb"
+		display_alert "$BOARD" "Building local package ${pkg}" "info"
+		run_host_command_logged dpkg-deb --build --root-owner-group \
+			"${SRC}/packages/bsp/xiaomi-sheng/localdebs/${pkg}" "${deb}"
+		install_deb_chroot "${deb}"
+	done
+
+	# Full device firmware set from the port's own firmware repo. Overlaid on
+	# /lib/firmware instead of using a package with Conflicts: linux-firmware,
+	# so the Armbian base firmware stays intact.
+	display_alert "$BOARD" "Overlaying device firmware from sheng-firmware" "info"
+	fetch_from_repo "https://github.com/Xiaomi-sheng-armbian/sheng-firmware" "sheng-firmware" "branch:master" || true
+	if [[ -d "${SRC}/cache/sources/sheng-firmware" ]]; then
+		mkdir -p "${SDCARD}/usr/lib/firmware"
+		cp -a "${SRC}/cache/sources/sheng-firmware/." "${SDCARD}/usr/lib/firmware/" 2>/dev/null || true
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------------------
 # Rootfs: userspace daemons, persist mount, services
 # ---------------------------------------------------------------------------
 function post_family_tweaks__xiaomi-sheng_rootfs() {
