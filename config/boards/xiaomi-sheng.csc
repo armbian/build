@@ -14,6 +14,7 @@ declare -g BOARDFAMILY="sm8550-sheng"
 declare -g KERNEL_TARGET="current"
 declare -g KERNEL_TEST_TARGET="current"
 declare -g EXTRAWIFI="no"
+declare -g HAS_VIDEO_OUTPUT="yes"
 declare -g BOOTCONFIG="none"
 declare -g IMAGE_PARTITION_TABLE="gpt"
 declare -g -a ABL_DTB_LIST=("sm8550-xiaomi-sheng")
@@ -119,7 +120,7 @@ function post_family_tweaks__xiaomi-sheng_rootfs() {
 		"${SDCARD}"/etc/apt/sources.list.d/armbian.sources
 	do_with_retries 3 chroot_sdcard_apt_get_update
 	do_with_retries 3 chroot_sdcard_apt_get_install \
-		alsa-ucm-conf qbootctl qrtr-tools unudhcpd dropbear-bin
+		alsa-ucm-conf qbootctl qrtr-tools unudhcpd dropbear-bin rfkill
 
 	# Touch: Qualcomm SSC userspace (libssc) + NT36532E touch host processor.
 	install_deb_chroot "${SRC}/packages/bsp/xiaomi-sheng/libssc_0.4.2-1_arm64.deb"
