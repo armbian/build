@@ -1,6 +1,9 @@
 # Common configuration for reComputer RK3576/RK3588 DevKit
 # Source this file from individual board configs.
 
+# Shared vendor-next U-Boot hooks
+source "${SRC}/config/sources/vendors/seeed-studio/u-boot-vendor-next.inc"
+
 # Seeed APT repository configuration
 SEEED_APT_REPO_URL="https://seeed-studio.github.io/seeed_armbian_extension"
 SEEED_DEFAULT_ENABLE="${SEEED_DEFAULT_ENABLE:-"yes"}" # default all Seeed vendor features on unless explicitly disabled
