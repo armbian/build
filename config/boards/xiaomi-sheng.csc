@@ -74,6 +74,13 @@ function post_family_tweaks_bsp__xiaomi-sheng_assets() {
 	install -Dm644 $SRC/packages/bsp/xiaomi-sheng/usr/lib/systemd/system/sheng-wlan.service \
 		$destination/usr/lib/systemd/system/sheng-wlan.service
 
+	# Bring-up diagnostics: dump the boot facts to /boot/sheng-diag.txt so a
+	# failed boot can be read from TWRP instead of typing commands on device.
+	install -Dm755 $SRC/packages/bsp/xiaomi-sheng/usr/local/bin/sheng-diag.sh \
+		$destination/usr/local/bin/sheng-diag.sh
+	install -Dm644 $SRC/packages/bsp/xiaomi-sheng/usr/lib/systemd/system/sheng-diag.service \
+		$destination/usr/lib/systemd/system/sheng-diag.service
+
 	# Update the ABL boot image from the kernel postinst (no extra tooling).
 	install -Dm655 $SRC/packages/bsp/xiaomi-sheng/zz-update-abl-kernel \
 		$destination/etc/kernel/postinst.d/zz-update-abl-kernel
@@ -172,5 +179,6 @@ function post_family_tweaks__xiaomi-sheng_rootfs() {
 	chroot_sdcard systemctl enable qbootctl.service
 	chroot_sdcard systemctl enable sheng-ucm-init.service
 	chroot_sdcard systemctl enable sheng-wlan.service
+	chroot_sdcard systemctl enable sheng-diag.service
 	return 0
 }
