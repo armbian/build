@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
-Date: Tue, 1 Dec 2026 00:24:17 +0000
+Date: Wed, 2 Dec 2026 12:00:00 +0000
 Subject: [PATCH] PCI: sky1: shut the firmware's NVMe down at the ACPI scan
 
 The firmware boots from the NVMe drive and hands it over with the
@@ -35,10 +35,11 @@ L0, L0s or L1 and the controller's own link status agrees: a
 controller the firmware did not bring up is still in reset, and an
 access to it is an SError. The device behind the port must be an NVMe
 controller (class 010802, NVMe 1.x/2.x version register) that is
-enabled and ready. The Orange Pi 6 firmware leaves BAR0 at the start
-of the RC aperture, in the message range below the windows; that range
-is accepted untranslated, as the firmware's own outbound mapping uses
-it.
+enabled and ready. A controller with CSTS.CFS set is skipped with a
+warning instead of being asked to shut down and waited on for 10 s.
+The Orange Pi 6 firmware leaves BAR0 at the start of the RC aperture,
+in the message range below the windows; that range is accepted
+untranslated, as the firmware's own outbound mapping uses it.
 
 "sky1_pcie_nvme_handoff=0" on the command line turns it off.
 
@@ -54,11 +55,15 @@ same logic ran 85 of 85 reboots clean on 6.18.64 and 50 of 50 on 7.3.5.
 
 Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
 ---
- .../pci/controller/cadence/pci-sky1-acpi.c    | 308 ++++++++++++++++++
- 1 file changed, 308 insertions(+)
+v2: skip a controller with CSTS.CFS (fatal status) set, with a warning,
+    instead of asking it to shut down and waiting up to 10 s for it.
+    Nothing changes for a controller that is running normally.
+
+ .../pci/controller/cadence/pci-sky1-acpi.c    | 315 ++++++++++++++++++
+ 1 file changed, 315 insertions(+)
 
 diff --git a/drivers/pci/controller/cadence/pci-sky1-acpi.c b/drivers/pci/controller/cadence/pci-sky1-acpi.c
-index 1032a73cc..ffd7a7497 100644
+index 1032a73cc..f66a4dad5 100644
 --- a/drivers/pci/controller/cadence/pci-sky1-acpi.c
 +++ b/drivers/pci/controller/cadence/pci-sky1-acpi.c
 @@ -22,7 +22,13 @@
@@ -75,7 +80,7 @@ index 1032a73cc..ffd7a7497 100644
  
  #include "pci-sky1-acpi.h"
  
-@@ -136,6 +142,306 @@ static int sky1_cixh2020_create_pdev(struct acpi_device *adev)
+@@ -136,6 +142,313 @@ static int sky1_cixh2020_create_pdev(struct acpi_device *adev)
  	return 1;
  }
  
@@ -129,6 +134,7 @@ index 1032a73cc..ffd7a7497 100644
 +#define SKY1_NVME_CC_SHN_MASK		(3 << 14)
 +#define SKY1_NVME_CC_SHN_NORMAL		(1 << 14)
 +#define SKY1_NVME_CSTS_RDY		BIT(0)
++#define SKY1_NVME_CSTS_CFS		BIT(1)
 +#define SKY1_NVME_CSTS_SHST_MASK	(3 << 2)
 +#define SKY1_NVME_CSTS_SHST_CMPLT	(2 << 2)
 +#define SKY1_NVME_TIMEOUT_US		(10 * USEC_PER_SEC)
@@ -283,6 +289,12 @@ index 1032a73cc..ffd7a7497 100644
 +	    !(cc & SKY1_NVME_CC_ENABLE) || !(csts & SKY1_NVME_CSTS_RDY) ||
 +	    (csts & SKY1_NVME_CSTS_SHST_MASK) == SKY1_NVME_CSTS_SHST_CMPLT)
 +		goto out_bar;
++	/* a controller in fatal status will not answer: do not wait for it */
++	if (csts & SKY1_NVME_CSTS_CFS) {
++		dev_warn(dev, "nvme hand-off: skipped, controller in fatal status (CC 0x%x, CSTS 0x%x)\n",
++			 cc, csts);
++		goto out_bar;
++	}
 +
 +	t0 = ktime_get();
 +	writel((cc & ~SKY1_NVME_CC_SHN_MASK) | SKY1_NVME_CC_SHN_NORMAL,
@@ -382,7 +394,7 @@ index 1032a73cc..ffd7a7497 100644
  /*
   * Combined scan handler for PNP0A08 (deny) and CIXH2020 (filtered create).
   *
-@@ -156,6 +462,8 @@ static int sky1_acpi_scan_attach(struct acpi_device *adev,
+@@ -156,6 +469,8 @@ static int sky1_acpi_scan_attach(struct acpi_device *adev,
  	}
  
  	/* CIXH2020 — create platform device with filtered resources */
@@ -392,5 +404,5 @@ index 1032a73cc..ffd7a7497 100644
  }
  
 -- 
-2.43.0
+2.51.2.windows.1
 
