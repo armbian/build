@@ -230,6 +230,16 @@ function install_armbian_nvidia_autodetect_helper() {
 			printf '%s\n' "$sim" | awk '$1 == "Purg" {print $2}'
 		}
 
+		# Packages of the user in the purge list $1 that the request $2 does not name.
+		protected() {
+			apt-mark showmanual 2> /dev/null | awk -v list="$1" -v pkgs="$2" '
+				BEGIN {
+					n = split(pkgs, p, " "); for (i = 1; i <= n; i++) { sub(/:.*/, "", p[i]); req[p[i]] = 1 }
+					n = split(list, l, "\n"); for (i = 1; i <= n; i++) { sub(/:.*/, "", l[i]); purge[l[i]] = 1 }
+				}
+				{ sub(/:.*/, "", $1); if (($1 in purge) && !($1 in req)) print $1 }' | tr '\n' ' '
+		}
+
 		case "${1:-start}" in
 			start)
 				command -v lspci > /dev/null 2>&1 || exit 0
@@ -288,20 +298,25 @@ function install_armbian_nvidia_autodetect_helper() {
 				list=$(plan "$pkgs")
 				# Apt also purges packages of the user that need a driver library, for
 				# example nvidia-cuda-dev. Then keep the libraries and these packages.
-				user=$(apt-mark showmanual 2> /dev/null | awk -v list="$list" -v pkgs="$pkgs" '
-					BEGIN {
-						n = split(pkgs, p, " "); for (i = 1; i <= n; i++) { sub(/:.*/, "", p[i]); req[p[i]] = 1 }
-						n = split(list, l, "\n"); for (i = 1; i <= n; i++) { sub(/:.*/, "", l[i]); purge[l[i]] = 1 }
-					}
-					{ sub(/:.*/, "", $1); if (($1 in purge) && !($1 in req)) print $1 }' | tr '\n' ' ')
+				user=$(protected "$list" "$pkgs")
 				if [ "$list" != failed ] && [ -n "$user" ]; then
 					log "keeping the NVIDIA libraries for ${user% }"
 					# shellcheck disable=SC2086 # word splitting is intended
 					pkgs=$(printf '%s\n' $pkgs | grep -v '^libnvidia-compute' | tr '\n' ' ')
 					list=$(plan "$pkgs")
+					# Another provider can still take a package of the user with it
+					# (nvidia-opencl-icd for python3-pyopencl). Then keep all packages:
+					# the next shutdown checks again.
+					user=$(protected "$list" "$pkgs")
+					if [ "$list" != failed ] && [ -n "$user" ]; then
+						log "keeping the NVIDIA packages for ${user% }"
+						list=kept
+					fi
 				fi
 				# shellcheck disable=SC2086 # word splitting is intended
-				if [ "$list" != failed ] && { [ -z "$list" ] ||
+				if [ "$list" = kept ]; then
+					:
+				elif [ "$list" != failed ] && { [ -z "$list" ] ||
 					DEBIAN_FRONTEND=noninteractive dpkg --purge --no-triggers $list > /dev/null 2>&1; }; then
 					# Run the other triggers now (ldconfig, icon cache): they are fast.
 					pending=$(dpkg-query -W -f '${Package} ${db:Status-Status}\n' |
