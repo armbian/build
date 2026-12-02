@@ -98,15 +98,17 @@ function post_family_tweaks_bsp__xiaomi-sheng_initrd() {
 		#!/bin/bash
 		[[ "$1" == "prereqs" ]] && exit 0
 		. /usr/share/initramfs-tools/hook-functions
-		add_firmware "qcom/sm8550/sheng/*"
-		add_firmware "qcom/sm8550/Xiaomi-Pad6SPro-tplg.bin"
-		add_firmware "qcom/a740_sqe.fw"
-		add_firmware "qcom/gmu_gen70200.bin"
-		add_firmware "ath12k/WCN7850/*"
-		add_firmware "qca/*"
-		add_firmware "nanosic/MCU_Upgrade.bin"
-		add_firmware "cirrus/*"
-		add_firmware "novatek/*"
+		# device BDFs and firmware that must be in initrd for early KMS/DRM,
+		# touch, keyboard, Wi-Fi and Bluetooth
+		for dir in qcom/sm8550/sheng ath12k/WCN7850 qca cirrus novatek nanosic; do
+			[ -d "/lib/firmware/$dir" ] || continue
+			for f in $(find "/lib/firmware/$dir" -type f); do
+				add_firmware "${f#/lib/firmware/}"
+			done
+		done
+		for f in qcom/sm8550/Xiaomi-Pad6SPro-tplg.bin qcom/a740_sqe.fw qcom/gmu_gen70200.bin; do
+			[ -f "/lib/firmware/$f" ] && add_firmware "$f"
+		done
 	FIRMWARE_HOOK
 	chmod +x "${file_added_to_bsp_destination}"
 
