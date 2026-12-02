@@ -143,20 +143,3 @@ function post_family_tweaks__xiaomi-sheng_rootfs() {
 	chroot_sdcard systemctl enable sheng-wlan.service
 	return 0
 }
-
-# ---------------------------------------------------------------------------
-# Kernel .config: generated from the kernel tree itself
-#   arch/arm64/configs/sm8550.config is a Kconfig fragment, so merge it on top
-#   of the arm64 defconfig instead of keeping a duplicated snapshot in Armbian.
-# ---------------------------------------------------------------------------
-function custom_kernel_config__xiaomi-sheng_in_tree_config() {
-	[[ -f .config ]] || return 0
-	display_alert "$BOARD" "Kernel config: arch/arm64/configs/sm8550.config (fragment)" "info"
-	run_kernel_make defconfig
-	run_host_command_logged bash scripts/kconfig/merge_config.sh -m .config arch/arm64/configs/sm8550.config
-	run_kernel_make olddefconfig
-	if declare -p kernel_config_modifying_hashes >/dev/null 2>&1; then
-		kernel_config_modifying_hashes+=("in-tree-config-fragment-sm8550")
-	fi
-	return 0
-}
