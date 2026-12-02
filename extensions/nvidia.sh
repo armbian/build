@@ -189,11 +189,13 @@ function install_armbian_nvidia_autodetect_helper() {
 
 		# Driver packages with files on the system, also partly removed ones:
 		# NVIDIA repository, Ubuntu numbered and Debian names.
+		# Autoremove keeps the OpenCL ICD and its dependencies: ocl-icd-libopencl1 suggests it.
 		installed() {
 			dpkg-query -W -f='${db:Status-Abbrev} ${binary:Package}\n' \
 				'nvidia-dkms-*' 'nvidia-driver-*' nvidia-driver nvidia-kernel-dkms \
 				nvidia-open-kernel-dkms nvidia-open nvidia-kernel-open-dkms \
-				nvidia-settings nvidia-common 2> /dev/null |
+				nvidia-settings nvidia-common 'libnvidia-compute*' nvidia-persistenced \
+				nvidia-opencl-icd 2> /dev/null |
 				awk 'substr($1, 2, 1) != "n" {print $2}' | tr '\n' ' '
 		}
 
@@ -242,10 +244,18 @@ function install_armbian_nvidia_autodetect_helper() {
 				splash display-message "Removing NVIDIA drivers, please wait ..."
 				# A power cut during an earlier removal leaves dpkg interrupted.
 				dpkg --configure -a > /dev/null 2>&1 || true
+				# Apt gives the packages and their unused dependencies. One dpkg run
+				# rebuilds the initramfs once; apt rebuilds it after each phase.
 				# The purge can be done already: autoremove then cleans up.
 				# shellcheck disable=SC2086 # word splitting is intended
-				if { [ -z "$pkgs" ] || DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o DPkg::Lock::Timeout=60 purge $pkgs > /dev/null 2>&1; } &&
-					DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o DPkg::Lock::Timeout=60 autoremove --purge > /dev/null 2>&1; then
+				if sim=$(LC_ALL=C apt-get -s autoremove --purge $pkgs 2> /dev/null); then
+					list=$(printf '%s\n' "$sim" | awk '$1 == "Purg" {print $2}')
+				else
+					list=failed
+				fi
+				# shellcheck disable=SC2086 # word splitting is intended
+				if [ "$list" != failed ] && { [ -z "$list" ] ||
+					DEBIAN_FRONTEND=noninteractive dpkg --purge $list > /dev/null 2>&1; }; then
 					rm -f "$MARK"
 					log "removed"
 				else
