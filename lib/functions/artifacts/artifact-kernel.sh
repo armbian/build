@@ -41,6 +41,7 @@ function artifact_kernel_prepare_version() {
 	# - Get the kernel patches hash. (@TODO currently hashing files directly, use Python patching proper)
 	# - Get the kernel .config hash, composed of
 	#    - KERNELCONFIG .config hash (contents); except if KERNEL_CONFIGURE=yes, then force "999999" (six-nines)
+	#      With KERNEL_KEEP_CONFIG=yes and an exported config in output/config, the hash covers that file.
 	#    - extensions mechanism, each hook has an array of hashes that is then hashed together; see the hooks docs.
 	# - Hash of the relevant lib/ bash sources involved, say compilation/kernel*.sh etc
 	# All those produce a version string like:
@@ -113,6 +114,10 @@ function artifact_kernel_prepare_version() {
 	# get the .config hash... also userpatches...
 	declare kernel_config_source_filename="" # which actual .config was used?
 	prepare_kernel_config_core_or_userpatches
+	# KERNEL_KEEP_CONFIG=yes builds from the exported config, so we hash that file instead.
+	if [[ "${KERNEL_KEEP_CONFIG}" == yes && -f "${DEST}/config/${LINUXCONFIG}.config" ]]; then
+		kernel_config_source_filename="${DEST}/config/${LINUXCONFIG}.config"
+	fi
 	declare hash_files="undetermined"
 	calculate_hash_for_files "${kernel_config_source_filename}"
 	config_hash="${hash_files}"
