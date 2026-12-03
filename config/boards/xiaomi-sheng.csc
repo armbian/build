@@ -175,8 +175,9 @@ function post_family_tweaks__xiaomi-sheng_rootfs() {
 	# unreachable (502), which fails the build. unudhcpd is Armbian-only and
 	# only serves USB-gadget networking; this board does not use it.
 	do_with_retries 3 chroot_sdcard_apt_get_update
+	# mkbootimg is needed by the zz-update-abl-kernel postinst hook.
 	do_with_retries 3 chroot_sdcard_apt_get_install \
-		alsa-ucm-conf qbootctl qrtr-tools dropbear-bin rfkill
+		alsa-ucm-conf qbootctl qrtr-tools dropbear-bin rfkill mkbootimg
 
 	# Touch: Qualcomm SSC userspace (libssc) + NT36532E touch host processor.
 	install_deb_chroot "${SRC}/packages/bsp/xiaomi-sheng/libssc_0.4.2-1_arm64.deb"
