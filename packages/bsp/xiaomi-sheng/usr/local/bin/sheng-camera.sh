@@ -68,7 +68,7 @@ pick_sensor() {
 	case "$1" in
 		main)  echo "s5kjn1 7-0010|msm_csiphy3|msm_csid0|msm_vfe0_rdi0|/dev/video0|SGRBG10_1X10|4080x3060|pgAA" ;;
 		front) echo "ov32d40 9-0010|msm_csiphy4|msm_csid1|msm_vfe1_rdi0|/dev/video3|SBGGR10_1X10|3264x2448|pBAA" ;;
-		ultra) echo "ov02b1b 8-003c|msm_csiphy1|msm_csid2|msm_vfe2_rdi0|/dev/video6|Y10_1X10|1600x1200|Y10" ;;
+		ultra) echo "ov02b1b 8-003c|msm_csiphy1|msm_csid2|msm_vfe2_rdi0|/dev/video6|Y10_1X10|1600x1200|Y10P" ;;
 		*) return 1 ;;
 	esac
 }

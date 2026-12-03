@@ -1,5 +1,5 @@
-# Xiaomi Pad 6S Pro 12.4 — Qualcomm SM8550P (sheng), 12.4" 3K tablet,
-# 8/12/16 GiB RAM, UFS. Mainline Linux port; boots via the stock ABL
+# Qualcomm SM8550P (8 cores), 8/12/16 GiB LPDDR5X, UFS 4.0, 12.4" 3K 144 Hz,
+# Wi-Fi 7 (WCN7850) + BT 5.3. Mainline Linux port; boots via the stock ABL
 # (Android boot images), no U-Boot involved.
 #
 # Board assets live in packages/bsp/xiaomi-sheng/ (ALSA UCM, WirePlumber DSP
@@ -60,6 +60,11 @@ function post_family_tweaks_bsp__xiaomi-sheng_assets() {
 	# WirePlumber: keep the ALSA DSP card from being replaced by a Dummy sink.
 	install -Dm644 $SRC/packages/bsp/xiaomi-sheng/90-alsa-dsp.conf \
 		$destination/etc/wireplumber/wireplumber.conf.d/90-alsa-dsp.conf
+	if [[ "${RELEASE}" == "noble" ]]; then
+		# Noble ships WirePlumber 0.4, which reads Lua rules, not the .conf format.
+		install -Dm644 $SRC/packages/bsp/xiaomi-sheng/90-alsa-dsp.lua \
+			$destination/etc/wireplumber/main.lua.d/90-alsa-dsp.lua
+	fi
 
 	# Nanosic WN8030 keyboard MCU firmware (hid-nanosic-wn8030 requests it).
 	install -Dm644 $SRC/packages/bsp/xiaomi-sheng/firmware/nanosic/MCU_Upgrade.bin \
@@ -113,8 +118,11 @@ function post_family_tweaks_bsp__xiaomi-sheng_initrd() {
 			done
 		done
 		for f in qcom/sm8550/Xiaomi-Pad6SPro-tplg.bin qcom/a740_sqe.fw qcom/gmu_gen70200.bin; do
-			[ -f "/lib/firmware/$f" ] && add_firmware "$f"
+			if [ -f "/lib/firmware/$f" ]; then
+				add_firmware "$f" || exit 1
+			fi
 		done
+		exit 0
 	FIRMWARE_HOOK
 	chmod +x "${file_added_to_bsp_destination}"
 
@@ -133,25 +141,60 @@ function post_family_tweaks__xiaomi-sheng_local_packages() {
 
 	# ALSA UCM and Qualcomm sensor configuration, packaged exactly as
 	# debian-sheng ships them (dpkg-deb --build on the vendored trees).
-	local pkg deb
+	local pkg deb deb_dir
+	deb_dir="$(mktemp -d "${TMPDIR:-/tmp}/armbian-${BOARD}-localdebs.XXXXXX")"
 	for pkg in sheng-sensors-files; do
 		[[ -d "${SRC}/packages/bsp/xiaomi-sheng/localdebs/${pkg}" ]] || continue
-		deb="/tmp/armbian-${pkg}.deb"
+		deb="${deb_dir}/armbian-${pkg}.deb"
 		display_alert "$BOARD" "Building local package ${pkg}" "info"
 		run_host_command_logged dpkg-deb --build --root-owner-group \
 			"${SRC}/packages/bsp/xiaomi-sheng/localdebs/${pkg}" "${deb}"
 		install_deb_chroot "${deb}"
 	done
+	rm -rf "${deb_dir}"
 
 	# Full device firmware set from the port's own firmware repo. Overlaid on
 	# /lib/firmware instead of using a package with Conflicts: linux-firmware,
 	# so the Armbian base firmware stays intact.
 	display_alert "$BOARD" "Overlaying device firmware from sheng-firmware" "info"
-	fetch_from_repo "https://github.com/Xiaomi-sheng-armbian/sheng-firmware" "sheng-firmware" "branch:master" || true
-	if [[ -d "${SRC}/cache/sources/sheng-firmware" ]]; then
-		mkdir -p "${SDCARD}/usr/lib/firmware"
-		cp -a "${SRC}/cache/sources/sheng-firmware/." "${SDCARD}/usr/lib/firmware/" 2>/dev/null || true
+	# fetch_from_repo exits the build shell on failure, so run it in a subshell.
+	if ! ( fetch_from_repo "https://github.com/Xiaomi-sheng-armbian/sheng-firmware" "sheng-firmware" "branch:master" ); then
+		display_alert "$BOARD" "sheng-firmware fetch failed, using cached copy" "warn"
 	fi
+	[[ -d "${SRC}/cache/sources/sheng-firmware" ]] || {
+		display_alert "$BOARD" "sheng-firmware not available and no cached copy" "err"
+		return 1
+	}
+	mkdir -p "${SDCARD}/usr/lib/firmware"
+	cp -a "${SRC}/cache/sources/sheng-firmware/." "${SDCARD}/usr/lib/firmware/" 2>/dev/null || true
+	# Do not ship the Git database with the firmware payload.
+	rm -rf "${SDCARD}/usr/lib/firmware/.git"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# The initrd cache key is computed from /etc/initramfs-tools, so add a digest
+# of the early firmware files (added to the ramdisk by the initramfs hook).
+# A firmware change then invalidates the cached initrd.
+# ---------------------------------------------------------------------------
+function pre_update_initramfs__xiaomi-sheng_firmware_digest() {
+	local dir f
+	local digest_file="${MOUNT}/etc/initramfs-tools/sheng-early-firmware.sha256"
+	local -a checksum_files=()
+	[[ -d "${MOUNT}/etc/initramfs-tools" ]] || return 0
+	for dir in qcom/sm8550/sheng ath12k/WCN7850 qca cirrus novatek nanosic; do
+		[[ -d "${MOUNT}/lib/firmware/${dir}" ]] || continue
+		mapfile -t -O "${#checksum_files[@]}" checksum_files \
+			< <(find "${MOUNT}/lib/firmware/${dir}" -type f | LC_ALL=C sort)
+	done
+	for f in qcom/sm8550/Xiaomi-Pad6SPro-tplg.bin qcom/a740_sqe.fw qcom/gmu_gen70200.bin; do
+		[[ -f "${MOUNT}/lib/firmware/${f}" ]] && checksum_files+=("${MOUNT}/lib/firmware/${f}")
+	done
+	{
+		if [[ ${#checksum_files[@]} -gt 0 ]]; then
+			sha256sum "${checksum_files[@]}" | sed "s|${MOUNT}||g"
+		fi
+	} > "${digest_file}"
 	return 0
 }
 

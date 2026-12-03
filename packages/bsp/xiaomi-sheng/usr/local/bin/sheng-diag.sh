@@ -21,8 +21,16 @@ out=/boot/sheng-diag.txt
 	ls /lib/modules/$(uname -r)/kernel/drivers/net/wireless/ath/ 2>/dev/null || echo "  (no ath dir)"
 	echo
 	echo "== firmware =="
-	ls -l /lib/firmware/ath12k/WCN7850/hw2.0/ 2>/dev/null | head -20 || echo "  (missing ath12k/WCN7850)"
-	ls -l /lib/firmware/nanosic/ 2>/dev/null || echo "  (missing nanosic)"
+	if [ -d /lib/firmware/ath12k/WCN7850/hw2.0 ]; then
+		ls -l /lib/firmware/ath12k/WCN7850/hw2.0/ | head -20
+	else
+		echo "  (missing ath12k/WCN7850)"
+	fi
+	if [ -d /lib/firmware/nanosic ]; then
+		ls -l /lib/firmware/nanosic/
+	else
+		echo "  (missing nanosic)"
+	fi
 	echo
 	echo "== persist / WLAN MAC =="
 	findmnt /mnt/sheng-persist 2>/dev/null || echo "  persist not mounted"
