@@ -18,7 +18,7 @@ declare -g HAS_VIDEO_OUTPUT="yes"
 declare -g BOOTCONFIG="none"
 declare -g IMAGE_PARTITION_TABLE="gpt"
 declare -g -a ABL_DTB_LIST=("sm8550-xiaomi-sheng")
-declare -g BOOTIMG_CMDLINE_EXTRA="udmabuf.size_limit_mb=256 quiet"
+declare -g BOOTIMG_CMDLINE_EXTRA="udmabuf.size_limit_mb=256 quiet loglevel=3"
 # Full firmware set: qcom/sm8550/sheng BDF, ath12k WCN7850, qca (Bluetooth),
 # cirrus speaker amps, novatek touch panel, nanosic (keyboard MCU).
 declare -g BOARD_FIRMWARE_INSTALL="-full"
@@ -84,6 +84,14 @@ function post_family_tweaks_bsp__xiaomi-sheng_assets() {
 	# Update the ABL boot image from the kernel postinst (no extra tooling).
 	install -Dm655 $SRC/packages/bsp/xiaomi-sheng/zz-update-abl-kernel \
 		$destination/etc/kernel/postinst.d/zz-update-abl-kernel
+
+	# Camera bring-up helper (mainline qcom-camss: media-ctl link/format setup).
+	install -Dm755 $SRC/packages/bsp/xiaomi-sheng/usr/local/bin/sheng-camera.sh \
+		$destination/usr/local/bin/sheng-camera
+
+	# Keep kernel messages off the console.
+	install -Dm644 $SRC/packages/bsp/xiaomi-sheng/etc/sysctl.d/99-sheng-quiet.conf \
+		$destination/etc/sysctl.d/99-sheng-quiet.conf
 	return 0
 }
 
@@ -177,7 +185,7 @@ function post_family_tweaks__xiaomi-sheng_rootfs() {
 	do_with_retries 3 chroot_sdcard_apt_get_update
 	# mkbootimg is needed by the zz-update-abl-kernel postinst hook.
 	do_with_retries 3 chroot_sdcard_apt_get_install \
-		alsa-ucm-conf qbootctl qrtr-tools dropbear-bin rfkill mkbootimg
+		alsa-ucm-conf qbootctl qrtr-tools dropbear-bin rfkill mkbootimg v4l-utils
 	# Debian mkbootimg imports python gki, which is not packaged. The import
 	# only serves GKI signing, not ABL boot images.
 	chroot_sdcard "sed -i -E 's|^from gki\.|# &|' /usr/bin/mkbootimg"
