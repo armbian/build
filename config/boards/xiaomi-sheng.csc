@@ -178,6 +178,9 @@ function post_family_tweaks__xiaomi-sheng_rootfs() {
 	# mkbootimg is needed by the zz-update-abl-kernel postinst hook.
 	do_with_retries 3 chroot_sdcard_apt_get_install \
 		alsa-ucm-conf qbootctl qrtr-tools dropbear-bin rfkill mkbootimg
+	# Debian mkbootimg imports python gki, which is not packaged. The import
+	# only serves GKI signing, not ABL boot images.
+	chroot_sdcard "sed -i -E 's|^from gki\.|# &|' /usr/bin/mkbootimg"
 
 	# Touch: Qualcomm SSC userspace (libssc) + NT36532E touch host processor.
 	install_deb_chroot "${SRC}/packages/bsp/xiaomi-sheng/libssc_0.4.2-1_arm64.deb"
