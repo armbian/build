@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 11:36:01 +0000
+Subject: [PATCH] soc: cix: mark the Sky1 GPU as not DMA-coherent under ACPI
+
+The Sky1 DSDT declares the GPU (CIXH5000) with _CCA = 1. Firmware
+20261118 on the Orange Pi 6 still does. The DMA layer then treats the
+GPU as coherent and skips the cache clean and invalidate on every
+mapping.
+
+The GPU does not snoop the CPU caches on Sky1. panthor programs its
+memory attributes as non-shareable (non-cacheable without an IOMMU),
+and the display engine reads DRAM without snooping. Device Tree
+describes the GPU without dma-coherent for this reason. With _CCA = 1,
+dirty CPU cache lines (for example from zeroing new buffer pages) are
+not cleaned before the GPU reads DRAM, and a later eviction can
+overwrite what the GPU wrote.
+
+Add an ACPI scan handler that clears coherent_dma for CIXH5000 on Sky1
+firmware, before the platform device and its DMA setup are created.
+It is scoped by the MCFG OEM ID, like the USB scan handler.
+
+The same override is in the Sky1-Linux kernels (Entrpi's "soc: cix: add
+ACPI scan handler to override GPU _CCA on Sky1"). I run it on 6.18 and
+7.3 on an Orange Pi 6, where the boot log shows the override and the
+GPU runs vkpeak and vkmark at the same speed on both kernels.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+
+diff --git a/drivers/soc/cix/Kconfig b/drivers/soc/cix/Kconfig
+index 4b78a2b49..8ba80bf13 100644
+--- a/drivers/soc/cix/Kconfig
++++ b/drivers/soc/cix/Kconfig
+@@ -27,3 +27,14 @@ config CIX_ACPI_USB_SCAN
+ 
+ 	  Required for proper USB controller initialization under ACPI boot.
+ 
++config CIX_ACPI_GPU_SCAN
++	bool "CIX ACPI GPU coherency scan handler"
++	depends on ARCH_CIX || COMPILE_TEST
++	depends on ACPI
++	default ARCH_CIX
++	help
++	  Mark the CIX Sky1 GPU (CIXH5000) as not DMA-coherent during ACPI
++	  enumeration. The Sky1 DSDT declares it coherent (_CCA = 1), but
++	  the GPU does not snoop the CPU caches, so the DMA layer must do
++	  cache maintenance for it. Device Tree describes it the same way.
++
+diff --git a/drivers/soc/cix/Makefile b/drivers/soc/cix/Makefile
+index fc23f6488..cdb388d55 100644
+--- a/drivers/soc/cix/Makefile
++++ b/drivers/soc/cix/Makefile
+@@ -1,3 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_CIX_ACPI_RESOURCE_LOOKUP)	+= cix-acpi-resource-lookup.o
+ obj-$(CONFIG_CIX_ACPI_USB_SCAN)		+= cix-acpi-usb-scan.o
++obj-$(CONFIG_CIX_ACPI_GPU_SCAN)		+= cix-acpi-gpu-scan.o
+diff --git a/drivers/soc/cix/cix-acpi-gpu-scan.c b/drivers/soc/cix/cix-acpi-gpu-scan.c
+new file mode 100644
+index 000000000..83184f44e
+--- /dev/null
++++ b/drivers/soc/cix/cix-acpi-gpu-scan.c
+@@ -0,0 +1,64 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ACPI scan handler that marks the CIX Sky1 GPU as not DMA-coherent.
++ *
++ * The Sky1 DSDT declares the GPU (CIXH5000) with _CCA = 1, so the DMA
++ * layer treats it as coherent and skips cache maintenance on mappings.
++ * The GPU does not snoop the CPU caches on Sky1: panthor programs its
++ * memory attributes as non-shareable, and the display engine reads DRAM
++ * without snooping too. Device Tree describes the GPU without
++ * dma-coherent for the same reason.
++ *
++ * Clear coherent_dma during enumeration, before the platform device and
++ * its DMA configuration are set up, so the DMA path matches the GPU
++ * setup. Scoped to Sky1 firmware by the MCFG OEM ID, like the USB scan
++ * handler.
++ */
++
++#include <linux/acpi.h>
++#include <linux/init.h>
++
++static int sky1_gpu_scan_attach(struct acpi_device *adev,
++				const struct acpi_device_id *id)
++{
++	if (adev->flags.coherent_dma) {
++		dev_info(&adev->dev, "Sky1: GPU _CCA overridden to non-coherent\n");
++		adev->flags.coherent_dma = 0;
++	}
++
++	/* Not claimed: the platform device is created as usual. */
++	return 0;
++}
++
++static const struct acpi_device_id sky1_gpu_scan_ids[] = {
++	{ "CIXH5000", 0 },
++	{ }
++};
++
++static struct acpi_scan_handler sky1_gpu_scan_handler = {
++	.ids = sky1_gpu_scan_ids,
++	.attach = sky1_gpu_scan_attach,
++};
++
++static int __init sky1_gpu_acpi_init(void)
++{
++	struct acpi_table_header *header;
++	bool sky1;
++
++	if (acpi_disabled)
++		return 0;
++
++	if (ACPI_FAILURE(acpi_get_table(ACPI_SIG_MCFG, 0, &header)))
++		return 0;
++
++	sky1 = !memcmp(header->oem_id, "CIXTEK", 6) &&
++	       !memcmp(header->oem_table_id, "SKY1EDK2", 8);
++	acpi_put_table(header);
++
++	if (!sky1)
++		return 0;
++
++	return acpi_scan_add_handler(&sky1_gpu_scan_handler);
++}
++/* Must run before subsys_initcall(acpi_init) enumerates the devices. */
++arch_initcall(sky1_gpu_acpi_init);
