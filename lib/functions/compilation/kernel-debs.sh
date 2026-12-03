@@ -130,6 +130,15 @@ function create_kernel_deb() {
 	# display_alert "Running callback" "callback: ${callback_function}" "debug"
 	"${callback_function}" "${@}"
 
+	call_extension_method "post_kernel_deb_callback" <<- 'POST_KERNEL_DEB_CALLBACK'
+		*amend a kernel package after its callback filled it*
+		Called once for each kernel package, before `dpkg-deb` builds it.
+		- `${artifact_deb_id}`: the package id, e.g. `linux-image`, `linux-dtb`, `linux-headers`
+		- `${package_name}`: its Debian package name
+		- `${package_directory}`: the package tree; `${package_DEBIAN_dir}/control` is its control file
+		Implementations are part of the kernel artifact version.
+	POST_KERNEL_DEB_CALLBACK
+
 	run_host_command_logged chown -R root:root "${package_directory}" # Fix ownership and permissions
 	run_host_command_logged chmod -R go-w "${package_directory}"      # Fix ownership and permissions
 	run_host_command_logged chmod -R a+rX "${package_directory}"      # in case we are in a restrictive umask environment like 0077
