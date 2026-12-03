@@ -153,10 +153,12 @@ function post_family_tweaks__xiaomi-sheng_local_packages() {
 # original WLAN MAC inside it -- is never mounted.
 # ---------------------------------------------------------------------------
 function pre_umount_final_image__xiaomi-sheng_persist_fstab() {
-	[[ -f "${SDCARD}/etc/fstab" ]] || return 0
-	if ! grep -q "PARTLABEL=persist" "${SDCARD}/etc/fstab"; then
+	# The rootfs is already rsynced to MOUNT at this point; SDCARD is the source.
+	local fstab="${MOUNT}/etc/fstab"
+	[[ -f "${fstab}" ]] || return 0
+	if ! grep -q "PARTLABEL=persist" "${fstab}"; then
 		echo "PARTLABEL=persist /mnt/sheng-persist ext4 ro,noload,nosuid,nodev,noexec,nofail,x-systemd.device-timeout=10s 0 0" \
-			>> "${SDCARD}/etc/fstab"
+			>> "${fstab}"
 		display_alert "$BOARD" "Added persist mount to /etc/fstab" "info"
 	fi
 	return 0
