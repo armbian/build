@@ -185,7 +185,8 @@ function post_family_tweaks__xiaomi-sheng_rootfs() {
 	do_with_retries 3 chroot_sdcard_apt_get_update
 	# mkbootimg is needed by the zz-update-abl-kernel postinst hook.
 	do_with_retries 3 chroot_sdcard_apt_get_install \
-		alsa-ucm-conf qbootctl qrtr-tools dropbear-bin rfkill mkbootimg v4l-utils
+		alsa-ucm-conf qbootctl qrtr-tools dropbear-bin rfkill mkbootimg v4l-utils \
+		libqt6dbus6 libqt6network6 libqt6svg6 libqt6widgets6
 	# Debian mkbootimg imports python gki, which is not packaged. The import
 	# only serves GKI signing, not ABL boot images.
 	chroot_sdcard "sed -i -E 's|^from gki\.|# &|' /usr/bin/mkbootimg"
@@ -193,6 +194,7 @@ function post_family_tweaks__xiaomi-sheng_rootfs() {
 	# Touch: Qualcomm SSC userspace (libssc) + NT36532E touch host processor.
 	install_deb_chroot "${SRC}/packages/bsp/xiaomi-sheng/libssc_0.4.2-1_arm64.deb"
 	install_deb_chroot "${SRC}/packages/bsp/xiaomi-sheng/xiaomi-sheng-thp_0.3.9_arm64.deb"
+	install_deb_chroot "${SRC}/packages/bsp/xiaomi-sheng/xiaomi-pen-status_0.2.3+trixie1_arm64.deb"
 
 	mkdir -p "${SDCARD}/mnt/sheng-persist" "${SDCARD}/usr/lib/firmware/ath12k/WCN7850/hw2.0"
 	ln -fs /mnt/sheng-persist/kiwi_v2/wlan_mac.bin \
