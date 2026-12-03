@@ -157,16 +157,19 @@ function post_family_tweaks__xiaomi-sheng_local_packages() {
 	# /lib/firmware instead of using a package with Conflicts: linux-firmware,
 	# so the Armbian base firmware stays intact.
 	display_alert "$BOARD" "Overlaying device firmware from sheng-firmware" "info"
+	local fw_dir="${SRC}/cache/sources/sheng-firmware"
 	# fetch_from_repo exits the build shell on failure, so run it in a subshell.
 	if ! ( fetch_from_repo "https://github.com/Xiaomi-sheng-armbian/sheng-firmware" "sheng-firmware" "branch:master" ); then
-		display_alert "$BOARD" "sheng-firmware fetch failed, using cached copy" "warn"
+		display_alert "$BOARD" "sheng-firmware fetch failed, checking the cached checkout" "warn"
 	fi
-	[[ -d "${SRC}/cache/sources/sheng-firmware" ]] || {
-		display_alert "$BOARD" "sheng-firmware not available and no cached copy" "err"
+	# Accept only a usable cached checkout: a valid commit and the firmware payload.
+	if ! git -C "${fw_dir}" rev-parse --verify -q HEAD >/dev/null 2>&1 \
+		|| [[ ! -d "${fw_dir}/ath12k" || ! -d "${fw_dir}/qcom" ]]; then
+		display_alert "$BOARD" "no usable sheng-firmware checkout (fetch and cache both failed)" "err"
 		return 1
-	}
+	fi
 	mkdir -p "${SDCARD}/usr/lib/firmware"
-	cp -a "${SRC}/cache/sources/sheng-firmware/." "${SDCARD}/usr/lib/firmware/" 2>/dev/null || true
+	run_host_command_logged cp -a "${fw_dir}/." "${SDCARD}/usr/lib/firmware/"
 	# Do not ship the Git database with the firmware payload.
 	rm -rf "${SDCARD}/usr/lib/firmware/.git"
 	return 0
