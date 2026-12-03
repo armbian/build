@@ -21,6 +21,12 @@ function artifact_kernel_config_dump() {
 	artifact_input_variables[EXTRAWIFI]="${EXTRAWIFI:-"yes"}"
 	# Changes the kernel version: the artifact config dump in the matrix must see it.
 	artifact_input_variables[KERNEL_CVE_PATCHES]="${KERNEL_CVE_PATCHES:-"no"}"
+
+	call_extension_method "artifact_kernel_input_variables" <<- 'ARTIFACT_KERNEL_INPUT_VARIABLES'
+		*add inputs that an extension hashes into the kernel version*
+		Add them to `artifact_input_variables`, e.g. `artifact_input_variables[MY_VAR]="${MY_VAR}"`.
+		The artifact reducer merges kernel targets whose inputs match; it does not see the version.
+	ARTIFACT_KERNEL_INPUT_VARIABLES
 }
 
 # This is run in a logging section.
@@ -171,7 +177,7 @@ function artifact_kernel_prepare_version() {
 	# Hash the extension hooks
 	declare -a extension_hooks_to_hash=(
 		"pre_package_kernel_image" "kernel_copy_extra_sources" "pre_package_kernel_headers"
-		"kernel_extra_create_patches"
+		"kernel_extra_create_patches" "post_kernel_deb_callback"
 	)
 	declare -a extension_hooks_hashed=("$(dump_extension_method_sources_functions "${extension_hooks_to_hash[@]}")")
 	declare hash_hooks="undetermined"
