@@ -114,7 +114,7 @@ function post_repo_customize_image__build_nvidia_kernel_module() {
 			| grep -E '^nvidia-dkms-[0-9]+\$' \
 			| sed 's/nvidia-dkms-//' \
 			| sort -nr | head -1 || true")
-		if chroot_sdcard "apt-cache pkgnames nvidia-open 2>/dev/null | grep -qx nvidia-open"; then
+		if chroot_sdcard "apt-cache pkgnames nvidia-open 2>/dev/null | grep -x nvidia-open >/dev/null"; then
 			# One package pulls the driver and the open kernel module.
 			# Turing and newer only. Older GPUs are not supported: the user
 			# installs a legacy driver (board-instructions/uefi-x86.md).
@@ -125,7 +125,7 @@ function post_repo_customize_image__build_nvidia_kernel_module() {
 			nvidia_dkms_pkg="nvidia-dkms-${NVIDIA_DRIVER_VERSION}"
 			nvidia_driver_pkg="nvidia-driver-${NVIDIA_DRIVER_VERSION}"
 			display_alert "Auto-detected nvidia-dkms for ${DISTRIBUTION}/${RELEASE}" "${NVIDIA_DRIVER_VERSION}" "info"
-		elif chroot_sdcard "apt-cache pkgnames nvidia-kernel-dkms 2>/dev/null | grep -qx nvidia-kernel-dkms"; then
+		elif chroot_sdcard "apt-cache pkgnames nvidia-kernel-dkms 2>/dev/null | grep -x nvidia-kernel-dkms >/dev/null"; then
 			# Debian (non-free): one driver branch per release, no numbered packages.
 			nvidia_dkms_pkg="nvidia-kernel-dkms"
 			nvidia_driver_pkg="nvidia-driver"
