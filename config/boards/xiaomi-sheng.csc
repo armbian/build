@@ -45,6 +45,8 @@ function post_family_tweaks_bsp__xiaomi-sheng_assets() {
 	xiaomi-sheng_is_userspace_supported_alert || return 0
 
 	# ALSA UCM: six speaker amps behind the WCD9385 + CS35L43 codec complex.
+	# PipeWire loads these files through ACP. Keep ACP enabled: it selects the
+	# UCM devices (Speaker, Headphones, Mic1-3, Headset) at runtime.
 	install -Dm644 $SRC/packages/bsp/xiaomi-sheng/Xiaomi-Pad6SPro.conf \
 		$destination/usr/share/alsa/ucm2/Xiaomi/sheng/Xiaomi-Pad6SPro.conf
 	install -Dm644 $SRC/packages/bsp/xiaomi-sheng/HiFi.conf \
@@ -52,19 +54,6 @@ function post_family_tweaks_bsp__xiaomi-sheng_assets() {
 	mkdir -p $destination/usr/share/alsa/ucm2/conf.d/sm8550
 	ln -sfv ../../Xiaomi/sheng/Xiaomi-Pad6SPro.conf \
 		$destination/usr/share/alsa/ucm2/conf.d/sm8550/Xiaomi-Pad6SPro.conf
-	install -Dm755 $SRC/packages/bsp/xiaomi-sheng/sheng-ucm-init.sh \
-		$destination/usr/local/bin/sheng-ucm-init.sh
-	install -Dm644 $SRC/packages/bsp/xiaomi-sheng/sheng-ucm-init.service \
-		$destination/usr/lib/systemd/system/sheng-ucm-init.service
-
-	# WirePlumber: keep the ALSA DSP card from being replaced by a Dummy sink.
-	install -Dm644 $SRC/packages/bsp/xiaomi-sheng/90-alsa-dsp.conf \
-		$destination/etc/wireplumber/wireplumber.conf.d/90-alsa-dsp.conf
-	if [[ "${RELEASE}" == "noble" ]]; then
-		# Noble ships WirePlumber 0.4, which reads Lua rules, not the .conf format.
-		install -Dm644 $SRC/packages/bsp/xiaomi-sheng/90-alsa-dsp.lua \
-			$destination/etc/wireplumber/main.lua.d/90-alsa-dsp.lua
-	fi
 
 	# Nanosic WN8030 keyboard MCU firmware (hid-nanosic-wn8030 requests it).
 	install -Dm644 $SRC/packages/bsp/xiaomi-sheng/firmware/nanosic/MCU_Upgrade.bin \
@@ -247,7 +236,6 @@ function post_family_tweaks__xiaomi-sheng_rootfs() {
 		"${SDCARD}/usr/lib/firmware/ath12k/WCN7850/hw2.0/wlan_mac.bin"
 
 	chroot_sdcard systemctl enable qbootctl.service
-	chroot_sdcard systemctl enable sheng-ucm-init.service
 	chroot_sdcard systemctl enable sheng-wlan.service
 	chroot_sdcard systemctl enable sheng-diag.service
 	return 0
