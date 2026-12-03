@@ -46,6 +46,14 @@ case $BRANCH in
 		;;
 esac
 
+# Drivers that boards of the family need for what their device trees describe.
+function custom_kernel_config__rockchip64_board_drivers() {
+	[[ "${LINUXFAMILY}" == "rockchip64" ]] || return 0
+	# ROCK 5 ITX gives its USB hub a reset GPIO and a supply, Orange Pi 5 Pro
+	# gives its USB-A connector a VBUS supply. Only onboard_usb_dev drives them.
+	opts_y+=(CONFIG_USB_ONBOARD_DEV)
+}
+
 # rockchip64 (used mainly for RK3399) legacy kernel 4.4 is dead code
 
 # Common variables:
