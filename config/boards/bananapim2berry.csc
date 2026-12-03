@@ -1,7 +1,7 @@
 BOARD_NAME="Banana Pi M2 Berry"
 BOARD_VENDOR="sinovoip"
 BOARDFAMILY="sun8i"
-BOARD_MAINTAINER=""
+BOARD_MAINTAINER="milos-silni"
 BOOTCONFIG="bananapi_m2_berry_defconfig"
 BOOT_FDT_FILE="sun8i-v40-bananapi-m2-berry.dtb"
 INTRODUCED="2016"
