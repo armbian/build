@@ -12,6 +12,7 @@ declare -g UEFI_GRUB_HIDDEN_MENU=${UEFI_GRUB_HIDDEN_MENU:-yes} # Hide the menu, 
 declare -g BOARD_FIRMWARE_INSTALL="-full"            # Install full firmware for UEFI boards
 declare -g DISTRO_GENERIC_KERNEL=no
 declare -g POWER_MANAGEMENT_FEATURES=yes # Suspend and resume might work well in UEFI, elsewhere is disabled by default
+declare -g INSTALL_CLONE_SUPPORTED="${INSTALL_CLONE_SUPPORTED:-yes}" # The first-run wizard can copy the system to another drive. Tested on UEFI only.
 
 # Intel SOF (Sound Open Firmware) DSP blobs for Meteor / Lunar / Panther
 # Lake and friends. Most UEFI x86 laptops route audio through SOF — without

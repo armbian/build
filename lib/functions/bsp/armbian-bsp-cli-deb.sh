@@ -115,6 +115,7 @@ function compile_armbian-bsp-cli() {
 		VENDORURL="$VENDORURL"
 		VENDORSUPPORT="$VENDORSUPPORT"
 		VENDORBUGS="$VENDORBUGS"
+		INSTALL_CLONE_SUPPORTED=${INSTALL_CLONE_SUPPORTED:-no}
 	EOF
 
 	# copy general overlay from packages/bsp-cli
