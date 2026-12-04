@@ -523,7 +523,7 @@ function board_side_bsp_cli_postinst_finish() {
 	# armbian-firstlogin adds the first user to these and to the admin groups.
 	armbian_user_groups="audio video plugdev input dialout netdev bluetooth render users games i2c gpio spi"
 	# Create missing groups. This changes no user. udev rules use i2c, gpio and spi.
-	for group in ${armbian_user_groups} docker; do
+	for group in ${armbian_user_groups}; do
 		getent group "${group}" > /dev/null || groupadd --system "${group}" || echo "Warning: Failed to create group ${group}" >&2
 	done
 	# First install only (also the image build): adduser adds new normal users to these groups.
