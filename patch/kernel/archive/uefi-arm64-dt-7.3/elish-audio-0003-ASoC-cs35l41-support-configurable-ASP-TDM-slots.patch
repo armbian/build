@@ -1,0 +1,178 @@
+From 618eb2b191d521214934a58bfa6c531ea168a38a Mon Sep 17 00:00:00 2001
+From: Jianfeng Liu <liujianfeng1994@gmail.com>
+Date: Wed, 2 Dec 2026 16:31:12 +0800
+Subject: [PATCH 3/6] ASoC: cs35l41: support configurable ASP TDM slots
+
+Keep the ASP slot width separate from the PCM word length. Use the
+DAI set_tdm_slot callback to validate the layout and program the
+selected transmit and receive slots in hw_params. Keep the PCM
+width default when no TDM layout is configured.
+
+Assisted-by: OpenAI Codex
+---
+ sound/soc/codecs/cs35l41.c | 104 +++++++++++++++++++++++++++++++------
+ sound/soc/codecs/cs35l41.h |   4 ++
+ 2 files changed, 93 insertions(+), 15 deletions(-)
+
+diff --git a/sound/soc/codecs/cs35l41.c b/sound/soc/codecs/cs35l41.c
+index b2a076706c796..3e6fe86a0211f 100644
+--- a/sound/soc/codecs/cs35l41.c
++++ b/sound/soc/codecs/cs35l41.c
+@@ -752,14 +752,64 @@ static const struct cs35l41_global_fs_config cs35l41_fs_rates[] = {
+ 	{ 32000,	0x13 },
+ };
+ 
++static int cs35l41_set_tdm_config(struct cs35l41_private *cs35l41,
++				  unsigned int tx_mask, unsigned int rx_mask,
++				  int slots, int slot_width)
++{
++	if (!slots) {
++		cs35l41->tdm_slot_width = 0;
++		cs35l41->tdm_tx_mask = 0;
++		cs35l41->tdm_rx_mask = 0;
++		return 0;
++	}
++
++	if (slots < 0 || slots > 32 ||
++	    (slot_width != 16 && slot_width != 24 && slot_width != 32))
++		return -EINVAL;
++
++	if (!(tx_mask | rx_mask) ||
++	    ((tx_mask | rx_mask) & ~GENMASK(slots - 1, 0)) ||
++	    hweight32(tx_mask) > 4 || hweight32(rx_mask) > 2)
++		return -EINVAL;
++
++	cs35l41->tdm_slot_width = slot_width;
++	cs35l41->tdm_tx_mask = tx_mask;
++	cs35l41->tdm_rx_mask = rx_mask;
++
++	return 0;
++}
++
++static int cs35l41_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
++				unsigned int rx_mask, int slots, int slot_width)
++{
++	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(dai->component);
++
++	return cs35l41_set_tdm_config(cs35l41, tx_mask, rx_mask, slots, slot_width);
++}
++
++static int cs35l41_apply_tdm_slots(struct cs35l41_private *cs35l41,
++				   unsigned int reg, unsigned int slots)
++{
++	unsigned int mask = 0, val = 0;
++	int i;
++
++	/* Assign ASP channels to the set bits in ascending slot order. */
++	for (i = 0; slots; i++, slots &= slots - 1) {
++		mask |= 0x3fU << (i * 8);
++		val |= __ffs(slots) << (i * 8);
++	}
++
++	return regmap_update_bits(cs35l41->regmap, reg, mask, val);
++}
++
+ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
+ 				 struct snd_pcm_hw_params *params,
+ 				 struct snd_soc_dai *dai)
+ {
+ 	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(dai->component);
+ 	unsigned int rate = params_rate(params);
+-	u8 asp_wl;
+-	int i;
++	unsigned int asp_width, asp_wl, slots, slot_reg;
++	int i, ret;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(cs35l41_fs_rates); i++) {
+ 		if (rate == cs35l41_fs_rates[i].rate)
+@@ -772,28 +822,51 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
+ 	}
+ 
+ 	asp_wl = params_width(params);
++	asp_width = cs35l41->tdm_slot_width ?: asp_wl;
++	if (asp_width < asp_wl)
++		return -EINVAL;
+ 
+-	regmap_update_bits(cs35l41->regmap, CS35L41_GLOBAL_CLK_CTRL,
+-			   CS35L41_GLOBAL_FS_MASK,
+-			   cs35l41_fs_rates[i].fs_cfg << CS35L41_GLOBAL_FS_SHIFT);
++	if (cs35l41->tdm_slot_width) {
++		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++			slots = cs35l41->tdm_rx_mask;
++			slot_reg = CS35L41_SP_FRAME_RX_SLOT;
++		} else {
++			slots = cs35l41->tdm_tx_mask;
++			slot_reg = CS35L41_SP_FRAME_TX_SLOT;
++		}
++		if (!slots)
++			return -EINVAL;
++
++		ret = cs35l41_apply_tdm_slots(cs35l41, slot_reg, slots);
++		if (ret)
++			return ret;
++	}
++
++	ret = regmap_update_bits(cs35l41->regmap, CS35L41_GLOBAL_CLK_CTRL,
++				 CS35L41_GLOBAL_FS_MASK,
++				 cs35l41_fs_rates[i].fs_cfg << CS35L41_GLOBAL_FS_SHIFT);
++	if (ret)
++		return ret;
+ 
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+-		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
+-				   CS35L41_ASP_WIDTH_RX_MASK,
+-				   asp_wl << CS35L41_ASP_WIDTH_RX_SHIFT);
+-		regmap_update_bits(cs35l41->regmap, CS35L41_SP_RX_WL,
++		ret = regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
++					 CS35L41_ASP_WIDTH_RX_MASK,
++					 asp_width << CS35L41_ASP_WIDTH_RX_SHIFT);
++		if (ret)
++			return ret;
++		return regmap_update_bits(cs35l41->regmap, CS35L41_SP_RX_WL,
+ 				   CS35L41_ASP_RX_WL_MASK,
+ 				   asp_wl << CS35L41_ASP_RX_WL_SHIFT);
+ 	} else {
+-		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
+-				   CS35L41_ASP_WIDTH_TX_MASK,
+-				   asp_wl << CS35L41_ASP_WIDTH_TX_SHIFT);
+-		regmap_update_bits(cs35l41->regmap, CS35L41_SP_TX_WL,
++		ret = regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
++					 CS35L41_ASP_WIDTH_TX_MASK,
++					 asp_width << CS35L41_ASP_WIDTH_TX_SHIFT);
++		if (ret)
++			return ret;
++		return regmap_update_bits(cs35l41->regmap, CS35L41_SP_TX_WL,
+ 				   CS35L41_ASP_TX_WL_MASK,
+ 				   asp_wl << CS35L41_ASP_TX_WL_SHIFT);
+ 	}
+-
+-	return 0;
+ }
+ 
+ static int cs35l41_get_clk_config(int freq)
+@@ -958,6 +1031,7 @@ static const struct snd_soc_dai_ops cs35l41_ops = {
+ 	.hw_params = cs35l41_pcm_hw_params,
+ 	.set_sysclk = cs35l41_dai_set_sysclk,
+ 	.set_channel_map = cs35l41_set_channel_map,
++	.set_tdm_slot = cs35l41_set_tdm_slot,
+ };
+ 
+ #define CS35L41_RATES (		    \
+diff --git a/sound/soc/codecs/cs35l41.h b/sound/soc/codecs/cs35l41.h
+index c85cbc1dd333b..7d421ff28fac3 100644
+--- a/sound/soc/codecs/cs35l41.h
++++ b/sound/soc/codecs/cs35l41.h
+@@ -29,6 +29,10 @@ struct cs35l41_private {
+ 	struct cs35l41_hw_cfg hw_cfg;
+ 	struct device *dev;
+ 	struct regmap *regmap;
++	/* Optional ASP layout; zero slot width retains the PCM-width default. */
++	unsigned int tdm_slot_width;
++	unsigned int tdm_tx_mask;
++	unsigned int tdm_rx_mask;
+ 	struct regulator_bulk_data supplies[CS35L41_NUM_SUPPLIES];
+ 	int irq;
+ 	/* GPIO for /RST */
+-- 
+2.47.3
+
