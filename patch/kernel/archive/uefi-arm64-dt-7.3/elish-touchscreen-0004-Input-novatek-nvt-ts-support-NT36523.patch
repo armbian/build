@@ -1,0 +1,892 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jianfeng Liu <liujianfeng1994@gmail.com>
+Date: Tue, 24 Nov 2026 11:17:47 +0800
+Subject: [PATCH] Input: novatek-nvt-ts - support NT36523 SRAM firmware and
+ panel sequencing
+
+Connect the SPI frontend to the existing driver's shared input path.
+Use per-device state for transport buffers, firmware partitions, work
+and power transitions. Support touch area and pressure while retaining
+touchscreen properties and direct multi-touch slot handling.
+
+Validate firmware headers, version bytes, inclusive section sizes and
+SRAM/file bounds before downloading. Handle cascaded headers and overlay
+partitions, and program the hardware CRC banks. Validate startup using
+firmware initialization and calibration states and check firmware
+information before enabling input. An extra comparison of the CRC result
+registers can reject firmware that has already started and calibrated.
+Cache the validated image outside panel and sleep callbacks.
+
+Defer startup until both the panel is enabled and input is open. Queue
+firmware startup after panel enable so calibration does not block the
+display commit. Stop IRQs and drain work on panel disable, sleep and
+unbind. Recover from firmware handshake/watchdog reports asynchronously.
+Do not register stylus input or issue pen commands.
+
+Signed-off-by: Jianfeng Liu <liujianfeng1994@gmail.com>
+---
+ MAINTAINERS                                    |   4 +-
+ drivers/input/touchscreen/Kconfig              |   6 +-
+ drivers/input/touchscreen/Makefile             |   2 +-
+ drivers/input/touchscreen/novatek-nvt-ts-fw.c  | 309 +++++++++++++++++++++++++
+ drivers/input/touchscreen/novatek-nvt-ts-spi.c | 284 ++++++++++++++++++++++-
+ drivers/input/touchscreen/novatek-nvt-ts-spi.h |  35 ++-
+ drivers/input/touchscreen/novatek-nvt-ts.c     |  39 +++-
+ drivers/input/touchscreen/novatek-nvt-ts.h     |   5 +-
+ 8 files changed, 673 insertions(+), 11 deletions(-)
+ create mode 100644 drivers/input/touchscreen/novatek-nvt-ts-fw.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 67238c4c05213..fbe8623dbdb92 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -19452,12 +19452,12 @@ T:	git git://git.kernel.org/pub/scm/linux/kernel/git/nolibc/linux-nolibc.git
+ F:	tools/include/nolibc/
+ F:	tools/testing/selftests/nolibc/
+ 
+-NOVATEK NVT-TS I2C TOUCHSCREEN DRIVER
++NOVATEK NVT-TS TOUCHSCREEN DRIVER
+ M:	Hans de Goede <hansg@kernel.org>
+ L:	linux-input@vger.kernel.org
+ S:	Maintained
+ F:	Documentation/devicetree/bindings/input/touchscreen/novatek,nvt-ts.yaml
+-F:	drivers/input/touchscreen/novatek-nvt-ts.c
++F:	drivers/input/touchscreen/novatek-nvt-ts*
+ 
+ NSDEPS
+ M:	Matthias Maennich <maennich@google.com>
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index 8fcff502d9aef..23bc3f1703a21 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -709,10 +709,12 @@ config TOUCHSCREEN_NOVATEK_NVT_TS_I2C
+ 
+ config TOUCHSCREEN_NOVATEK_NVT_TS_SPI
+ 	tristate "Novatek NVT SPI touchscreen support"
+-	depends on SPI
++	depends on SPI && OF && DRM && DRM_PANEL
++	select FW_LOADER
+ 	select TOUCHSCREEN_NOVATEK_NVT_TS_CORE
+ 	help
+-	  SPI transport for Novatek NVT touchscreen controllers.
++	  Say Y here for an NT36523 SPI touchscreen with SRAM firmware and a
++	  shared display panel reset. The display panel controls its power.
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called novatek-nvt-spi.
+ 
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+index e4f04939ce8c7..7c14ce16d59fa 100644
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -71,7 +71,7 @@ obj-$(CONFIG_TOUCHSCREEN_MTOUCH)	+= mtouch.o
+ obj-$(CONFIG_TOUCHSCREEN_NOVATEK_NVT_TS_CORE)	+= novatek-nvt-ts.o
+ obj-$(CONFIG_TOUCHSCREEN_NOVATEK_NVT_TS_I2C) += novatek-nvt-ts-i2c.o
+ obj-$(CONFIG_TOUCHSCREEN_NOVATEK_NVT_TS_SPI) += novatek-nvt-spi.o
+-novatek-nvt-spi-y := novatek-nvt-ts-spi.o
++novatek-nvt-spi-y := novatek-nvt-ts-spi.o novatek-nvt-ts-fw.o
+ obj-$(CONFIG_TOUCHSCREEN_HP600)		+= hp680_ts_input.o
+ obj-$(CONFIG_TOUCHSCREEN_HP7XX)		+= jornada720_ts.o
+ obj-$(CONFIG_TOUCHSCREEN_IPAQ_MICRO)	+= ipaq-micro-ts.o
+diff --git a/drivers/input/touchscreen/novatek-nvt-ts-fw.c b/drivers/input/touchscreen/novatek-nvt-ts-fw.c
+new file mode 100644
+index 0000000000000..b12305bf4150d
+--- /dev/null
++++ b/drivers/input/touchscreen/novatek-nvt-ts-fw.c
+@@ -0,0 +1,309 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * NT36523 SRAM firmware loader.
++ * Protocol derived from the Novatek (2010-2018) and Xiaomi (2021) driver.
++ */
++
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/iopoll.h>
++#include <linux/overflow.h>
++#include <linux/slab.h>
++#include <linux/unaligned.h>
++
++#include "novatek-nvt-ts-spi.h"
++
++#define NVT_FW_HEADER_SIZE	0x30
++#define NVT_FW_RECORD_SIZE	0x10
++#define NVT_FW_VERSION_BLOCK	4096
++#define NVT_FW_MAX_INFO		255
++#define NVT_FW_CRC_LENGTH_MAX	GENMASK(16, 0)
++
++#define NVT_BOOT_RESET		0x03f0fe
++#define NVT_SPI_FAST_READ		0x03f310
++#define NVT_BOOT_READY		0x03f10d
++#define NVT_BOOT_CRC_ENABLE	0x03f30e
++#define NVT_ILM_DEST		0x03f128
++#define NVT_ILM_LENGTH		0x03f118
++#define NVT_ILM_CRC		0x03f100
++#define NVT_DLM_DEST		0x03f12c
++#define NVT_DLM_LENGTH		0x03f130
++#define NVT_DLM_CRC		0x03f104
++#define NVT_TX_AUTO_COPY		0x03f7e8
++#define NVT_DMA_TX_STATUS		0x03f7f1
++
++static void nvt_fw_free(struct nvt_fw_image *image)
++{
++	kfree(image->parts);
++	memset(image, 0, sizeof(*image));
++}
++
++static int nvt_fw_parse_part(const struct firmware *fw, struct nvt_fw_part *part)
++{
++	u32 last = part->len;
++
++	/* A zero size denotes a reserved partition; other sizes are inclusive. */
++	if (!last)
++		return 0;
++	if (part->offset >= fw->size || last >= fw->size - part->offset ||
++	    part->addr >= NVT_SPI_ADDRESS_LIMIT ||
++	    last >= NVT_SPI_ADDRESS_LIMIT - part->addr)
++		return -EINVAL;
++
++	part->len = last + 1;
++	return 0;
++}
++
++static int nvt_fw_parse(const struct firmware *fw, struct nvt_fw_image *image)
++{
++	const u8 *bin = fw->data;
++	unsigned int info_count, overlay_count, i;
++	u32 header_end, info_end, pos;
++	bool found_header = false;
++	int error;
++
++	memset(image, 0, sizeof(*image));
++	if (fw->size < NVT_FW_VERSION_BLOCK || fw->size > U32_MAX)
++		return -EINVAL;
++	if (bin[fw->size - NVT_FW_VERSION_BLOCK] +
++	    bin[fw->size - NVT_FW_VERSION_BLOCK + 1] != 0xff)
++		return -EINVAL;
++
++	header_end = get_unaligned_le32(bin);
++	if (header_end < NVT_FW_HEADER_SIZE || header_end > fw->size ||
++	    !IS_ALIGNED(header_end, NVT_FW_RECORD_SIZE))
++		return -EINVAL;
++
++	image->cascade = bin[0x20] & BIT(1);
++	info_end = image->cascade ? header_end / 2 : header_end;
++	if (info_end < NVT_FW_HEADER_SIZE)
++		return -EINVAL;
++	info_count = DIV_ROUND_UP(info_end - NVT_FW_HEADER_SIZE, NVT_FW_RECORD_SIZE);
++	if (image->cascade)
++		info_count++;
++	if (info_count > NVT_FW_MAX_INFO)
++		return -EINVAL;
++
++	overlay_count = bin[0x28] & BIT(4) ? bin[0x28] & GENMASK(3, 0) : 0;
++	image->count = 2 + info_count + overlay_count;
++	image->parts = kcalloc(image->count, sizeof(*image->parts), GFP_KERNEL);
++	if (!image->parts)
++		return -ENOMEM;
++
++	for (i = 0; i < image->count; i++) {
++		struct nvt_fw_part *part = &image->parts[i];
++
++		if (i < 2) {
++			part->offset = get_unaligned_le32(bin + i * 12);
++			part->addr = get_unaligned_le32(bin + i * 12 + 4);
++			part->len = get_unaligned_le32(bin + i * 12 + 8);
++			part->crc = get_unaligned_le32(bin + 0x18 + i * 4);
++			if (!part->len || part->len > NVT_FW_CRC_LENGTH_MAX) {
++				error = -EINVAL;
++				goto fail;
++			}
++		} else {
++			if (i < 2 + info_count) {
++				pos = NVT_FW_HEADER_SIZE + (i - 2) * NVT_FW_RECORD_SIZE;
++				if (image->cascade && found_header)
++					pos = header_end - NVT_FW_RECORD_SIZE;
++			} else if (check_add_overflow(image->parts[1].offset,
++						      (i - 2 - info_count) * NVT_FW_RECORD_SIZE,
++						      &pos)) {
++				error = -EINVAL;
++				goto fail;
++			}
++
++			if (pos > fw->size || fw->size - pos < NVT_FW_RECORD_SIZE) {
++				error = -EINVAL;
++				goto fail;
++			}
++			part->addr = get_unaligned_le32(bin + pos);
++			part->len = get_unaligned_le32(bin + pos + 4);
++			part->offset = get_unaligned_le32(bin + pos + 8);
++			part->crc = get_unaligned_le32(bin + pos + 12);
++			if (i < 2 + info_count && part->len && part->offset < header_end)
++				found_header = true;
++		}
++
++		error = nvt_fw_parse_part(fw, part);
++		if (error)
++			goto fail;
++	}
++
++	return 0;
++fail:
++	nvt_fw_free(image);
++	return error;
++}
++
++static void nvt_fw_release(void *arg)
++{
++	struct nvt_ts_spi *ts = arg;
++
++	nvt_fw_free(&ts->image);
++	release_firmware(ts->fw);
++}
++
++int nvt_fw_prepare(struct nvt_ts_spi *ts, const char *name)
++{
++	struct device *dev = &ts->spi->dev;
++	int error;
++
++	error = request_firmware(&ts->fw, name, dev);
++	if (error)
++		return error;
++	error = nvt_fw_parse(ts->fw, &ts->image);
++	if (error) {
++		release_firmware(ts->fw);
++		return error;
++	}
++
++	return devm_add_action_or_reset(dev, nvt_fw_release, ts);
++}
++
++int nvt_spi_write_u8(struct nvt_ts_spi *ts, u32 addr, u8 value)
++{
++	return nvt_spi_write(ts, addr, &value, sizeof(value));
++}
++
++static int nvt_fw_write_word(struct nvt_ts_spi *ts, u32 addr, u32 value, size_t len)
++{
++	u8 buf[4];
++
++	put_unaligned_le32(value, buf);
++	return nvt_spi_write(ts, addr, buf, len);
++}
++
++static int nvt_fw_setup_crc(struct nvt_ts_spi *ts, const struct nvt_fw_part *part,
++			    u32 dest, u32 length, u32 crc)
++{
++	int error;
++
++	error = nvt_fw_write_word(ts, dest, part->addr, 3);
++	if (error)
++		return error;
++	error = nvt_fw_write_word(ts, length, part->len - 1, 3);
++	if (error)
++		return error;
++
++	return nvt_fw_write_word(ts, crc, part->crc, 4);
++}
++
++static int nvt_fw_write_parts(struct nvt_ts_spi *ts)
++{
++	unsigned int i;
++	int error;
++
++	for (i = 0; i < ts->image.count; i++) {
++		const struct nvt_fw_part *part = &ts->image.parts[i];
++		size_t offset, len;
++
++		for (offset = 0; offset < part->len; offset += len) {
++			len = min_t(size_t, ts->max_payload, part->len - offset);
++			error = nvt_spi_write(ts, part->addr + offset,
++					      ts->fw->data + part->offset + offset, len);
++			if (error)
++				return error;
++		}
++	}
++
++	return 0;
++}
++
++static int nvt_fw_wait_state(struct nvt_ts_spi *ts, u8 min_state, unsigned int timeout)
++{
++	u8 state;
++	int error, ret;
++
++	error = read_poll_timeout(nvt_spi_read, ret,
++				  ret || (state >= min_state && state <= 0xaf),
++				  10000, timeout, false,
++				  ts, NVT_SPI_EVENT_BUF + 0x60, &state, 1);
++	return ret ?: error;
++}
++
++static int nvt_fw_boot(struct nvt_ts_spi *ts)
++{
++	u8 value;
++	int error, ret;
++
++	error = nvt_spi_write_u8(ts, NVT_BOOT_RESET, 0x69);
++	if (error)
++		return error;
++	usleep_range(5000, 6000);
++	error = nvt_spi_write_u8(ts, NVT_SPI_FAST_READ, 0);
++	if (error)
++		return error;
++
++	error = nvt_fw_setup_crc(ts, &ts->image.parts[0], NVT_ILM_DEST,
++				 NVT_ILM_LENGTH, NVT_ILM_CRC);
++	if (error)
++		return error;
++	error = nvt_fw_setup_crc(ts, &ts->image.parts[1], NVT_DLM_DEST,
++				 NVT_DLM_LENGTH, NVT_DLM_CRC);
++	if (error)
++		return error;
++
++	if (ts->image.cascade) {
++		error = nvt_spi_write_u8(ts, NVT_TX_AUTO_COPY, 0x69);
++		if (error)
++			return error;
++	}
++	error = nvt_fw_write_parts(ts);
++	if (error)
++		return error;
++	if (ts->image.cascade) {
++		error = read_poll_timeout(nvt_spi_read, ret, ret || !value,
++					  1000, 200000, false,
++					  ts, NVT_DMA_TX_STATUS, &value, 1);
++		if (ret || error)
++			return ret ?: error;
++	}
++
++	error = nvt_spi_read(ts, NVT_BOOT_CRC_ENABLE, &value, 1);
++	if (error)
++		return error;
++	error = nvt_spi_write_u8(ts, NVT_BOOT_CRC_ENABLE, value | BIT(7));
++	if (error)
++		return error;
++	error = nvt_spi_write_u8(ts, NVT_SPI_EVENT_BUF + 0x60, 0);
++	if (error)
++		return error;
++	error = nvt_spi_write_u8(ts, NVT_SPI_EVENT_BUF + 0x50, 0xae);
++	if (error)
++		return error;
++	error = nvt_spi_write_u8(ts, NVT_BOOT_READY, 1);
++	if (error)
++		return error;
++	usleep_range(5000, 6000);
++
++	error = nvt_fw_wait_state(ts, 0xa0, 100000);
++	if (error)
++		return error;
++
++	return nvt_fw_wait_state(ts, 0xa1, 500000);
++}
++
++int nvt_fw_download(struct nvt_ts_spi *ts)
++{
++	u8 info[38];
++	int error, i;
++
++	for (i = 0; i < 3; i++) {
++		error = nvt_fw_boot(ts);
++		if (!error)
++			error = nvt_spi_read(ts, NVT_SPI_EVENT_BUF + 0x78, info, sizeof(info));
++		if (!error && info[0] + info[1] != 0xff)
++			error = -EIO;
++		if (!error)
++			break;
++	}
++	if (error)
++		return error;
++	if (get_unaligned_be16(info + 4) != ts->data.width ||
++	    get_unaligned_be16(info + 6) != ts->data.height)
++		return -EINVAL;
++
++	return 0;
++}
+diff --git a/drivers/input/touchscreen/novatek-nvt-ts-spi.c b/drivers/input/touchscreen/novatek-nvt-ts-spi.c
+index e3446ca45b260..e72f7fba9f636 100644
+--- a/drivers/input/touchscreen/novatek-nvt-ts-spi.c
++++ b/drivers/input/touchscreen/novatek-nvt-ts-spi.c
+@@ -1,8 +1,13 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ /* Novatek NVT SPI transport. */
+ 
++#include <linux/delay.h>
++#include <linux/interrupt.h>
+ #include <linux/minmax.h>
+ #include <linux/module.h>
++#include <linux/of.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/property.h>
+ #include <linux/sizes.h>
+ 
+ #include "novatek-nvt-ts-spi.h"
+@@ -83,7 +88,7 @@ int nvt_spi_write(struct nvt_ts_spi *ts, u32 addr, const void *buf, size_t len)
+ 	return nvt_spi_transfer(ts, len + 1, false);
+ }
+ 
+-int nvt_spi_init(struct nvt_ts_spi *ts)
++static int nvt_spi_init(struct nvt_ts_spi *ts)
+ {
+ 	struct spi_device *spi = ts->spi;
+ 	size_t max_transfer;
+@@ -113,5 +118,282 @@ int nvt_spi_init(struct nvt_ts_spi *ts)
+ 	return 0;
+ }
+ 
++static struct nvt_ts_spi *to_nvt_spi(struct nvt_ts_data *data)
++{
++	return container_of(data, struct nvt_ts_spi, data);
++}
++
++static int nvt_spi_read_report(struct nvt_ts_data *data)
++{
++	struct nvt_ts_spi *ts = to_nvt_spi(data);
++	bool watchdog = true, handshake = true;
++	unsigned int i;
++	int error;
++
++	error = nvt_spi_read(ts, NVT_SPI_EVENT_BUF, data->buf, NVT_SPI_REPORT_SIZE);
++	if (error)
++		return error;
++
++	for (i = 0; i < 6; i++) {
++		watchdog &= data->buf[i] == 0xfd || data->buf[i] == 0xfe;
++		handshake &= data->buf[i] == 0x77;
++	}
++	if (handshake || (watchdog && ++ts->watchdog_count > 10)) {
++		queue_work(system_long_wq, &ts->resume_work);
++		return -EAGAIN;
++	}
++	if (watchdog)
++		return -EAGAIN;
++	ts->watchdog_count = 0;
++
++	return 0;
++}
++
++static void nvt_spi_sleep(struct nvt_ts_spi *ts)
++{
++	int error;
++
++	error = nvt_spi_write_u8(ts, NVT_SPI_EVENT_BUF + 0x50, 0x11);
++	if (error)
++		dev_warn(&ts->spi->dev, "Failed to enter sleep: %d\n", error);
++	/* Complete sleep before the panel asserts the shared reset. */
++	msleep(50);
++	error = pinctrl_pm_select_sleep_state(&ts->spi->dev);
++	if (error)
++		dev_warn(&ts->spi->dev, "Failed to select sleep pins: %d\n", error);
++}
++
++/* The IRQ thread never takes ts->lock, so disable_irq() can wait here. */
++static void nvt_spi_quiesce(struct nvt_ts_spi *ts)
++{
++	lockdep_assert_held(&ts->lock);
++	if (!ts->running)
++		return;
++
++	disable_irq(ts->data.irq);
++	ts->running = false;
++	nvt_ts_release_contacts(&ts->data);
++	nvt_spi_sleep(ts);
++}
++
++static void nvt_spi_resume_work(struct work_struct *work)
++{
++	struct nvt_ts_spi *ts = container_of(work, struct nvt_ts_spi, resume_work);
++	struct device *dev = &ts->spi->dev;
++	int error;
++
++	guard(mutex)(&ts->lock);
++	if (ts->stopping || ts->suspended || !ts->panel_enabled || !ts->opened)
++		return;
++
++	nvt_spi_quiesce(ts);
++	error = pinctrl_pm_select_default_state(dev);
++	if (error)
++		goto fail;
++	error = nvt_fw_download(ts);
++	if (error) {
++		nvt_spi_sleep(ts);
++		goto fail;
++	}
++
++	ts->watchdog_count = 0;
++	ts->running = true;
++	enable_irq(ts->data.irq);
++	return;
++
++fail:
++	dev_err(dev, "Failed to start touchscreen: %d\n", error);
++}
++
++static void nvt_spi_queue_resume(struct nvt_ts_spi *ts)
++{
++	lockdep_assert_held(&ts->lock);
++	if (!ts->stopping && !ts->suspended && ts->panel_enabled && ts->opened)
++		queue_work(system_long_wq, &ts->resume_work);
++}
++
++static int nvt_spi_start(struct nvt_ts_data *data)
++{
++	struct nvt_ts_spi *ts = to_nvt_spi(data);
++
++	guard(mutex)(&ts->lock);
++	if (ts->stopping)
++		return -ENODEV;
++	ts->opened = true;
++	nvt_spi_queue_resume(ts);
++	return 0;
++}
++
++static void nvt_spi_stop(struct nvt_ts_data *data)
++{
++	struct nvt_ts_spi *ts = to_nvt_spi(data);
++
++	mutex_lock(&ts->lock);
++	ts->opened = false;
++	nvt_spi_quiesce(ts);
++	mutex_unlock(&ts->lock);
++	cancel_work_sync(&ts->resume_work);
++}
++
++static const struct nvt_ts_ops nvt_spi_ops = {
++	.read_report = nvt_spi_read_report,
++	.start = nvt_spi_start,
++	.stop = nvt_spi_stop,
++};
++
++static int nvt_spi_panel_enabled(struct drm_panel_follower *follower)
++{
++	struct nvt_ts_spi *ts = container_of(follower, struct nvt_ts_spi, follower);
++
++	guard(mutex)(&ts->lock);
++	ts->panel_enabled = true;
++	/* Allow the display commit to start video before waiting for calibration. */
++	nvt_spi_queue_resume(ts);
++	return 0;
++}
++
++static int nvt_spi_panel_disabling(struct drm_panel_follower *follower)
++{
++	struct nvt_ts_spi *ts = container_of(follower, struct nvt_ts_spi, follower);
++
++	mutex_lock(&ts->lock);
++	ts->panel_enabled = false;
++	nvt_spi_quiesce(ts);
++	mutex_unlock(&ts->lock);
++	cancel_work_sync(&ts->resume_work);
++	return 0;
++}
++
++static const struct drm_panel_follower_funcs nvt_spi_panel_funcs = {
++	.panel_enabled = nvt_spi_panel_enabled,
++	.panel_disabling = nvt_spi_panel_disabling,
++};
++
++static int nvt_spi_suspend(struct device *dev)
++{
++	struct nvt_ts_spi *ts = to_nvt_spi(dev_get_drvdata(dev));
++	int error;
++
++	mutex_lock(&ts->lock);
++	ts->suspended = true;
++	nvt_spi_quiesce(ts);
++	mutex_unlock(&ts->lock);
++	cancel_work_sync(&ts->resume_work);
++	error = pinctrl_pm_select_sleep_state(dev);
++	if (error) {
++		guard(mutex)(&ts->lock);
++		ts->suspended = false;
++		nvt_spi_queue_resume(ts);
++	}
++	return error;
++}
++
++static int nvt_spi_resume(struct device *dev)
++{
++	struct nvt_ts_spi *ts = to_nvt_spi(dev_get_drvdata(dev));
++
++	guard(mutex)(&ts->lock);
++	ts->suspended = false;
++	nvt_spi_queue_resume(ts);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(nvt_spi_pm_ops, nvt_spi_suspend, nvt_spi_resume);
++
++static void nvt_spi_cleanup(void *arg)
++{
++	struct nvt_ts_spi *ts = arg;
++
++	mutex_lock(&ts->lock);
++	ts->stopping = true;
++	nvt_spi_quiesce(ts);
++	mutex_unlock(&ts->lock);
++	cancel_work_sync(&ts->resume_work);
++}
++
++static int nvt_spi_probe(struct spi_device *spi)
++{
++	struct device *dev = &spi->dev;
++	struct nvt_ts_spi *ts;
++	struct nvt_ts_data *data;
++	const char *fw_name;
++	int error;
++
++	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
++	if (!ts)
++		return -ENOMEM;
++	ts->spi = spi;
++	data = &ts->data;
++	data->dev = dev;
++	data->name = "Novatek NT36523 touchscreen";
++	data->bustype = BUS_SPI;
++	data->irq = spi->irq;
++	data->ops = &nvt_spi_ops;
++	data->max_touches = NVT_TS_MAX_TOUCHES;
++	data->has_pressure = true;
++
++	if (!drm_is_panel_follower(dev))
++		return dev_err_probe(dev, -EINVAL, "A display panel is required\n");
++	error = device_property_read_u32(dev, "touchscreen-size-x", &data->width);
++	if (error)
++		return error;
++	error = device_property_read_u32(dev, "touchscreen-size-y", &data->height);
++	if (error)
++		return error;
++	if (!data->width || data->width > 4096 || !data->height || data->height > 4096)
++		return -EINVAL;
++	error = device_property_read_string(dev, "firmware-name", &fw_name);
++	if (error)
++		return error;
++
++	error = nvt_spi_init(ts);
++	if (error)
++		return dev_err_probe(dev, error, "Failed to initialize SPI\n");
++	error = nvt_fw_prepare(ts, fw_name);
++	if (error)
++		return dev_err_probe(dev, error, "Failed to prepare firmware\n");
++
++	mutex_init(&ts->lock);
++	INIT_WORK(&ts->resume_work, nvt_spi_resume_work);
++	error = nvt_ts_probe(data);
++	if (error)
++		return error;
++	/* Stop work and IRQs before devres releases the input device and IRQ. */
++	error = devm_add_action_or_reset(dev, nvt_spi_cleanup, ts);
++	if (error)
++		return error;
++	ts->follower.funcs = &nvt_spi_panel_funcs;
++	return devm_drm_panel_add_follower(dev, &ts->follower);
++}
++
++static void nvt_spi_shutdown(struct spi_device *spi)
++{
++	nvt_spi_cleanup(to_nvt_spi(spi_get_drvdata(spi)));
++}
++
++static const struct of_device_id nvt_spi_of_match[] = {
++	{ .compatible = "novatek,nt36523-ts" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, nvt_spi_of_match);
++
++static const struct spi_device_id nvt_spi_ids[] = {
++	{ "nt36523-ts" },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, nvt_spi_ids);
++
++static struct spi_driver nvt_spi_driver = {
++	.driver = {
++		.name = "novatek-nvt-spi",
++		.of_match_table = nvt_spi_of_match,
++		.pm = pm_sleep_ptr(&nvt_spi_pm_ops),
++	},
++	.probe = nvt_spi_probe,
++	.shutdown = nvt_spi_shutdown,
++	.id_table = nvt_spi_ids,
++};
++module_spi_driver(nvt_spi_driver);
++
+ MODULE_DESCRIPTION("Novatek NVT SPI touchscreen driver");
+ MODULE_LICENSE("GPL");
+diff --git a/drivers/input/touchscreen/novatek-nvt-ts-spi.h b/drivers/input/touchscreen/novatek-nvt-ts-spi.h
+index ea581a0a593e7..ffdabc1ab99d0 100644
+--- a/drivers/input/touchscreen/novatek-nvt-ts-spi.h
++++ b/drivers/input/touchscreen/novatek-nvt-ts-spi.h
+@@ -4,11 +4,30 @@
+ 
+ #include <linux/mutex.h>
+ #include <linux/spi/spi.h>
++#include <linux/workqueue.h>
++
++#include <drm/drm_panel.h>
+ 
+ #include "novatek-nvt-ts.h"
+ 
+ #define NVT_SPI_ADDRESS_LIMIT	0x800000
+ #define NVT_SPI_REPORT_SIZE	65
++#define NVT_SPI_EVENT_BUF		0x02fe00
++
++struct firmware;
++
++struct nvt_fw_part {
++	u32 offset;
++	u32 addr;
++	u32 len;
++	u32 crc;
++};
++
++struct nvt_fw_image {
++	struct nvt_fw_part *parts;
++	unsigned int count;
++	bool cascade;
++};
+ 
+ struct nvt_ts_spi {
+ 	struct nvt_ts_data data;
+@@ -18,10 +37,24 @@ struct nvt_ts_spi {
+ 	u8 *tx_buf;
+ 	u8 *rx_buf;
+ 	size_t max_payload;
++	/* Serialize firmware work, input open/close, panel and system sleep. */
++	struct mutex lock;
++	struct work_struct resume_work;
++	struct drm_panel_follower follower;
++	const struct firmware *fw;
++	struct nvt_fw_image image;
++	bool panel_enabled;
++	bool opened;
++	bool suspended;
++	bool stopping;
++	bool running;
++	unsigned int watchdog_count;
+ };
+ 
+-int nvt_spi_init(struct nvt_ts_spi *ts);
+ int nvt_spi_read(struct nvt_ts_spi *ts, u32 addr, void *buf, size_t len);
+ int nvt_spi_write(struct nvt_ts_spi *ts, u32 addr, const void *buf, size_t len);
++int nvt_spi_write_u8(struct nvt_ts_spi *ts, u32 addr, u8 value);
++int nvt_fw_prepare(struct nvt_ts_spi *ts, const char *name);
++int nvt_fw_download(struct nvt_ts_spi *ts);
+ 
+ #endif
+diff --git a/drivers/input/touchscreen/novatek-nvt-ts.c b/drivers/input/touchscreen/novatek-nvt-ts.c
+index cdc9492eddb92..55b80b545f929 100644
+--- a/drivers/input/touchscreen/novatek-nvt-ts.c
++++ b/drivers/input/touchscreen/novatek-nvt-ts.c
+@@ -33,12 +33,12 @@ static irqreturn_t nvt_ts_irq(int irq, void *dev_id)
+ 	for (i = 0; i < data->max_touches; i++) {
+ 		touch = &data->buf[i * NVT_TS_TOUCH_SIZE];
+ 
+-		if (touch[0] == NVT_TS_TOUCH_INVALID)
++		if (!touch[0] || touch[0] == NVT_TS_TOUCH_INVALID)
+ 			continue;
+ 
+ 		slot = touch[0] >> NVT_TS_TOUCH_SLOT_SHIFT;
+ 		if (slot < 1 || slot > data->max_touches) {
+-			dev_warn(dev, "slot %d out of range, ignoring\n", slot);
++			dev_warn_ratelimited(dev, "slot %d out of range, ignoring\n", slot);
+ 			continue;
+ 		}
+ 
+@@ -51,17 +51,29 @@ static irqreturn_t nvt_ts_irq(int irq, void *dev_id)
+ 			active = false;
+ 			break;
+ 		default:
+-			dev_warn(dev, "slot %d unknown state %d\n", slot, touch[0] & 7);
++			dev_warn_ratelimited(dev, "slot %d unknown state %d\n", slot, touch[0] & 7);
+ 			continue;
+ 		}
+ 
+ 		slot--;
+ 		x = (touch[1] << 4) | (touch[3] >> 4);
+ 		y = (touch[2] << 4) | (touch[3] & 0x0f);
++		if (data->has_pressure && active && (x >= data->width || y >= data->height))
++			continue;
+ 
+ 		input_mt_slot(data->input, slot);
+ 		input_mt_report_slot_state(data->input, MT_TOOL_FINGER, active);
+ 		touchscreen_report_pos(data->input, &data->prop, x, y, true);
++		if (data->has_pressure && active) {
++			unsigned int pressure = touch[5];
++
++			/* NT36523 stores the first two pressure MSBs after the records. */
++			if (i < 2)
++				pressure |= data->buf[62 + i] << 8;
++			input_report_abs(data->input, ABS_MT_PRESSURE,
++					 clamp_val(pressure, 1, 1000));
++			input_report_abs(data->input, ABS_MT_TOUCH_MAJOR, max(touch[4], 1));
++		}
+ 	}
+ 
+ 	input_mt_sync_frame(data->input);
+@@ -70,6 +82,19 @@ static irqreturn_t nvt_ts_irq(int irq, void *dev_id)
+ 	return IRQ_HANDLED;
+ }
+ 
++void nvt_ts_release_contacts(struct nvt_ts_data *data)
++{
++	unsigned int i;
++
++	for (i = 0; i < data->max_touches; i++) {
++		input_mt_slot(data->input, i);
++		input_mt_report_slot_state(data->input, MT_TOOL_FINGER, false);
++	}
++	input_mt_sync_frame(data->input);
++	input_sync(data->input);
++}
++EXPORT_SYMBOL_GPL(nvt_ts_release_contacts);
++
+ static int nvt_ts_open(struct input_dev *input)
+ {
+ 	struct nvt_ts_data *data = input_get_drvdata(input);
+@@ -90,6 +115,10 @@ int nvt_ts_probe(struct nvt_ts_data *data)
+ 	struct input_dev *input;
+ 	int error;
+ 
++	if (data->irq <= 0 || !data->width || !data->height ||
++	    !data->max_touches || data->max_touches > NVT_TS_MAX_TOUCHES)
++		return -EINVAL;
++
+ 	dev_set_drvdata(dev, data);
+ 	input = devm_input_allocate_device(dev);
+ 	if (!input)
+@@ -103,6 +132,10 @@ int nvt_ts_probe(struct nvt_ts_data *data)
+ 	input_set_abs_params(input, ABS_MT_POSITION_X, 0, data->width - 1, 0, 0);
+ 	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, data->height - 1, 0, 0);
+ 	touchscreen_parse_properties(input, true, &data->prop);
++	if (data->has_pressure) {
++		input_set_abs_params(input, ABS_MT_PRESSURE, 0, 1000, 0, 0);
++		input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
++	}
+ 
+ 	error = input_mt_init_slots(input, data->max_touches,
+ 				    INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
+diff --git a/drivers/input/touchscreen/novatek-nvt-ts.h b/drivers/input/touchscreen/novatek-nvt-ts.h
+index f2dd7735413ca..d5b1e550a7666 100644
+--- a/drivers/input/touchscreen/novatek-nvt-ts.h
++++ b/drivers/input/touchscreen/novatek-nvt-ts.h
+@@ -7,6 +7,7 @@
+ 
+ #define NVT_TS_TOUCH_SIZE	6
+ #define NVT_TS_MAX_TOUCHES	10
++#define NVT_TS_MAX_REPORT_SIZE	65
+ 
+ struct nvt_ts_data;
+ 
+@@ -28,9 +29,11 @@ struct nvt_ts_data {
+ 	unsigned int width;
+ 	unsigned int height;
+ 	unsigned int max_touches;
+-	u8 buf[NVT_TS_TOUCH_SIZE * NVT_TS_MAX_TOUCHES];
++	bool has_pressure;
++	u8 buf[NVT_TS_MAX_REPORT_SIZE];
+ };
+ 
+ int nvt_ts_probe(struct nvt_ts_data *data);
++void nvt_ts_release_contacts(struct nvt_ts_data *data);
+ 
+ #endif
