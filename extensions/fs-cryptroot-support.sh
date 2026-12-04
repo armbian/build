@@ -129,7 +129,10 @@ function pre_install_kernel_debs__add_realpath_to_initramfs() {
 			;;
 		esac
 		. /usr/share/initramfs-tools/hook-functions
-		[ -x /usr/bin/realpath ] && copy_exec /usr/bin/realpath /usr/bin
+		# copy_exec returns 0 when the file is there already.
+		if [ -x /usr/bin/realpath ]; then
+			copy_exec /usr/bin/realpath /usr/bin || exit $?
+		fi
 		exit 0
 	EOF
 	chmod 0755 "${SDCARD}/etc/initramfs-tools/hooks/armbian-cryptroot-realpath"
