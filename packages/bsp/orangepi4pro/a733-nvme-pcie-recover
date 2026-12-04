@@ -1,0 +1,41 @@
+#!/bin/sh
+# initramfs local-top script: recover the PCIe/NVMe link when the root file system is missing.
+#
+# Observed on the Orange Pi 4 Pro (vendor kernel 6.6): when U-Boot boots from the NVMe, Linux often enumerates the PCIe root port with no
+# device behind it (no 0000:01:00.0, no nvme0). The same SSD is found when U-Boot boots from the SD card. This script waits and rescans,
+# and logs every step on the console so a failure leaves evidence. (A secondary bus reset was considered and dropped: the vendor root
+# port exposes no "reset" attribute; the real fix is the cold-start sequence in the kernel PCIe driver, see kernel patch 0014.)
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case $1 in
+	prereqs) prereqs; exit 0 ;;
+esac
+
+log() { echo "[a733-nvme] $*" > /dev/console 2> /dev/null || echo "[a733-nvme] $*"; }
+
+root_present() {
+	case "$ROOT" in
+		UUID=*) blkid -U "${ROOT#UUID=}" > /dev/null 2>&1 ;;
+		PARTUUID=*) [ -e "/dev/disk/by-partuuid/${ROOT#PARTUUID=}" ] ;;
+		/dev/*) [ -b "$ROOT" ] ;;
+		*) return 1 ;;
+	esac
+}
+settle() { udevadm settle --timeout=3 > /dev/null 2>&1; sleep 1; }
+
+RC=/sys/bus/pci/devices/0000:00:00.0
+[ -d "$RC" ] || exit 0              # no PCIe root port at all: nothing to recover
+settle
+root_present && { log "root device present, nothing to do"; exit 0; }
+[ -e /sys/bus/pci/devices/0000:01:00.0 ] && { log "SSD enumerated but root not found yet, leaving it to the normal wait"; exit 0; }
+
+log "root port present, no endpoint behind it, root '$ROOT' missing: starting recovery"
+n=1
+while [ "$n" -le 5 ]; do
+	echo 1 > /sys/bus/pci/rescan 2> /dev/null; settle
+	if root_present; then log "root appeared after rescan $n"; exit 0; fi
+	log "rescan $n: still no endpoint"
+	n=$((n + 1))
+done
+log "recovery finished without the root device; handing over to the normal wait"
+exit 0

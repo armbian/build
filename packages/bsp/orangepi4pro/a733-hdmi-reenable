@@ -1,0 +1,33 @@
+#!/bin/sh
+# The TV drops HPD in the first seconds after boot; the vendor sunxi-hdmi driver then disables its output but the DRM core still thinks the
+# CRTC is active, so nothing re-enables it and the screen stays black. An off/on cycle forces the atomic enable again.
+# Under Wayland the compositor owns DRM master, so root cannot toggle DPMS through modetest (Permission denied): the cycle is done through
+# Mutter's PowerSaveMode instead. Under X11/console, modetest (libdrm-tests) is used. Every failure is logged (tag a733-hdmi), never silent.
+exec 9>/run/a733-hdmi-reenable.lock; flock -n 9 || exit 0
+log() { logger -t a733-hdmi "$*"; echo "a733-hdmi: $*" >&2; }
+sleep 2
+[ "$(cat /sys/class/drm/card0-HDMI-A-1/status 2>/dev/null)" = connected ] || { log "HDMI not connected, nothing to do"; exit 0; }
+
+# Wayland path: find the active graphical user session and talk to Mutter on its bus.
+U=$(loginctl list-sessions --no-legend 2>/dev/null | while read -r s uid user rest; do
+      [ "$(loginctl show-session "$s" -p Type --value 2>/dev/null)" = wayland ] && [ "$(loginctl show-session "$s" -p Active --value 2>/dev/null)" = yes ] && { echo "$uid:$user"; break; }
+    done)
+if [ -n "$U" ]; then
+  uid=${U%%:*}; user=${U#*:}
+  mutter() { runuser -u "$user" -- env XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus \
+             busctl --user set-property org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig PowerSaveMode i "$1"; }
+  mutter 1 || { log "FAILED: Mutter PowerSaveMode=1 (user $user)"; exit 1; }
+  sleep 8   # long enough for the TV to drop the signal and re-lock
+  mutter 0 || { log "FAILED: Mutter PowerSaveMode=0 (user $user)"; exit 1; }
+  log "re-enabled HDMI output via Mutter PowerSaveMode (user $user)"
+  exit 0
+fi
+
+# X11 / console path.
+command -v modetest >/dev/null || { log "FAILED: modetest not installed (package libdrm-tests) and no Wayland session"; exit 1; }
+C=$(modetest -M sunxi-drm -c 2>/dev/null | awk '/HDMI-A-1/ {print $1; exit}')
+[ -n "$C" ] || { log "FAILED: HDMI-A-1 connector not found by modetest"; exit 1; }
+modetest -M sunxi-drm -w "$C:DPMS:3" >/dev/null 2>&1 || { log "FAILED: DPMS off (connector $C): $(modetest -M sunxi-drm -w "$C:DPMS:3" 2>&1 | head -1)"; exit 1; }
+sleep 8
+modetest -M sunxi-drm -w "$C:DPMS:0" >/dev/null 2>&1 || { log "FAILED: DPMS on (connector $C)"; exit 1; }
+log "re-enabled HDMI output via modetest DPMS (connector $C)"
