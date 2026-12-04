@@ -33,10 +33,46 @@ trap _firstlogin_cleanup EXIT
 # instead — cleanup runs fully, then exit.
 trap '_firstlogin_cleanup; exit' HUP INT TERM
 
+# armbian-firstrun-gui images defer the root filesystem resize until the first login is done.
+# Run it before the reboot checks that follow. PRESET_DEFER_ROOTFS_RESIZE=1: the wizard can
+# still copy the small system to another drive, it starts the resize itself:
+#   rm -f /root/.defer_rootfs_resize; systemctl restart armbian-resize-filesystem
+# Without that, the next boot resizes (no first login is pending then).
+release_rootfs_resize() {
+	[[ -f /root/.defer_rootfs_resize ]] || return 0
+	[[ "${PRESET_DEFER_ROOTFS_RESIZE}" == 1 ]] && return 0
+	rm -f /root/.defer_rootfs_resize
+	# Wait for it: the reboot check below reads /var/run/resize2fs-reboot.
+	echo -e "\nResizing the root filesystem. On a large drive this takes some minutes.\n"
+	systemctl restart armbian-resize-filesystem || true
+}
+
+# PRESET_DEFER_ROOTFS_RESIZE=1: the wizard still shows its install page after the setup.
+# A display manager takes the screen from it. The units in this file start when the
+# wizard ends: armbian-firstrun-gui.service (ExecStopPost) or start_desktop_later below.
+DESKTOP_START_FILE=/run/armbian-firstrun-gui.start-later
+
+# Start the desktop units now, or after the wizard.
+start_desktop() {
+	if [[ "${PRESET_DEFER_ROOTFS_RESIZE}" == 1 ]]; then
+		printf '%s\n' "$@" >> "${DESKTOP_START_FILE}"
+		return 0
+	fi
+	systemctl --no-block start "$@" 2> /dev/null
+}
+
+# The wizard ended: start the units that start_desktop kept.
+start_desktop_later() {
+	[[ -f "${DESKTOP_START_FILE}" ]] || return 0
+	xargs -r systemctl --no-block start < "${DESKTOP_START_FILE}" 2> /dev/null
+	rm -f "${DESKTOP_START_FILE}"
+}
+
 check_abort() {
 
 	echo -e "\nDisabling user account creation procedure\n"
 	FIRSTLOGIN_SUCCESS=1
+	release_rootfs_resize
 	if [[ ${USER_SHELL} == zsh ]]; then
 		printf "\nYou selected \e[0;91mZSH\x1B[0m as your default shell. If you want to use it right away, please logout and login! \n\n"
 	fi
@@ -1200,6 +1236,7 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 			break
 		done
 		if [[ ${wizard_rc} == 0 && ! -f /root/.not_logged_in_yet ]]; then
+			start_desktop_later
 			# A desktop started: a console login ends. Else the login shows the motd.
 			# The setup links display-manager.service and starts it with --no-block: the
 			# link counts, the unit can still be activating.
@@ -1664,6 +1701,7 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 	# remove the marker; subsequent failures (DM startup, etc.) should not
 	# force a full firstlogin rerun.
 	FIRSTLOGIN_SUCCESS=1
+	release_rootfs_resize
 
 	# Git and GitHub setup last: dotfiles applied before it can bring a .gitconfig.
 	# Settings that exist stay. A failure does not stop the first login.
@@ -1751,12 +1789,12 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		else
 			echo -e "\n\e[1m\e[39mNow starting desktop environment...\x1B[0m\n"
 			sleep 1
-			systemctl --no-block start lightdm 2>/dev/null
+			start_desktop lightdm
 			if [ -f /root/.desktop_autologin ]; then
 				rm /root/.desktop_autologin
 			else
 				systemctl -q enable armbian-disable-autologin.timer
-				systemctl start armbian-disable-autologin.timer
+				start_desktop armbian-disable-autologin.timer
 			fi
 			# logout if logged at console
 			who -la | grep root | grep -q tty1 && exit 1
@@ -1780,14 +1818,12 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		else
 			echo -e "\n\e[1m\e[39mNow starting desktop environment...\x1B[0m\n"
 			sleep 1
-			systemctl --no-block start gdm3 2>/dev/null
+			start_desktop gdm3
 			if [ -f /root/.desktop_autologin ]; then
 				rm /root/.desktop_autologin
 			else
-				(
-					sleep 20
-					sed -i "s/AutomaticLoginEnable.*/AutomaticLoginEnable = false/" /etc/gdm3/custom.conf
-				) &
+				systemctl -q enable armbian-disable-autologin.timer
+				start_desktop armbian-disable-autologin.timer
 			fi
 			# logout if logged at console
 			who -la | grep root | grep -q tty1 && exit 1
@@ -1829,7 +1865,7 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		EOF
 		echo -e "\n\e[1m\e[39mNow starting desktop environment via ${desktop_dm}...\x1B[0m\n"
 		systemctl enable sddm 2>/dev/null
-		systemctl --no-block start sddm 2>/dev/null
+		start_desktop sddm
 
 		if [ -f /root/.desktop_autologin ]; then
 				rm /root/.desktop_autologin
@@ -1857,13 +1893,14 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		systemctl daemon-reload
 
 		echo -e "\n\e[1m\e[39mNow starting desktop environment via ${desktop_dm}...\x1B[0m\n"
-		systemctl --no-block start cosmic-greeter 2>/dev/null
+		start_desktop cosmic-greeter
 
 		if [ -f /root/.desktop_autologin ]; then
 			rm /root/.desktop_autologin
 		else
 			# Start it now: greetd would log in again at the next boot.
-			systemctl -q enable --now armbian-disable-autologin.timer
+			systemctl -q enable armbian-disable-autologin.timer
+			start_desktop armbian-disable-autologin.timer
 		fi
 		# logout if logged at console
 		who -la | grep root | grep -q tty1 && exit 1
@@ -1877,13 +1914,14 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		systemctl enable --force cutefish-dm 2>/dev/null
 
 		echo -e "\n\e[1m\e[39mNow starting desktop environment via ${desktop_dm}...\x1B[0m\n"
-		systemctl --no-block start cutefish-dm 2>/dev/null
+		start_desktop cutefish-dm
 
 		if [ -f /root/.desktop_autologin ]; then
 			rm /root/.desktop_autologin
 		else
 			# Start it now: cutefish-dm would log in again at the next boot.
-			systemctl -q enable --now armbian-disable-autologin.timer
+			systemctl -q enable armbian-disable-autologin.timer
+			start_desktop armbian-disable-autologin.timer
 		fi
 		# logout if logged at console
 		who -la | grep root | grep -q tty1 && exit 1

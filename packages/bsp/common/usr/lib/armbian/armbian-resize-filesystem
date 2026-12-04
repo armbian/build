@@ -11,6 +11,22 @@
 . /lib/lsb/init-functions
 . /usr/lib/armbian/armbian-common
 
+# growroot is off for the first boot (deferred resize): grow the partition online, as growroot does.
+do_growpart()
+{
+	local partdev=$1
+	local disk index
+	disk=$(lsblk -n -d -o PKNAME "$partdev")
+	index=$(< "/sys/class/block/${partdev##*/}/partition")
+	echo -e "\n### [growpart] Running 'growpart /dev/$disk $index' now...\n"
+	growpart "/dev/$disk" "$index"
+	local rc=$?
+	# Exit code 1 means "no change".
+	[[ $rc -le 1 ]] && return 0
+	echo "growpart failed (exit code $rc): the next boot tries again"
+	return 1
+}
+
 do_expand_partition()
 {
 	local partdev=$1
@@ -263,6 +279,16 @@ main()
 		exit 0
 	fi
 
+	# armbian-firstrun-gui images: the first login decides about the resize. armbian-firstlogin
+	# removes the flag and runs this service again. Without a pending first login, resize now.
+	if [[ -f /root/.defer_rootfs_resize ]]; then
+		if [[ -f /root/.not_logged_in_yet ]]; then
+			echo "$(date) | resize deferred until the first login"
+			exit 0
+		fi
+		rm -f /root/.defer_rootfs_resize
+	fi
+
 	# Logging header
 	CPU_ARCH=$(lscpu | awk '/Architecture/ {print $2}')
 	DISTRO_ARCH=$(dpkg --print-architecture)
@@ -290,13 +316,23 @@ main()
 		# in this case do nothing here, just run resize2fs (growroot does not handle that).
 		# Note: it can't handle crypt device
 		if [[ -f /usr/share/initramfs-tools/hooks/growroot ]] || [[ -f /usr/share/initramfs-tools/scripts/local-bottom/growroot ]]; then
-			echo "partition resize skipped: growroot detected."
+			if [[ -f /root/.defer_rootfs_growroot ]]; then
+				# Error: keep growroot off and this service on, so the next boot tries again.
+				do_growpart "$rootdev" || exit 1
+			else
+				echo "partition resize skipped: growroot detected."
+			fi
 		else
 			do_expand_partition "$rootdev"
 		fi
 	fi
 
 	do_expand_filesystem "$rootdev" "/"
+
+	# The deferred resize switched growroot off for the first boot. Later boots use it again.
+	if [[ -f /root/.defer_rootfs_growroot ]]; then
+		rm -f /etc/growroot-disabled /root/.defer_rootfs_growroot
+	fi
 
 	# disable itself
 	[[ ! -f /var/run/resize2fs-reboot ]] && systemctl disable armbian-resize-filesystem
