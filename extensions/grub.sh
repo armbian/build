@@ -343,9 +343,6 @@ configure_grub() {
 	# critical (2) and worse. Errors (3), often harmless firmware noise
 	# such as ACPI BIOS errors, go to 'dmesg' and the journal only.
 	GRUB_CMDLINE_LINUX_DEFAULT+=" loglevel=3"
-	if [[ "${ARCH}" == "amd64" ]]; then
-		GRUB_CMDLINE_LINUX_DEFAULT+=" i915.force_probe=*"
-	fi
 
 	# Enable Armbian Wallpaper on GRUB
 	if [[ "${VENDOR}" == Armbian ]]; then
@@ -365,10 +362,19 @@ configure_grub() {
 	declare grub_font="/boot/grub/fonts/unicode.pf2"
 	[[ "${BUILD_DESKTOP}" == "yes" ]] && grub_font="/boot/grub/fonts/armbian-hidpi.pf2"
 
+	# Hidden menu: Ubuntu GRUB shows it while Esc or Shift is held.
+	# Debian GRUB has no such key check: wait 1 s for Esc.
+	declare grub_timeout_style=menu grub_timeout="${UEFI_GRUB_TIMEOUT}"
+	if [[ "${UEFI_GRUB_HIDDEN_MENU:-no}" == "yes" ]]; then
+		grub_timeout_style=hidden
+		grub_timeout=0
+		[[ "${DISTRIBUTION}" == "Ubuntu" ]] || grub_timeout=1
+	fi
+
 	cat <<- grubCfgFrag >> "${MOUNT}"/etc/default/grub.d/98-armbian.cfg
 		GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT}"
-		GRUB_TIMEOUT_STYLE=menu                                  # Show the menu with Kernel options (Armbian or -generic)...
-		GRUB_TIMEOUT=${UEFI_GRUB_TIMEOUT}                        # ... for ${UEFI_GRUB_TIMEOUT} seconds, then boot the Armbian default.
+		GRUB_TIMEOUT_STYLE=${grub_timeout_style}                 # Menu with Kernel options (Armbian or -generic), or hidden...
+		GRUB_TIMEOUT=${grub_timeout}                             # ... for ${grub_timeout} seconds, then boot the Armbian default.
 		GRUB_DISTRIBUTOR="${UEFI_GRUB_DISTRO_NAME}"              # On GRUB menu will show up as "Armbian GNU/Linux" (will show up in some UEFI BIOS boot menu (F8?) as "armbian", not on others)
 		GRUB_BACKGROUND="/usr/share/images/grub/wallpaper.png"   # Armbian GRUB wallpaper. 05_debian_theme gives GRUB_BACKGROUND precedence over the WALLPAPER sourced from /usr/share/desktop-base/grub_background.sh, so the Armbian image wins even on Debian desktop images where desktop-base ships (and overwrites) that file to point at its own theme wallpaper (Trixie: ceratopsian). Ubuntu already showed the Armbian image; this makes it deterministic on both.
 		GRUB_DISABLE_SUBMENU=y                                   # Do not put all kernel options into a submenu, instead, list them all on the main menu.
@@ -378,6 +384,32 @@ configure_grub() {
 		GRUB_DISABLE_UUID=false                 # Be explicit about wanting UUID
 		GRUB_DISABLE_LINUX_UUID=false          # Be explicit about wanting UUID
 	grubCfgFrag
+
+	# Hidden menu: show it when os-prober finds another system. Ubuntu
+	# 30_os-prober does this already. Debian does not.
+	cat <<- 'grubOtherOs' > "${MOUNT}"/etc/grub.d/31_armbian-other-os
+		#!/bin/sh
+		# Armbian: show the hidden GRUB menu for 10 s when another system is found.
+		set -e
+		[ "${GRUB_TIMEOUT_STYLE}" = hidden ] || exit 0
+		# grub-mkconfig -o writes the output of each script to <cfg>.new.
+		cfg="$(readlink /proc/$$/fd/1 || true)"
+		case "$cfg" in
+			*.new) [ -f "$cfg" ] || exit 0 ;;
+			*) exit 0 ;; # output to a terminal or a pipe
+		esac
+		grep -q "osprober-" "$cfg" || exit 0
+		cat <<- EOF
+			set timeout_style=menu
+			# timeout=-1 (recordfail): wait for the user. Keep it.
+			if [ "\${timeout}" -ge 0 ]; then
+			  if [ "\${timeout}" -lt 10 ]; then
+			    set timeout=10
+			  fi
+			fi
+		EOF
+	grubOtherOs
+	run_host_command_logged chmod -v +x "${MOUNT}"/etc/grub.d/31_armbian-other-os
 
 	# Silent boot: 10_linux prints "Loading Linux ..." and "Loading initial ramdisk ..."
 	# before each linux/initrd line. Debian always does; Ubuntu does with GRUB_DISABLE_SUBMENU=y.

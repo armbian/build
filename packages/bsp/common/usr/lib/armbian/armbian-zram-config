@@ -24,6 +24,46 @@ MKFS_VERSION=$(LC_ALL=C mkfs --version 2>&1 | grep -Po 'util-linux\s+\K[0-9]+(\.
 # and script configuration
 . /usr/lib/armbian/armbian-common
 
+# A package is installed (also when held)
+pkg_installed() {
+	[[ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null)" == "installed" ]]
+}
+
+zram_config_installed() { pkg_installed zram-config; }
+
+# The zram swap devices this service made. Other tools (zram-tools,
+# systemd-zram-generator) can have their own zram swap: stop leaves it alone.
+SWAP_STATE=/run/armbian-zram-config.swaps
+
+# Turn off the zram swap of this service and free its devices.
+# Fails if a device stays in use.
+deactivate_zram_swap() {
+	local dev failed=0
+	if [[ ! -f "${SWAP_STATE}" ]]; then
+		# Swap from a version that kept no list: take all zram swap, if no other tool has some
+		pkg_installed zram-config || pkg_installed zram-tools || pkg_installed systemd-zram-generator && return 0
+		swapon --show=NAME --noheadings 2>/dev/null | grep '^/dev/zram' > "${SWAP_STATE}"
+	fi
+	while read -r dev; do
+		swapon --show=NAME --noheadings 2>/dev/null | grep -qx "${dev}" || continue
+		if ! swapoff "${dev}"; then
+			failed=1
+			continue
+		fi
+		# The device is busy for a moment after swapoff
+		udevadm settle 2>/dev/null
+		zramctl --reset "${dev}" || failed=1
+	done < "${SWAP_STATE}"
+	(( failed )) || rm -f "${SWAP_STATE}"
+	return ${failed}
+}
+
+# Stop also when disabled: a restart must not add a second swap.
+if [[ "$1" == "stop" ]]; then
+	deactivate_zram_swap
+	exit $?
+fi
+
 # It's possible to override SWAP, ZRAM_PERCENTAGE, MEM_LIMIT_PERCENTAGE, ZRAM_MAX_DEVICES,
 # SWAP_ALGORITHM, SWAP_PRIORITY, RAMLOG_ALGORITHM, TMP_ALGORITHM and TMP_SIZE here:
 ENABLED=false
@@ -34,7 +74,7 @@ ENABLED=false
 if ! modinfo "zram" 2>/dev/null; then exit 0; fi
 
 # Do not interfere with already present zram-config package
-dpkg -l | grep -q 'zram-config' && exit 0
+zram_config_installed && exit 0
 
 activate_zram() {
 	# Load zram module with n instances for swap: one per CPU core, $ZRAM_MAX_DEVICES
@@ -115,7 +155,7 @@ activate_zram_swap() {
 		echo -n ${mem_per_zram_device} > /sys/block/${swap_device}/disksize
 		echo -n ${mem_limit_per_zram_device} > /sys/block/${swap_device}/mem_limit
 		mkswap /dev/${swap_device}
-		swapon -p ${SWAP_PRIORITY:=5} /dev/${swap_device}
+		swapon -p ${SWAP_PRIORITY:=5} /dev/${swap_device} && echo "/dev/${swap_device}" >> "${SWAP_STATE}"
 	done
 
 	# Swapping to HDDs is stupid so switch to settings made for flash memory and zram/zswap
@@ -129,6 +169,10 @@ activate_ramlog_partition() {
 	# ENABLED=true in /etc/default/armbian-ramlog is set
 	ENABLED=$(awk -F"=" '/^ENABLED/ {print $2}' /etc/default/armbian-ramlog)
 	[[ "$ENABLED" != "true" ]] && return
+	# A restart of this service must not add a second ramlog device.
+	for log_device in /dev/zram*; do
+		[[ "$(e2label "${log_device}" 2>/dev/null)" == "log2ram" ]] && return
+	done
 	log_device=$(zramctl -f |sed 's/\/dev\///')
 	[[ ! ${log_device} =~ ^zram ]] && printf "\n### No more available zram devices (%s)\n" "${log_device}" >> ${Log} && exit 1;
 

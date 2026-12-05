@@ -12,7 +12,9 @@ if [ -w /root/ -a -f /root/.not_logged_in_yet ]; then
 	# A login on SSH, a serial console or another text console can take the setup over, for
 	# example when no one is at the screen. The lock of armbian-firstlogin stops this while
 	# the wizard applies its answers. Without a terminal, armbian-firstlogin does nothing.
-	if [ -t 0 ] && systemctl -q is-active armbian-firstrun-gui.service 2> /dev/null; then
+	# The text wizard of the service holds its own session: armbian-firstlogin offers it.
+	if [ -t 0 ] && systemctl -q is-active armbian-firstrun-gui.service 2> /dev/null &&
+		[ ! -e /run/armbian-firstrun-gui.text-pid ]; then
 		echo "The first-run setup runs on the screen."
 		printf "Stop it and continue the setup here? [y/N] "
 		read -r reply

@@ -56,6 +56,7 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3566-opp-2ghz.dtbo \
 	rockchip-rk3566-eltay-rm66-pdm.dtbo \
 	rockchip-rk3566-eltay-rm66-pocketterm35-touch-5d.dtbo \
+	rockchip-rk3566-eltay-rm66-usb-gadget.dtbo \
 	rockchip-rk3566-i2c3-m0.dtbo \
 	rockchip-rk3566-i2c4-m0.dtbo \
 	rockchip-rk3566-pwm7.dtbo \
@@ -128,6 +129,7 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3588-uart7-m2.dtbo \
 	rockchip-rk3588-uart8-m1.dtbo \
 	rockchip-rk3588-rkvenc-overlay.dtbo \
+	rockchip-rk3588-rkvenc-dual.dtbo \
 	rockchip-rk3588-nanopi-m6-spi-nor-flash.dtbo \
 	rockchip-rk3588-nanopi-m6-display-dsi1-yx35.dtbo \
 	rockchip-rk3588-nanopc-t6-mmc-frequency.dtbo \
@@ -136,6 +138,7 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3588-orangepi-5-ap6275p.dtbo \
 	rockchip-rk3588-orangepi-5-max-ap6611s.dtbo \
 	rockchip-rk3588-orangepi-5-ultra-ap6611s.dtbo \
+	rockchip-rk3588-orangepi-5-ultra-rkvenc-dual.dtbo \
 	rockchip-rk3588-orangepi5-pro-restore-fan-param.dtbo\
 	rockchip-rk3588-orangepi-cm5-cam1.dtbo \
 

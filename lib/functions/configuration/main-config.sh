@@ -64,6 +64,7 @@ function do_main_configuration() {
 
 	# Armbian config is central tool used in all builds. As its build externally, we have moved it to extension. Enable it here.
 	enable_extension "armbian-config"
+	enable_extension "armbian-firstrun-gui" # the first-run setup, from the Armbian repository
 
 	# Fix binman pkg_resources removal in setuptools >= 82. Can be removed when all U-Boot versions are >= v2025.10.
 	enable_extension "uboot-binman-fix-pkg-resources"
@@ -73,6 +74,11 @@ function do_main_configuration() {
 
 	# fake-hwclock 0.14 sets the clock backwards on load (Debian #1093227). No-op on other versions. Can be removed when all releases ship a fixed fake-hwclock.
 	enable_extension "fake-hwclock-load-fix"
+
+	# Kernel rebuilds only recompile what changed: patched files whose content is unchanged get their mtime back. Opt out with KERNEL_PRESERVE_MTIMES=no.
+	if [[ "${KERNEL_PRESERVE_MTIMES:-yes}" != "no" ]]; then
+		enable_extension "kernel-preserve-mtimes"
+	fi
 
 	# Network stack to use, default to network-manager; configuration can override this.
 	# Will be made read-only further down.

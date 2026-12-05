@@ -123,15 +123,8 @@ function chroot_sdcard_apt_get() {
 		prelude_clean_env=("env" "-i")
 	fi
 
-	local_apt_deb_cache_prepare "before '${apt_get_command} $*'" # sets LOCAL_APT_CACHE_INFO
-	if [[ "${LOCAL_APT_CACHE_INFO[USE]}" == "yes" ]]; then
-		# prepare and mount apt cache dir at /var/cache/apt/archives in the SDCARD.
-		skip_error_info="yes" run_host_command_logged mkdir -pv "${LOCAL_APT_CACHE_INFO[SDCARD_DEBS_DIR]}" "${LOCAL_APT_CACHE_INFO[SDCARD_LISTS_DIR]}"
-		display_alert "Mounting local apt deb cache dir" "${LOCAL_APT_CACHE_INFO[SDCARD_DEBS_DIR]}" "debug"
-		skip_error_info="yes" run_host_command_logged mount --bind "${LOCAL_APT_CACHE_INFO[HOST_DEBS_DIR]}" "${LOCAL_APT_CACHE_INFO[SDCARD_DEBS_DIR]}"
-		display_alert "Mounting local apt list cache dir" "${LOCAL_APT_CACHE_INFO[SDCARD_LISTS_DIR]}" "debug"
-		skip_error_info="yes" run_host_command_logged mount --bind "${LOCAL_APT_CACHE_INFO[HOST_LISTS_DIR]}" "${LOCAL_APT_CACHE_INFO[SDCARD_LISTS_DIR]}"
-	fi
+	declare apt_cache_mounted
+	apt_cache_mount apt_cache_mounted "before '${apt_get_command} $*'"
 
 	declare -a extra_envs=("DEBIAN_FRONTEND=noninteractive")
 	# shellcheck disable=SC2154 # extra_apt_envs is defined in the caller
@@ -151,15 +144,39 @@ function chroot_sdcard_apt_get() {
 		chroot_sdcard "${prelude_clean_env[@]}" "${extra_envs[@]}" "${apt_get_command}" "$@" && chroot_apt_result=0
 	fi
 
-	local_apt_deb_cache_prepare "after '${apt_get_command} $*'" # sets LOCAL_APT_CACHE_INFO
-	if [[ "${LOCAL_APT_CACHE_INFO[USE]}" == "yes" ]]; then
-		display_alert "Unmounting apt deb cache dir" "${LOCAL_APT_CACHE_INFO[SDCARD_DEBS_DIR]}" "debug"
-		run_host_command_logged umount "${LOCAL_APT_CACHE_INFO[SDCARD_DEBS_DIR]}"
-		display_alert "Unmounting apt list cache dir" "${LOCAL_APT_CACHE_INFO[SDCARD_LISTS_DIR]}" "debug"
-		run_host_command_logged umount "${LOCAL_APT_CACHE_INFO[SDCARD_LISTS_DIR]}"
-	fi
+	apt_cache_umount "${apt_cache_mounted}" "after '${apt_get_command} $*'"
 
 	return $chroot_apt_result
+}
+
+# Mount the host apt caches (debs and package lists) into the SDCARD.
+# Does nothing when they are already mounted, for example around extension hooks.
+# Call: apt_cache_mount <var> <description>. Sets <var> to "yes" only when this call mounted them.
+function apt_cache_mount() {
+	declare -n __apt_cache_mounted_ref="${1}"
+	__apt_cache_mounted_ref="no"
+	local_apt_deb_cache_prepare "${2}" # sets LOCAL_APT_CACHE_INFO
+	[[ "${LOCAL_APT_CACHE_INFO[USE]}" == "yes" ]] || return 0
+	skip_error_info="yes" run_host_command_logged mkdir -pv "${LOCAL_APT_CACHE_INFO[SDCARD_DEBS_DIR]}" "${LOCAL_APT_CACHE_INFO[SDCARD_LISTS_DIR]}"
+	if mountpoint -q "${LOCAL_APT_CACHE_INFO[SDCARD_LISTS_DIR]}"; then
+		display_alert "Local apt cache already mounted" "${2}" "debug"
+		return 0
+	fi
+	display_alert "Mounting local apt deb cache dir" "${LOCAL_APT_CACHE_INFO[SDCARD_DEBS_DIR]}" "debug"
+	skip_error_info="yes" run_host_command_logged mount --bind "${LOCAL_APT_CACHE_INFO[HOST_DEBS_DIR]}" "${LOCAL_APT_CACHE_INFO[SDCARD_DEBS_DIR]}"
+	display_alert "Mounting local apt list cache dir" "${LOCAL_APT_CACHE_INFO[SDCARD_LISTS_DIR]}" "debug"
+	skip_error_info="yes" run_host_command_logged mount --bind "${LOCAL_APT_CACHE_INFO[HOST_LISTS_DIR]}" "${LOCAL_APT_CACHE_INFO[SDCARD_LISTS_DIR]}"
+	__apt_cache_mounted_ref="yes"
+}
+
+# Call: apt_cache_umount <value set by apt_cache_mount> <description>. Unmounts only what that call mounted.
+function apt_cache_umount() {
+	[[ "${1}" == "yes" ]] || return 0
+	local_apt_deb_cache_prepare "${2}" # sets LOCAL_APT_CACHE_INFO
+	display_alert "Unmounting apt deb cache dir" "${LOCAL_APT_CACHE_INFO[SDCARD_DEBS_DIR]}" "debug"
+	run_host_command_logged umount "${LOCAL_APT_CACHE_INFO[SDCARD_DEBS_DIR]}"
+	display_alert "Unmounting apt list cache dir" "${LOCAL_APT_CACHE_INFO[SDCARD_LISTS_DIR]}" "debug"
+	run_host_command_logged umount "${LOCAL_APT_CACHE_INFO[SDCARD_LISTS_DIR]}"
 }
 
 # please, please, unify around this function.

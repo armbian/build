@@ -1,6 +1,6 @@
 # Rockchip RK3576 octa core GbE eMMC USB3 SATA WiFi BT
-BOARD_NAME="Taishan Pi 3M"
-BOARD_VENDOR="lckfb"
+BOARD_NAME="TaishanPi 3M"
+BOARD_VENDOR="jlclab"
 BOARDFAMILY="rk35xx"
 BOARD_MAINTAINER="gahingwoo"
 INTRODUCED="2026"

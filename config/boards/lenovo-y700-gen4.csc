@@ -23,14 +23,14 @@ if [[ "${WITH_GRUB}" == "yes" ]]; then
 	# repartition the existing UFS LUN when those defaults change.
 	declare -g UEFISIZE=512
 	declare -g UEFI_GRUB_TERMINAL="gfxterm"
-	declare -g GRUB_CMDLINE_LINUX_DEFAULT="rootwait quiet video=efifb:off efi=noruntime clk_ignore_unused regulator_ignore_unused pd_ignore_unused"
+	declare -g GRUB_CMDLINE_LINUX_DEFAULT="rootwait quiet video=efifb:off efi=noruntime"
 	declare -g SERIALCON="${SERIALCON:-tty0}"
 	declare -g BOOT_FDT_FILE="qcom/sm8750-lenovo-elden.dtb"
 
 	enable_extension "lenovo-y700-gen4-grub-split-image"
 else
 	declare -g -a ABL_DTB_LIST=("sm8750-lenovo-elden")
-	declare -g BOOTIMG_CMDLINE_EXTRA="rootwait rw console=tty0 quiet clk_ignore_unused regulator_ignore_unused pd_ignore_unused"
+	declare -g BOOTIMG_CMDLINE_EXTRA="rootwait rw console=tty0 quiet"
 
 	function post_family_tweaks_bsp__lenovo-y700-gen4_kernel_postinst() {
 		install -Dm755 $SRC/packages/bsp/lenovo-y700-gen4/zz-update-abl-kernel $destination/etc/kernel/postinst.d/
@@ -59,42 +59,33 @@ function post_family_tweaks_bsp__lenovo-y700-gen4_alsa_ucm_conf() {
 		"${alsa_ucm_dir}/conf.d/sm8750/Lenovo-Y700-Gen4.conf"
 }
 
-function post_family_tweaks_bsp__lenovo-y700-gen4_sensors() {
-	local sensor_src="${SRC}/packages/bsp/lenovo-y700-gen4/sensors"
-	local units="${destination}/usr/lib/systemd/system"
-	local service
-	for service in lenovo-elden-sensors-rpc lenovo-elden-sensors-motion lenovo-elden-sensors-hall lenovo-elden-sensors-init; do
-		install -Dm644 "${sensor_src}/${service}.service" "${units}/${service}.service"
-	done
-	install -Dm755 "${sensor_src}/lenovo-elden-sensors-init" "${destination}/usr/libexec/lenovo-elden-sensors-init"
-	install -Dm644 "${sensor_src}/lenovo-elden-sensors.conf" "${destination}/etc/systemd/system/iio-sensor-proxy.service.d/lenovo-elden-sensors.conf"
-	install -Dm644 "${sensor_src}/81-lenovo-elden-sensors.rules" "${destination}/usr/lib/udev/rules.d/81-lenovo-elden-sensors.rules"
-	# Development testing only; install dependencies manually: apt install python3 python3-gi gir1.2-gtk-3.0 pkexec
-	install -Dm755 "${sensor_src}/lenovo-elden-sensors-gui" "${destination}/usr/bin/lenovo-elden-sensors-gui"
-	install -Dm755 "${sensor_src}/lenovo-elden-sensors-test-backend" "${destination}/usr/libexec/lenovo-elden-sensors-test-backend"
-	install -Dm644 "${sensor_src}/lenovo-elden-sensors-test.desktop" "${destination}/usr/share/applications/lenovo-elden-sensors-test.desktop"
-	mkdir -p "${destination}/etc/systemd/system/multi-user.target.wants"
-	for service in lenovo-elden-sensors-rpc lenovo-elden-sensors-motion lenovo-elden-sensors-hall; do
-		ln -sfn "/usr/lib/systemd/system/${service}.service" \
-			"${destination}/etc/systemd/system/multi-user.target.wants/${service}.service"
-	done
-}
+function post_family_tweaks__lenovo-y700-gen4_packages() {
+	case "${RELEASE}" in
+		trixie | forky | resolute) ;;
+		*)
+			display_alert "Skipping Lenovo Elden packages" "unsupported release: ${RELEASE}" "warn"
+			return 0
+			;;
+	esac
 
-function post_family_tweaks__lenovo-y700-gen4_sensors() {
-	if [[ "${RELEASE}" != trixie ]]; then
-		display_alert "Skipping Lenovo Elden sensor deb" "unsupported release: ${RELEASE}" "warn"
-		return 0
-	fi
-	local url="https://github.com/retro98boy/lenovo-elden-sensors/releases/download/v0.4.0/lenovo-elden-sensors_0.4.0_arm64.deb"
-	local deb
-	mkdir -p "${SRC}/cache/download/lenovo-elden-sensors"
-	deb="$(mktemp "${SRC}/cache/download/lenovo-elden-sensors/package.XXXXXX.deb")"
-	run_host_command_logged curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 \
-		--proto '=https' --proto-redir '=https' \
-		--output "${deb}" "${url}"
-	install_deb_chroot "${deb}"
-	# Sensor initialization uses debugfs to read persist calibration and flock to prevent concurrent initialization.
-	do_with_retries 3 chroot_sdcard_apt_get_install e2fsprogs util-linux
+	local version="0.5.2"
+	local base_url="${GITHUB_SOURCE}/retro98boy/lenovo-elden-sensors/releases/download/v${version}"
+	local cache_dir="${SRC}/cache/download/lenovo-elden-sensors"
+	local -a pkgs=(lenovo-elden-sensors lenovo-elden-charge lenovo-elden-tools)
+
+	mkdir -p "${cache_dir}"
+	local pkg filename url deb
+	for pkg in "${pkgs[@]}"; do
+		filename="${pkg}_${version}.${RELEASE}_arm64.deb"
+		url="${base_url}/${filename}"
+		deb="$(mktemp "${cache_dir}/${pkg}.XXXXXX.deb")"
+		run_host_command_logged curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 \
+			--proto '=https' --proto-redir '=https' \
+			--output "${deb}" "${url}"
+		install_deb_chroot "${deb}"
+		rm -f "${deb}" "${SDCARD}/root/$(basename "${deb}")"
+	done
+	do_with_retries 3 chroot_sdcard_apt_get_install fonts-noto-cjk
 }
 
 function post_family_tweaks_bsp__lenovo-y700-gen4_usb_gadget() {
@@ -141,18 +132,6 @@ function post_family_tweaks__lenovo-y700-gen4_enable_services() {
 	return 0
 }
 
-function post_family_tweaks_bsp__lenovo-y700-gen4_auto_brightness() {
-	install -Dm644 "${SRC}/packages/bsp/lenovo-y700-gen4/99-lenovo-elden-auto-brightness.gschema.override" \
-		"${destination}/usr/share/glib-2.0/schemas/99-lenovo-elden-auto-brightness.gschema.override"
-	postinst_functions+=(board_side_bsp_cli_postinst_lenovo_elden_schemas)
-}
-
-function board_side_bsp_cli_postinst_lenovo_elden_schemas() {
-	if command -v glib-compile-schemas >/dev/null 2>&1; then
-		glib-compile-schemas /usr/share/glib-2.0/schemas
-	fi
-}
-
 function post_family_tweaks__lenovo-y700-gen4_mesa_backports() {
 	# The Adreno 830 needs a newer Mesa than trixie ships; pull the GL and
 	# Vulkan stack from backports, otherwise the desktop falls back to llvmpipe.
@@ -192,7 +171,6 @@ function post_family_tweaks_bsp__lenovo-y700-gen4_bsp_firmware_in_initrd() {
 		add_firmware "qcom/gen80000_gmu.bin" # Extra one for gpu
 		add_firmware "qcom/gen80000_sqe.fw" # Extra one for gpu
 		add_firmware "qcom/gen80000_aqe.fw" # Extra one for gpu
-		add_firmware "qcom/vpu/vpu30_p4.mbn" # Extra one for vpu
 		# Extra one for wifi
 		for f in $(find /lib/firmware/ath12k/WCN7860/hw2.0 -type f) ; do
 		add_firmware "${f#/lib/firmware/}"
