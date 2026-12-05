@@ -86,14 +86,14 @@ function calculate_rootfs_cache_id() {
 	# armbian-config at build time, so configng content doesn't
 	# affect their rootfs.
 	#
-	# CONFIGNG_DESKTOPS_HASH is set by artifact_rootfs_config_dump
-	# above from `git log -1 -- tools/modules/desktops/` in the
+	# CONFIGNG_DESKTOPS_HASH is set by artifact_rootfs_configng_desktops_hash
+	# (artifact-rootfs.sh) from `git log -1 -- tools/modules/desktops/` in the
 	# cache/sources/armbian-configng clone. 8-char prefix keeps
 	# the filename readable while still giving us ~2^32 of
 	# collision resistance — same truncation style the rest of
 	# this file uses for the hash_hooks/bash_hash components.
 	if [[ ${BUILD_DESKTOP} == yes ]]; then
-		declare _configng_fp="${artifact_input_variables[CONFIGNG_DESKTOPS_HASH]:-}"
+		declare _configng_fp="${CONFIGNG_DESKTOPS_HASH:-}"
 		if [[ -n "${_configng_fp}" &&
 			"${_configng_fp}" != "undetermined" &&
 			"${_configng_fp}" != "unknown" ]]; then
