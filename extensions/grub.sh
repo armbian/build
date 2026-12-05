@@ -343,9 +343,6 @@ configure_grub() {
 	# critical (2) and worse. Errors (3), often harmless firmware noise
 	# such as ACPI BIOS errors, go to 'dmesg' and the journal only.
 	GRUB_CMDLINE_LINUX_DEFAULT+=" loglevel=3"
-	if [[ "${ARCH}" == "amd64" ]]; then
-		GRUB_CMDLINE_LINUX_DEFAULT+=" i915.force_probe=*"
-	fi
 
 	# Enable Armbian Wallpaper on GRUB
 	if [[ "${VENDOR}" == Armbian ]]; then
