@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
-# Overlay names: see "Device tree overlay names" in config/boards/README.md of armbian/build.
 dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	hinlink-h88k-240x135-lcd.dtbo \
-	lckfb-tspi-3m-dsi-1200x1920-10-1inch.dtbo \
-	lckfb-tspi-3m-dsi-c41409463.dtbo \
-	lckfb-tspi-3m-dsi-c42388916.dtbo \
 	rk35xx-radxa-zero-3w-ext-ant.dtbo \
 	rk3308-uart1.dtbo rk3308-uart2.dtbo rk3308-uart3.dtbo \
 	rk3308-otg-host.dtbo \
@@ -45,7 +41,6 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3399-i2c8.dtbo \
 	rockchip-rk3399-opp-2ghz.dtbo \
 	rockchip-rk3399-pcie-gen2.dtbo \
-	rockchip-rk3399-rock-pi-4-spdif.dtbo \
 	rockchip-rk3399-spi-jedec-nor.dtbo \
 	rockchip-rk3399-spi-spidev.dtbo \
 	rockchip-rk3399-uart4.dtbo \
@@ -53,10 +48,6 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rk3562-kickpi-k3b-demo-dsi-panel.dtbo \
 	rockchip-rk3566-sata2.dtbo \
 	rockchip-rk3566-i2c2-m1.dtbo \
-	rockchip-rk3566-opp-2ghz.dtbo \
-	rockchip-rk3566-eltay-rm66-pdm.dtbo \
-	rockchip-rk3566-eltay-rm66-pocketterm35-touch-5d.dtbo \
-	rockchip-rk3566-eltay-rm66-usb-gadget.dtbo \
 	rockchip-rk3566-i2c3-m0.dtbo \
 	rockchip-rk3566-i2c4-m0.dtbo \
 	rockchip-rk3566-pwm7.dtbo \
@@ -66,7 +57,6 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3566-uart3-m0.dtbo \
 	rockchip-rk3566-uart7-m2.dtbo \
 	rockchip-rk3566-uart9-m2.dtbo \
-	rockchip-rk3568-dshanpi-r1-disable-pcie.dtbo \
 	rockchip-rk3568-nanopi-r5c-leds.dtbo \
 	rockchip-rk3568-nanopi-r5s-leds.dtbo \
 	rockchip-rk3568-hk-i2c0.dtbo \
@@ -129,22 +119,16 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3588-uart7-m2.dtbo \
 	rockchip-rk3588-uart8-m1.dtbo \
 	rockchip-rk3588-rkvenc-overlay.dtbo \
-	rockchip-rk3588-rkvenc-dual.dtbo \
 	rockchip-rk3588-nanopi-m6-spi-nor-flash.dtbo \
 	rockchip-rk3588-nanopi-m6-display-dsi1-yx35.dtbo \
 	rockchip-rk3588-nanopc-t6-mmc-frequency.dtbo \
 	rockchip-rk3588-odroidm2-weather-board-zero.dtbo \
 	rockchip-rk3588-odroidm2-display-vu8s.dtbo \
 	rockchip-rk3588-orangepi-5-ap6275p.dtbo \
-	rockchip-rk3588-orangepi-5-max-ap6611s.dtbo \
-	rockchip-rk3588-orangepi-5-ultra-ap6611s.dtbo \
-	rockchip-rk3588-orangepi-5-ultra-rkvenc-dual.dtbo \
-	rockchip-rk3588-orangepi5-pro-restore-fan-param.dtbo\
-	rockchip-rk3588-orangepi-cm5-cam1.dtbo \
+	rockchip-rk3588-orangepi5-pro-restore-fan-param.dtbo
 
 scr-$(CONFIG_ARCH_ROCKCHIP) += \
-       rockchip-fixup.scr \
-       rockchip-rk3399-fixup.scr
+       rockchip-fixup.scr
 
 dtbotxt-$(CONFIG_ARCH_ROCKCHIP) += \
        README.rockchip-overlays

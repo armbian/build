@@ -115,7 +115,6 @@ function compile_armbian-bsp-cli() {
 		VENDORURL="$VENDORURL"
 		VENDORSUPPORT="$VENDORSUPPORT"
 		VENDORBUGS="$VENDORBUGS"
-		INSTALL_CLONE_SUPPORTED=${INSTALL_CLONE_SUPPORTED:-no}
 	EOF
 
 	# copy general overlay from packages/bsp-cli
@@ -233,6 +232,7 @@ function compile_armbian-bsp-cli() {
 	declare -a bsp_conffile_candidates=(
 		"/usr/lib/armbian/armbian-apt-updates"
 		"/etc/X11/xorg.conf.d/01-armbian-defaults.conf"
+		"/etc/apt/apt.conf.d/02-armbian-periodic"
 	)
 	declare bsp_conffile
 	: > "${destination}"/DEBIAN/conffiles
@@ -403,9 +403,16 @@ function board_side_bsp_cli_preinst() {
 	# fixing ramdisk corruption when using lz4 compression method
 	sed -i "s/^COMPRESS=.*/COMPRESS=gzip/" /etc/initramfs-tools/initramfs.conf
 
-	# Older BSP versions forced swappiness here. /etc/sysctl.conf is applied last and
-	# overrides the tuning profile, so remove that line. 55-bsp-default.conf has the fallback.
-	[[ -f /etc/sysctl.conf ]] && sed -i '/^[[:space:]]*vm\.swappiness[[:space:]]*=[[:space:]]*100[[:space:]]*$/d' /etc/sysctl.conf
+	# swap
+	grep -q vm.swappiness /etc/sysctl.conf
+	case $? in
+		0)
+			sed -i 's/vm\.swappiness.*/vm.swappiness=100/' /etc/sysctl.conf
+			;;
+		*)
+			echo vm.swappiness=100 >> /etc/sysctl.conf
+			;;
+	esac
 	# --system (not -p) so the change to /etc/sysctl.conf above *and* the
 	# drop-ins under /usr/lib/sysctl.d (our 55-bsp-default.conf) are applied on
 	# upgrade; -p reads only /etc/sysctl.conf and would leave them to next boot.
@@ -425,7 +432,6 @@ function board_side_bsp_cli_preinst() {
 	[[ -f "/etc/update-motd.d/10-header" ]] && rm /etc/update-motd.d/10-header
 	[[ -f "/etc/update-motd.d/30-sysinfo" ]] && rm /etc/update-motd.d/30-sysinfo
 	[[ -f "/etc/update-motd.d/35-tips" ]] && rm /etc/update-motd.d/35-tips
-	[[ -f "/etc/update-motd.d/quotes.txt" ]] && rm /etc/update-motd.d/quotes.txt
 	[[ -f "/etc/update-motd.d/40-updates" ]] && rm /etc/update-motd.d/40-updates
 	[[ -f "/etc/update-motd.d/98-autoreboot-warn" ]] && rm /etc/update-motd.d/98-autoreboot-warn
 	[[ -f "/etc/update-motd.d/99-point-to-faq" ]] && rm /etc/update-motd.d/99-point-to-faq
@@ -433,24 +439,6 @@ function board_side_bsp_cli_preinst() {
 	[[ -f "/etc/update-motd.d/80-livepatch" ]] && rm /etc/update-motd.d/80-livepatch
 	[[ -f "/etc/apt/apt.conf.d/02compress-indexes" ]] && rm /etc/apt/apt.conf.d/02compress-indexes
 	[[ -f "/etc/apt/apt.conf.d/02periodic" ]] && rm /etc/apt/apt.conf.d/02periodic
-	# automatic-update policy now lives only in armbian-config. Migrate systems off
-	# the BSP's periodic config, once: only while 02-armbian-periodic is still present.
-	# It set APT::Periodic::Enable "0", the master off-switch; with it gone,
-	# apt.systemd.daily defaults Enable to 1. So read the effective value BEFORE
-	# removing it (apt-config reads merged config, so a commented setting cannot count),
-	# then drop the stock unattended-upgrades trigger unless updates are enabled.
-	# armbian-config writes APT::Periodic::Enable "1" when a user opts in, so that case
-	# is preserved. Gating on the file means a later dpkg-reconfigure is left untouched.
-	if [[ -f "/etc/apt/apt.conf.d/02-armbian-periodic" ]]; then
-		if [[ "$(apt-config dump --format '%v%n' APT::Periodic::Enable 2>/dev/null)" != "1" ]]; then
-			# clear the debconf answer too, so a later unattended-upgrades postinst
-			# cannot recreate 20auto-upgrades with updates on
-			command -v debconf-set-selections >/dev/null 2>&1 && \
-				echo "unattended-upgrades unattended-upgrades/enable_auto_updates boolean false" | debconf-set-selections
-			rm -f /etc/apt/apt.conf.d/20auto-upgrades
-		fi
-		rm /etc/apt/apt.conf.d/02-armbian-periodic
-	fi
 	[[ -f "/etc/apt/apt.conf.d/no-languages" ]] && rm /etc/apt/apt.conf.d/no-languages
 	[[ -f "/etc/init.d/armhwinfo" ]] && rm /etc/init.d/armhwinfo
 	[[ -f "/etc/logrotate.d/armhwinfo" ]] && rm /etc/logrotate.d/armhwinfo
@@ -473,7 +461,6 @@ function board_side_bsp_cli_postrm() { # not run here
 		systemctl disable armbian-hardware-monitor.service armbian-hardware-optimize.service > /dev/null 2>&1
 		systemctl disable armbian-zram-config.service armbian-ramlog.service > /dev/null 2>&1
 		systemctl disable armbian-live-patch.service > /dev/null 2>&1
-		update-alternatives --remove newt-palette /etc/newt/palette.armbian > /dev/null 2>&1 || true
 	fi
 }
 
@@ -491,9 +478,6 @@ function board_side_bsp_cli_postinst_base() {
 	if [[ -n "$(grep -w '^ENABLED=false' /etc/default/log2ram 2> /dev/null)" ]]; then
 		sed -i "s/^ENABLED=.*/ENABLED=false/" /etc/default/armbian-ramlog
 	fi
-
-	# libnewt before 0.52.25 (bookworm, noble) reads /etc/newt/palette. Put Armbian colors above Ubuntu magenta (50).
-	update-alternatives --install /etc/newt/palette newt-palette /etc/newt/palette.armbian 60 > /dev/null 2>&1 || true
 
 	# fix boot delay "waiting for suspend/resume device"
 	if [[ -f "/etc/initramfs-tools/initramfs.conf" ]]; then
@@ -519,25 +503,9 @@ function board_side_bsp_cli_postinst_finish() {
 	if [[ ! -f "/etc/default/armbian-firstrun" ]]; then
 		mv /etc/default/armbian-firstrun.dpkg-dist /etc/default/armbian-firstrun
 	fi
-	# Groups that every new normal user joins: hardware and desktop access.
-	# armbian-firstlogin adds the first user to these and to the admin groups.
-	armbian_user_groups="audio video plugdev input dialout netdev bluetooth render users games i2c gpio spi"
-	# Create missing groups. This changes no user. udev rules use i2c, gpio and spi.
-	for group in ${armbian_user_groups}; do
-		getent group "${group}" > /dev/null || groupadd --system "${group}" || echo "Warning: Failed to create group ${group}" >&2
-	done
-	# First install only (also the image build): adduser adds new normal users to these groups.
-	# Not GROUPS= in /etc/default/useradd: useradd also applies it to system accounts.
-	# Upgrades keep the local defaults and the groups of existing users.
-	if [[ -z "$2" ]]; then
-		if [[ -f /etc/adduser.conf ]]; then
-			sed -i -e '/^#\?ADD_EXTRA_GROUPS=/d' -e '/^#\?EXTRA_GROUPS=/d' /etc/adduser.conf
-			printf 'ADD_EXTRA_GROUPS=1\nEXTRA_GROUPS="%s"\n' "${armbian_user_groups}" >> /etc/adduser.conf
-		fi
-	fi
 
 	# Reload services
-	systemctl --no-reload enable armbian-hardware-monitor.service armbian-hardware-optimize.service armbian-zram-config.service armbian-led-state.service armbian-console-loglevel.service > /dev/null 2>&1
+	systemctl --no-reload enable armbian-hardware-monitor.service armbian-hardware-optimize.service armbian-zram-config.service armbian-led-state.service > /dev/null 2>&1
 }
 
 # Helper to add files, from stdin, to the bsp-cli package.

@@ -2,6 +2,7 @@
 BOARD_NAME="Station P2"
 BOARD_VENDOR="firefly"
 BOARDFAMILY="rockchip64"
+BOOT_SOC="rk3568"
 BOOTCONFIG="roc-pc-rk3568_defconfig"
 BOARD_MAINTAINER=""
 INTRODUCED="2021"

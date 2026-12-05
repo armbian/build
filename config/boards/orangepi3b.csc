@@ -5,6 +5,7 @@ BOARDFAMILY="rk35xx"
 BOARD_MAINTAINER=""
 INTRODUCED="2023"
 BOOTCONFIG="orangepi-3b-rk3566_defconfig"
+BOOT_SOC="rk3566"
 KERNEL_TARGET="vendor,current,edge"
 FULL_DESKTOP="yes"
 BOOT_LOGO="desktop"
@@ -23,6 +24,10 @@ function post_family_config__orangepi3b_use_mainline_uboot() {
 	declare -g BOOTDELAY=1
 
 	declare -g UBOOT_TARGET_MAP="BL31=${RKBIN_DIR}/${BL31_BLOB} ROCKCHIP_TPL=${RKBIN_DIR}/${DDR_BLOB};;u-boot-rockchip.bin u-boot-rockchip-spi.bin"
+
+	# Mainline overlays are rockchip-rk3566-*.dtbo. No vendor prefix matches; keep the family default there.
+	[[ "${BRANCH}" != vendor* ]] && declare -g OVERLAY_PREFIX="rockchip-rk3566"
+	return 0
 }
 
 function post_family_tweaks_bsp__orangepi3b() {
@@ -33,10 +38,6 @@ function post_family_tweaks_bsp__orangepi3b() {
 	install -m 755 $SRC/packages/bsp/rk3399/hciattach_opi $destination/usr/bin
 	install -m 755 $SRC/packages/bsp/orangepi3b/orangepi3b-sprd-bluetooth $destination/usr/bin/
 	cp $SRC/packages/bsp/orangepi3b/orangepi3b-sprd-bluetooth.service $destination/lib/systemd/system/
-	# hciattach_opi does the Bluetooth vendor init. Keep the kernel from doing it too.
-	add_file_from_stdin_to_bsp_destination "/etc/modprobe.d/sprdbt_tty.conf" <<- 'SPRDBT'
-		options sprdbt_tty vendor_init=0
-	SPRDBT
 
 	return 0
 }

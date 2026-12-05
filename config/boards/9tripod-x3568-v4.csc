@@ -7,6 +7,7 @@ INTRODUCED="2024"
 KERNEL_TARGET="current,edge"
 KERNEL_TEST_TARGET="current"
 FULL_DESKTOP="yes"
+BOOT_SOC="rk3568"
 BOOT_LOGO="desktop"
 BOOT_FDT_FILE="rockchip/rk3568-9tripod-x3568-v4.dtb"
 BOOTCONFIG="9tripod-x3568-v4-rk3568_defconfig"
@@ -18,8 +19,8 @@ function post_family_config__9tripod_x3568_v4_use_mainline_uboot() {
 	display_alert "$BOARD" "Using mainline U-Boot for $BOARD / $BRANCH" "info"
 
 	declare -g BOOTSOURCE="https://github.com/u-boot/u-boot.git"
-	declare -g BOOTBRANCH="tag:v2027.01-rc2"
-	declare -g BOOTPATCHDIR="v2027.01" # board is upstream; avoid inheriting legacy u-boot-rockchip64 patches
+	declare -g BOOTBRANCH="tag:v2026.10-rc1"
+	declare -g BOOTPATCHDIR="v2026.10" # board is upstream; avoid inheriting legacy u-boot-rockchip64 patches
 
 	declare -g UBOOT_TARGET_MAP="BL31=${RKBIN_DIR}/${BL31_BLOB} ROCKCHIP_TPL=${RKBIN_DIR}/${DDR_BLOB};;u-boot-rockchip.bin"
 

@@ -69,34 +69,22 @@ prepare_board() {
 	find /etc/logrotate.d/. -type f | xargs grep -H -c 'compress' | grep 0$ | cut -d':' -f1 | xargs -r -L1 sed -i '/{/ a compress'
 	sed -i "s/#compress/compress/" /etc/logrotate.conf
 
-	# Replaces the EOL cpufrequtils package; the file keeps its format.
-	# POLICY<n>_GOVERNOR, POLICY<n>_MIN_SPEED and POLICY<n>_MAX_SPEED override the
-	# global keys for policy<n> (big.LITTLE). The build and armbian-config write them.
-	local ondemand=no
+	# Fully replace Armbian's former limited utilization of cpufrequtils package
+	# FIXME literally just borrowing the cpufrequtils config file -- should configuration be driven by a new file?
 	if [ -r /etc/default/cpufrequtils ] ; then
 		. /etc/default/cpufrequtils
 		# turbo OPPs stay hidden until boost is set, so scaling_max_freq below would clamp
-		[ "${BOOST}" = "true" ] && [ -w /sys/devices/system/cpu/cpufreq/boost ] && echo 1 > /sys/devices/system/cpu/cpufreq/boost
-		[ "${BOOST}" = "off" ] && [ -w /sys/devices/system/cpu/cpufreq/boost ] && echo 0 > /sys/devices/system/cpu/cpufreq/boost
+		[ "X${BOOST}" = "Xtrue" ] && [ -w /sys/devices/system/cpu/cpufreq/boost ] && echo 1 > /sys/devices/system/cpu/cpufreq/boost
 		for Cluster in /sys/devices/system/cpu/cpufreq/policy* ; do
 			[[ -e "${Cluster}" ]] || break
-			local n="${Cluster##*policy}" gov min max
-			gov="POLICY${n}_GOVERNOR"; gov="${!gov:-${GOVERNOR}}"
-			min="POLICY${n}_MIN_SPEED"; min="${!min:-${MIN_SPEED}}"
-			max="POLICY${n}_MAX_SPEED"; max="${!max:-${MAX_SPEED}}"
-			# the write loads a modular governor; the kernel rejects one it does not have
-			if [ -n "${gov}" ] && [ -w "${Cluster}/scaling_governor" ] && echo "${gov}" >"${Cluster}/scaling_governor" 2>/dev/null; then
-				[ "${gov}" = "ondemand" ] && ondemand=yes
-			fi
-			# max, min, max: old kernels refuse a min above the current max and a max below the current min
-			[ -n "${max}" ] && [ -w "${Cluster}/scaling_max_freq" ] && echo "${max}" >"${Cluster}/scaling_max_freq" 2>/dev/null
-			[ -n "${min}" ] && [ -w "${Cluster}/scaling_min_freq" ] && echo "${min}" >"${Cluster}/scaling_min_freq" 2>/dev/null
-			[ -n "${max}" ] && [ -w "${Cluster}/scaling_max_freq" ] && echo "${max}" >"${Cluster}/scaling_max_freq" 2>/dev/null
+			grep -q "${GOVERNOR}" "${Cluster}/scaling_available_governors" && [ -w "${Cluster}/scaling_governor" ] && echo "${GOVERNOR}" >"${Cluster}/scaling_governor"
+			[ "X${MIN_SPEED}" != "X" ] && [ -w "${Cluster}/scaling_min_freq" ] && echo "${MIN_SPEED}" >"${Cluster}/scaling_min_freq"
+			[ "X${MAX_SPEED}" != "X" ] && [ -w "${Cluster}/scaling_max_freq" ] && echo "${MAX_SPEED}" >"${Cluster}/scaling_max_freq"
 		done
 	fi
 
 	# Tweak ondemand cpufreq governor settings to increase cpufreq with IO load.
-	if [ "${ondemand}" = "yes" ]; then
+	if [ "X${GOVERNOR}" = "Xondemand" ]; then
 		cd /sys/devices/system/cpu
 		# FIXME - arbitrary globbing range left as a breadcrumb to encourage socratic learning
 		# and take on the task of understanding the performance optimizations in general
@@ -352,23 +340,23 @@ prepare_board() {
 			# Assign 1st and 2nd USB port to cpu1 and cpu2 on every sun8i board
 			echo 2 > /proc/irq/$(awk -F":" "/${USB1}/ {print \$1}" < /proc/interrupts | sed 's/\ //g')/smp_affinity
 			echo 4 > /proc/irq/$(awk -F":" "/${USB2}/ {print \$1}" < /proc/interrupts | sed 's/\ //g')/smp_affinity
-			case "${BOARD}:${BOARD_NAME}" in
-				*:"Orange Pi+" | *:"Orange Pi+ 2" | *:"Orange Pi+ 2E" | *:"Banana Pi M2*" | *:"NanoPi M1 Plus" | *:"NanoPi M1+")
+			case ${BOARD_NAME} in
+				"Orange Pi+" | "Orange Pi+ 2" | "Orange Pi+ 2E" | "Banana Pi M2*" | "NanoPi M1 Plus")
 					# Send GBit Ethernet IRQs to cpu3
 					echo 8 > /proc/irq/$(awk -F":" "/${GbE}/ {print \$1}" < /proc/interrupts | sed 's/\ //g')/smp_affinity
 					echo 7 > /sys/class/net/eth0/queues/rx-0/rps_cpus
 					;;
-				*:"NanoPi M1" | *:"Orange Pi PC Plus" | *:"Orange Pi PC +" | *:"Orange Pi PC" | *:"NanoPi Neo" | *:"Orange Pi Zero")
+				"NanoPi M1" | "Orange Pi PC Plus" | "Orange Pi PC +" | "Orange Pi PC" | "NanoPi Neo" | "Orange Pi Zero")
 					# Send 3rd USB port's IRQs to cpu3
 					echo 8 > /proc/irq/$(awk -F":" "/${USB3}/ {print \$1}" < /proc/interrupts | sed 's/\ //g')/smp_affinity
 					;;
-				*:"Orange Pi Lite" | *:"NanoPi Air" | *:"Lime A33" | *:"Orange Pi Zero Plus 2"* | *:"Orange Pi Zero+ 2"*)
+				"Orange Pi Lite" | "NanoPi Air" | "Lime A33" | "Orange Pi Zero Plus 2"*)
 					# Send SDIO/mmc IRQs to cpu3
 					for i in $(awk -F':' '/sunxi-mmc/{print $1}' < /proc/interrupts | sed 's/\ //g'); do
 						echo 8 > /proc/irq/$i/smp_affinity
 					done
 					;;
-				beelinkx2:* | *:"Beelink X2" | *:"Orange Pi R1" | *:"ZeroPi")
+				"Beelink X2" | "Orange Pi R1" | "ZeroPi")
 					# Wifi module reload workaround / fix
 					[[ -n $(lsmod | grep 8189es) && "${BOARD_NAME}" != "ZeroPi" ]] && rmmod 8189es && modprobe 8189es
 					# Send SDIO to cpu1, USB to cpu2, Ethernet to cpu3
@@ -400,15 +388,17 @@ add_usb_storage_quirks() {
 	# check for /boot/armbianEnv.txt existence
 	[ -f /boot/armbianEnv.txt ] || return
 
-	# Build the new file next to the old one and replace it only if it changed.
-	# Rewriting it on every boot (sed -i writes a new file each time) let a
-	# power loss mid-write leave a torn copy that U-Boot -- which reads ext4
-	# without replaying the journal -- then booted with, losing rootdev.
-	NEWENV=$(mktemp /boot/.armbianEnv.txt.XXXXXX) || return
-	TMPFILE=$(mktemp /tmp/${0##*/}.XXXXXX)
-	trap "sleep 1 ; rm -f \"${TMPFILE}\" \"${NEWENV}\" ; exit 0" 0 1 2 3 15
+	# cleanup. add LF. This prevents adding parameters to the same line
+	echo "" >> /boot/armbianEnv.txt
+	sed -i '/^$/d;$G' /boot/armbianEnv.txt
+	sed -i '/^$/d;$G' /boot/armbianEnv.txt
+
+	# cleanup. remove empty lines in the middle
+	sed -i '/^$/d' /boot/armbianEnv.txt
 
 	# preserve old contents if existent
+	TMPFILE=$(mktemp /tmp/${0##*/}.XXXXXX)
+	trap "sleep 1 ; rm \"${TMPFILE}\" ; exit 0" 0 1 2 3 15
 	awk -F"=" '/^usbstoragequirks/ {print $2}' < /boot/armbianEnv.txt | tr -d -c '[:graph:]' > ${TMPFILE}
 
 	# UAS blacklist Norelsys NS1068X and NS1066X since broken. Can be removed once
@@ -425,20 +415,9 @@ add_usb_storage_quirks() {
 	done
 
 	read USBQUIRKS < ${TMPFILE}
-
-	# same result as before: no empty lines, the quirks line last. If a write
-	# fails (e.g. /boot is full), keep the current file.
-	sed -e '/^[[:space:]]*$/d' -e '/^usbstoragequirks/d' /boot/armbianEnv.txt > "${NEWENV}" || return
-	echo "usbstoragequirks=${USBQUIRKS}" >> "${NEWENV}" || return
-	if ! cmp -s "${NEWENV}" /boot/armbianEnv.txt; then
-		# replace only once the new file is complete on disk; then sync the
-		# filesystem, which also persists the rename itself
-		chmod --reference=/boot/armbianEnv.txt "${NEWENV}" &&
-			sync "${NEWENV}" &&
-			mv -f "${NEWENV}" /boot/armbianEnv.txt &&
-			sync -f /boot/armbianEnv.txt
-	fi
-
+	sed -i '/^usbstoragequirks/d' /boot/armbianEnv.txt
+	echo "usbstoragequirks=${USBQUIRKS}" >> /boot/armbianEnv.txt
+	sync &
 	if [ -f /sys/module/usb_storage/parameters/quirks ]; then
 		echo ${USBQUIRKS} > /sys/module/usb_storage/parameters/quirks
 	fi

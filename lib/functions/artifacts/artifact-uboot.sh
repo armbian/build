@@ -79,7 +79,7 @@ function artifact_uboot_prepare_version() {
 
 	# Hash the extension hooks
 	declare -a extension_hooks_to_hash=(
-		"post_uboot_custom_postprocess" "fetch_sources_tools" "fetch_custom_uboot" "build_custom_uboot"
+		"post_uboot_custom_postprocess" "fetch_custom_uboot" "build_custom_uboot"
 		"pre_config_uboot_target" "post_config_uboot_target" "pre_package_uboot_image"
 		"check_uboot_produced_binary_file"
 	)
@@ -121,10 +121,6 @@ function artifact_uboot_prepare_version() {
 	[[ -n "${UBOOT_HASH_EXTRA:-}" ]] && vars_to_hash+=("${UBOOT_HASH_EXTRA}")
 	# Disk roles the board's u-boot loads /boot from, shipped in platform_install.sh for armbian-install.
 	[[ -n "${BOOTLOADER_BOOTS_FROM:-}" ]] && vars_to_hash+=("${BOOTLOADER_BOOTS_FROM}")
-	# SPI images for armbian-install: default, and for a SATA install target.
-	[[ -n "${BOOTLOADER_MTD_IMAGE:-}" ]] && vars_to_hash+=("${BOOTLOADER_MTD_IMAGE}" "${BOOTLOADER_MTD_IMAGE_SATA:-}")
-	# Space reserved before the first partition, shipped as BOOTLOADER_RESERVED_MIB in platform_install.sh.
-	[[ -n "${OFFSET:-}" ]] && vars_to_hash+=("${OFFSET}")
 	declare hash_variables="undetermined" # will be set by calculate_hash_for_variables(), which normalizes the input
 	calculate_hash_for_variables "${vars_to_hash[@]}"
 	declare vars_config_hash="${hash_variables}"
@@ -140,9 +136,7 @@ function artifact_uboot_prepare_version() {
 	# that ships a prebuilt or externally-fetched u-boot blob just bumps that string
 	# to force a repackage — no filesystem read here (the blob may not exist yet at
 	# matrix-prep, and may not live in this repo at all).
-	artifact_version="${GIT_INFO_UBOOT[MAKEFILE_VERSION]:-1}-S${short_sha1}-P${uboot_patches_hash_short}-H${hash_hooks_and_functions_short}-V${var_config_hash_short}-B${bash_hash_short}"
-	# Set by extensions whose builds must never share a cache entry, e.g. per signing key.
-	[[ -n "${UBOOT_ARTIFACT_VERSION_SUFFIX:-}" ]] && artifact_version+="-${UBOOT_ARTIFACT_VERSION_SUFFIX}"
+	artifact_version="${GIT_INFO_UBOOT[MAKEFILE_VERSION]}-S${short_sha1}-P${uboot_patches_hash_short}-H${hash_hooks_and_functions_short}-V${var_config_hash_short}-B${bash_hash_short}"
 
 	declare -a reasons=(
 		"version \"${GIT_INFO_UBOOT[MAKEFILE_FULL_VERSION]}\""

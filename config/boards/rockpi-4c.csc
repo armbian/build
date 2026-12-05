@@ -10,8 +10,8 @@ KERNEL_TEST_TARGET="current"
 FULL_DESKTOP="yes"
 BOOT_LOGO="desktop"
 BOOT_FDT_FILE="rockchip/rk3399-rock-pi-4c.dtb"
+BOOT_SCENARIO="tpl-spl-blob"
 BOOT_SUPPORT_SPI=yes
-source "${SRC}/config/sources/vendors/radxa/rk3399-uboot.conf.sh"
 
 function post_family_tweaks_bsp__rockpi-4c_BSP() {
 	display_alert "Installing BSP firmware and fixups"

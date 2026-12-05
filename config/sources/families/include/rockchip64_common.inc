@@ -13,9 +13,7 @@ BOOTSCRIPT='boot-rockchip64.cmd:boot.cmd'
 BOOTENV_FILE='rockchip64.txt'
 UBOOT_TARGET_MAP=";;idbloader.bin uboot.img trust.bin"
 BOOTDELAY=0
-# OVERLAY_PREFIX is a space-separated list. The boot script tries each prefix in order.
-# It defaults to the SoC prefixes (see rockchip_soc_overlay_prefixes below) if not set by board.
-# Boards add their own prefixes in OVERLAY_PREFIX_BOARD; see do_main_configuration in lib/functions/configuration/main-config.sh.
+OVERLAY_PREFIX="${OVERLAY_PREFIX:-"rockchip"}" # default to 'rockchip' if not set by board
 OVERLAY_DIR="/boot/dtb/rockchip/overlay"
 # SERIALCON is handled/defaulted in hook post_family_config__900_late_default_serial_console_by_branch at end of this file
 GOVERNOR="ondemand"
@@ -46,14 +44,6 @@ case $BRANCH in
 		;;
 esac
 
-# Drivers that boards of the family need for what their device trees describe.
-function custom_kernel_config__rockchip64_board_drivers() {
-	[[ "${LINUXFAMILY}" == "rockchip64" ]] || return 0
-	# ROCK 5 ITX gives its USB hub a reset GPIO and a supply, Orange Pi 5 Pro
-	# gives its USB-A connector a VBUS supply. Only onboard_usb_dev drives them.
-	opts_y+=(CONFIG_USB_ONBOARD_DEV)
-}
-
 # rockchip64 (used mainly for RK3399) legacy kernel 4.4 is dead code
 
 # Common variables:
@@ -81,8 +71,6 @@ function custom_kernel_config__rockchip64_board_drivers() {
 
 #BOOT_SOC=`expr $BOOTCONFIG : '.*\(rk[[:digit:]]\+.*\)_.*'`
 BOOT_SOC=${BOOT_SOC:=$(expr "${BOOTCONFIG}" : '.*\(rk[[:digit:]]\+.*\)_.*' || true)}
-# rk3588 is 6 characters. Longer names use the same boot path.
-[[ ${#BOOT_SOC} -gt 6 && ${BOOT_SOC::6} == rk3588 ]] && BOOT_SOC=rk3588
 
 if [[ "a${BOOT_SOC}a" == "aa" ]]; then
 	if [[ "${BOOTCONFIG}" != "" && "${BOOTCONFIG}" != " none" ]]; then # only warn if BOOTCONFIG set and not 'none'
@@ -91,22 +79,6 @@ if [[ "a${BOOT_SOC}a" == "aa" ]]; then
 else
 	display_alert "Determined BOOT_SOC from BOOTCONFIG" "BOOT_SOC: '${BOOT_SOC}'; BOOTCONFIG: '${BOOTCONFIG}'" "info"
 fi
-
-# Print the overlay prefixes of a SoC: "<base><soc>". RK3566 and RK3568 share most overlays, so each gets both.
-# $1: base ("rockchip-" for mainline overlays, "" for vendor overlays); $2: SoC, default BOOT_SOC or the BOOT_FDT_FILE SoC.
-function rockchip_soc_overlay_prefixes() {
-	declare base="${1}" soc="${2:-${BOOT_SOC:-$(basename "${BOOT_FDT_FILE:-none}" | cut -d- -f1)}}"
-	case "${soc}" in
-		rk3566) echo "${base}rk3566 ${base}rk3568" ;;
-		rk3568) echo "${base}rk3568 ${base}rk3566" ;;
-		rk3399pro) echo "${base}rk3399" ;;
-		rk3588s) echo "${base}rk3588" ;;
-		rk[0-9]*) echo "${base}${soc}" ;;
-		*) echo "rockchip" ;;
-	esac
-}
-
-OVERLAY_PREFIX="${OVERLAY_PREFIX:-"$(rockchip_soc_overlay_prefixes "rockchip-")"}"
 
 CPUMIN=${CPUMIN:="408000"}
 
@@ -169,7 +141,7 @@ case "$BOOT_SOC" in
 		;;
 
 	rk3566)
-		CPUMAX=${CPUMAX:="1992000"} # clamped to 1800000 unless the opp-2ghz overlay adds the 1992 MHz OPP
+		CPUMAX=${CPUMAX:="1800000"}
 		BOOT_SCENARIO="${BOOT_SCENARIO:=spl-blobs}"
 		DDR_BLOB="${DDR_BLOB:-"rk35/rk3566_ddr_1056MHz_v1.21.bin"}"
 		BL31_BLOB="${BL31_BLOB:-"rk35/rk3568_bl31_v1.44.elf"}"
@@ -400,22 +372,16 @@ write_uboot_platform_ufs() {
 	[[ $(type -t run_host_command_logged) == function ]] && logging_prelude="run_host_command_logged"
 
 	if [[ -f $1/idbloader.img && -f $1/u-boot.itb ]]; then
-		${logging_prelude} dd if=$1/idbloader.img of=$2 bs=4096 seek=8 conv=notrunc,fsync status=none || return 1
+		${logging_prelude} dd if=$1/idbloader.img of=$2 bs=4096 seek=8 conv=notrunc,fsync status=none
 		${logging_prelude} dd if=$1/u-boot.itb of=$3 bs=4096 seek=2048 conv=notrunc,fsync status=none
 	else
 		echo "write_uboot_platform_ufs: no idbloader.img + u-boot.itb pair in $1; board hook must override."
-		return 1
+		exit 1
 	fi
 }
 
-# $5: the image to write. armbian-install selects it from BOOTLOADER_MTD_IMAGE(_SATA).
-# Without $5, write the only image, or ask in a dialog.
 write_uboot_platform_mtd() {
-	if [[ -n "${5:-}" ]]; then
-		FILES="$5"
-	else
-		FILES=$(find "$1" -maxdepth 1 -type f \( -name "rkspi_loader*.img" -o -name "u-boot-rockchip-spi*.bin" \))
-	fi
+	FILES=$(find "$1" -maxdepth 1 -type f \( -name "rkspi_loader*.img" -o -name "u-boot-rockchip-spi*.bin" \))
 	if [ -z "$FILES" ]; then
 		echo "No SPI image found."
 		exit 1

@@ -102,42 +102,14 @@ function install_distribution_agnostic() {
 		tr ' ' '\n' <<< "${MODULES_BLACKLIST}" | sed -e 's/^/blacklist /' > "${SDCARD}/etc/modprobe.d/blacklist-${BOARD}.conf"
 	fi
 
-	# CPU frequency defaults: armbian-hardware-optimization applies them, armbian-config edits them
-	[[ -z "${CPUMIN}" || "${CPUMIN}" =~ ^[0-9]+$ ]] || exit_with_error "Invalid CPUMIN" "${CPUMIN}"
-	[[ -z "${CPUMAX}" || "${CPUMAX}" =~ ^[0-9]+$ ]] || exit_with_error "Invalid CPUMAX" "${CPUMAX}"
-	[[ -z "${GOVERNOR}" || "${GOVERNOR}" =~ ^[a-z0-9_]+$ ]] || exit_with_error "Invalid GOVERNOR" "${GOVERNOR}"
-	[[ "${CPUBOOST:-false}" =~ ^(true|off|false)$ ]] || exit_with_error "Invalid CPUBOOST" "${CPUBOOST}"
+	# configure MIN / MAX speed for cpufrequtils
 	cat <<- EOF > "${SDCARD}"/etc/default/cpufrequtils
+		ENABLE=${CPUFREQUTILS_ENABLE:-false}
 		MIN_SPEED=$CPUMIN
 		MAX_SPEED=$CPUMAX
 		GOVERNOR=$GOVERNOR
 		BOOST=${CPUBOOST:-false}
 	EOF
-	# Per-cluster values (big.LITTLE): CPUMIN_POLICY<n>, CPUMAX_POLICY<n>, GOVERNOR_POLICY<n>,
-	# where <n> is the first CPU of the cluster (/sys/devices/system/cpu/cpufreq/policy<n>).
-	declare cpufreq_var cpufreq_key
-	for cpufreq_var in $(compgen -v | grep -E '^(CPUMIN|CPUMAX|GOVERNOR)_POLICY[0-9]+$' | sort -V); do
-		case "${cpufreq_var%_POLICY*}" in
-			CPUMIN) cpufreq_key=MIN_SPEED ;;
-			CPUMAX) cpufreq_key=MAX_SPEED ;;
-			GOVERNOR) cpufreq_key=GOVERNOR ;;
-		esac
-		# Frequencies are integers in kHz. Governor names are words.
-		if [[ "${cpufreq_key}" == GOVERNOR ]]; then
-			[[ "${!cpufreq_var}" =~ ^[a-z0-9_]+$ ]] || exit_with_error "Invalid ${cpufreq_var}" "${!cpufreq_var}"
-		else
-			[[ "${!cpufreq_var}" =~ ^[0-9]+$ ]] || exit_with_error "Invalid ${cpufreq_var}" "${!cpufreq_var}"
-		fi
-		echo "POLICY${cpufreq_var##*_POLICY}_${cpufreq_key}=${!cpufreq_var}" >> "${SDCARD}"/etc/default/cpufrequtils
-	done
-
-	# armbian-config applies this tuning profile on first boot (armbian-firstrun).
-	declare tuning_profile="${TUNING_PROFILE:-$([[ "${BUILD_DESKTOP}" == yes ]] && echo desktop || echo sbc)}"
-	case "${tuning_profile}" in
-		sbc | balanced | desktop | builder | nas) echo "PENDING=${tuning_profile}" > "${SDCARD}"/etc/default/armbian-tuning-profile ;;
-		none) ;;
-		*) exit_with_error "Invalid TUNING_PROFILE" "${tuning_profile}" ;;
-	esac
 
 	# disable selinux by default
 	mkdir -p "${SDCARD}"/selinux
@@ -176,22 +148,10 @@ function install_distribution_agnostic() {
 		cat <<- EOF > "${SDCARD}"/etc/systemd/system/serial-getty@.service.d/override.conf
 			[Service]
 			ExecStart=
-			ExecStart=-/usr/lib/armbian/armbian-autologin-agetty %I \$TERM
-			Type=idle
-			# agetty opens the tty by name; systemd must not reset/probe it first
-			TTYPath=
-			TTYReset=no
-			TTYVHangup=no
-			StandardInput=null
-			StandardOutput=journal
-			StandardError=journal
-		EOF
-		cat <<- EOF > "${SDCARD}"/etc/systemd/system/getty@.service.d/override.conf
-			[Service]
-			ExecStart=
 			ExecStart=-/sbin/agetty --noissue --autologin root %I \$TERM
 			Type=idle
 		EOF
+		cp "${SDCARD}"/etc/systemd/system/serial-getty@.service.d/override.conf "${SDCARD}"/etc/systemd/system/getty@.service.d/override.conf
 	fi
 
 	# force change root password at first login
@@ -259,8 +219,7 @@ function install_distribution_agnostic() {
 		if [[ -n $DEFAULT_OVERLAYS ]]; then
 			DEFAULT_OVERLAYS_ARR=(${DEFAULT_OVERLAYS//,/ })
 			DEFAULT_OVERLAYS_ARR=("${DEFAULT_OVERLAYS_ARR[@]/%/".dtbo"}")
-			# extlinux needs one path per overlay: use the first prefix of the OVERLAY_PREFIX list.
-			DEFAULT_OVERLAYS_ARR=("${DEFAULT_OVERLAYS_ARR[@]/#/"${bootpart_prefix}dtb/${BOOT_FDT_FILE%%/*}/overlay/${OVERLAY_PREFIX%% *}-"}")
+			DEFAULT_OVERLAYS_ARR=("${DEFAULT_OVERLAYS_ARR[@]/#/"${bootpart_prefix}dtb/${BOOT_FDT_FILE%%/*}/overlay/${OVERLAY_PREFIX}-"}")
 
 			display_alert "Adding to extlinux.conf" "fdtoverlays=${DEFAULT_OVERLAYS_ARR[*]}" "debug"
 			echo "  fdtoverlays ${DEFAULT_OVERLAYS_ARR[*]}" >> "$SDCARD/boot/extlinux/extlinux.conf"
@@ -534,8 +493,7 @@ function install_distribution_agnostic() {
 	disable_systemd_service_sdcard nmbd
 
 	# disable low-level kernel messages for non betas
-	# trixie and newer do not ship /etc/sysctl.conf
-	if [[ -z $BETA && -f "${SDCARD}"/etc/sysctl.conf ]]; then
+	if [[ -z $BETA ]]; then
 		sed -i "s/^#kernel.printk*/kernel.printk/" "${SDCARD}"/etc/sysctl.conf
 	fi
 
@@ -552,23 +510,11 @@ function install_distribution_agnostic() {
 	#
 	# example: SERIALCON="ttyS0:15000000,ttyGS1"
 	#
-	# The device starts its getty (udev SYSTEMD_WANTS), not getty.target. A static getty for
-	# a port that is missing on this board (an 8250 placeholder, ttyS0 without hardware) waits
-	# 90 s for the device at each boot. The placeholder test is the one in 99-systemd.rules:
-	# the initramfs gets this file, but not that one.
-	local getty_rules="${SDCARD}/etc/udev/rules.d/99-armbian-serial-getty.rules"
-	mkdir -p "${SDCARD}/etc/udev/rules.d"
-	cat <<- 'EOF' > "${getty_rules}"
-		# Start a serial getty when the port exists. Generated by the Armbian build.
-		# To stop a getty, run "systemctl mask serial-getty@<port>.service". "disable" does not stop it.
-		SUBSYSTEM!="tty", GOTO="armbian_serial_getty_end"
-		KERNEL=="ttyS*", DRIVERS=="serial8250", ATTR{port}=="0x0", ATTR{iomem_base}=="0x0", GOTO="armbian_serial_getty_end"
-	EOF
 	ifs=$IFS
 	local _serialcon_csv="${SERIALCON:-ttyS0}"
 	for i in ${_serialcon_csv//,/ }; do
 		IFS=':' read -r -a array <<< "$i"
-		[[ "${array[0]}" =~ ^tty[0-9]+$ ]] && continue # A virtual terminal, not a serial console.
+		[[ "${array[0]}" == "tty1" ]] && continue # Don't enable tty1 as serial console.
 		display_alert "Enabling serial console" "${array[0]}" "info"
 		# add serial console to secure tty list
 		[ -z "$(grep -w '^${array[0]}' "${SDCARD}"/etc/securetty 2> /dev/null)" ] &&
@@ -580,7 +526,8 @@ function install_distribution_agnostic() {
 			sed -i "s/--keep-baud 115200/--keep-baud ${array[1]},115200/" \
 				"${SDCARD}/lib/systemd/system/serial-getty@${array[0]}.service"
 		fi
-		echo "KERNEL==\"${array[0]}\", TAG+=\"systemd\", ENV{SYSTEMD_WANTS}+=\"serial-getty@%k.service\"" >> "${getty_rules}"
+		chroot_sdcard systemctl daemon-reload
+		chroot_sdcard systemctl --no-reload enable "serial-getty@${array[0]}.service"
 		if [[ "${array[0]}" == "ttyGS0" && $LINUXFAMILY == sun8i && $BRANCH == default ]]; then
 			mkdir -p "${SDCARD}"/etc/systemd/system/serial-getty@ttyGS0.service.d
 			cat <<- EOF > "${SDCARD}"/etc/systemd/system/serial-getty@ttyGS0.service.d/10-switch-role.conf
@@ -590,7 +537,6 @@ function install_distribution_agnostic() {
 		fi
 	done
 	IFS=$ifs
-	echo 'LABEL="armbian_serial_getty_end"' >> "${getty_rules}"
 
 	[[ $LINUXFAMILY == sun*i ]] && mkdir -p "${SDCARD}"/boot/overlay-user
 

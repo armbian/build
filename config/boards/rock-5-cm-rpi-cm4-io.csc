@@ -1,10 +1,11 @@
 # Rockchip RK3588S octa core 4/8/16GB RAM SoC NVMe USB3 USB-C GbE
-BOARD_NAME="CM5 on RPi CM4 IO"
+BOARD_NAME="Radxa CM5 on RPi CM4 IO"
 BOARD_VENDOR="radxa"
 BOARDFAMILY="rockchip-rk3588"
 BOARD_MAINTAINER=""
 INTRODUCED="2024"
 BOOTCONFIG="radxa-cm5-rpi-cm4-io-rk3588s_defconfig"
+BOOT_SOC="rk3588"
 KERNEL_TARGET="vendor"
 FULL_DESKTOP="yes"
 BOOT_LOGO="desktop"

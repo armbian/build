@@ -1,10 +1,11 @@
 # Rockchip RK3588 SoC octa core 4-16GB SoC eMMC USB3 NVME
-BOARD_NAME="GenBook"
+BOARD_NAME="CoolPi GenBook"
 BOARD_VENDOR="cool-pi"
 BOARDFAMILY="rockchip-rk3588"
 BOARD_MAINTAINER="andyshrk"
 INTRODUCED="2023"
 BOARD_FIRMWARE_INSTALL="-full"
+BOOT_SOC="rk3588"
 BOOTCONFIG="coolpi-cm5-genbook-rk3588_defconfig"
 KERNEL_TARGET="edge,vendor"
 FULL_DESKTOP="yes"
