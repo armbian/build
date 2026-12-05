@@ -86,6 +86,8 @@ function post_family_tweaks_bsp__aic8800_config() {
 	run_host_command_logged install -D -m 0755 "${SRC}/packages/bsp/aic8800/aic-bluetooth" "${destination}/usr/bin/aic-bluetooth"
 	run_host_command_logged install -D -m 0644 "${SRC}/packages/bsp/aic8800/aic-bluetooth.service" "${destination}/usr/lib/systemd/system/aic-bluetooth.service"
 	if [[ -n "${AIC8800_BT_UART:-}" ]]; then
+		[[ "${AIC8800_BT_UART}" =~ ^/dev/[A-Za-z0-9._-]+$ ]] ||
+			exit_with_error "AIC8800_BT_UART must be a device under /dev, got '${AIC8800_BT_UART}'"
 		sed -i "s|/dev/ttyS1|${AIC8800_BT_UART}|g" "${destination}/usr/bin/aic-bluetooth"
 	fi
 }
