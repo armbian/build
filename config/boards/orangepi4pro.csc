@@ -28,8 +28,7 @@ function write_uboot_platform_mtd() {
 	sync
 }
 
-# Board files: NVMe recovery in the initramfs, quiet console after boot,
-# readable console font. Source: packages/bsp/orangepi4pro/
+# Board files: NVMe recovery in the initramfs, readable console font. Source: packages/bsp/orangepi4pro/
 function post_family_tweaks__orangepi4pro() {
 	display_alert "Orange Pi 4 Pro board tweaks" "${BOARD}" "info"
 	local bsp="${SRC}/packages/bsp/orangepi4pro"
@@ -40,11 +39,11 @@ function post_family_tweaks__orangepi4pro() {
 	fi
 	run_host_command_logged install -D -m 0755 "${bsp}/a733-nvme-pcie-recover" "${SDCARD}/etc/initramfs-tools/scripts/local-top/a733-nvme-pcie-recover"
 
-	# Only warnings and errors on the console after boot. Vendor drivers are noisy.
-	run_host_command_logged install -D -m 0644 "${bsp}/20-a733-console-loglevel.conf" "${SDCARD}/etc/sysctl.d/20-a733-console-loglevel.conf"
-
 	# Large console font: the 1080p console is readable on a TV. Value taken from the working board.
-	[[ -f "${SDCARD}/etc/default/console-setup" ]] && sed -i 's/^FONTFACE=.*/FONTFACE="DejaVuBold"/; s/^FONTSIZE=.*/FONTSIZE="20x36"/' "${SDCARD}/etc/default/console-setup"
+	# Only when the release ships that font (trixie does), otherwise setupcon finds no font and configures none.
+	if [[ -f "${SDCARD}/etc/default/console-setup" ]] && compgen -G "${SDCARD}/usr/share/consolefonts/*DejaVuBold36x20.psf.gz" > /dev/null; then
+		sed -i 's/^FONTFACE=.*/FONTFACE="DejaVuBold"/; s/^FONTSIZE=.*/FONTSIZE="20x36"/' "${SDCARD}/etc/default/console-setup"
+	fi
 	return 0
 }
 
