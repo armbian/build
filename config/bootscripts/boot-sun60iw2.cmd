@@ -3,15 +3,13 @@
 # Please edit /boot/armbianEnv.txt to set supported parameters
 #
 # Adapted for Armbian from orangepi-build's boot-sun60iw2.cmd.
-# Loads Image via booti (vendor U-Boot 2018 arm64). If booti is unavailable
-# in your U-Boot build, see README-PORT.md for the uImage/bootm fallback.
+# BRANCH=vendor keeps the BSP U-Boot layout. BRANCH=edge avoids BL31 at
+# 0x48000000 and U-Boot text at 0x4a000000.
 
-# OPi U-Boot's default load addresses are cramped and break on a
-# kernel >= ~30MB. Re-layout the addresses to allow for larger kernels (i.e. BTF)
-setenv kernel_addr_r "0x41000000"   # kernel zone 0x41000000..0x48000000 (~112 MB, below BL31)
-setenv fdt_addr_r "0x4a000000"      # device tree (small), above BL31
-setenv ramdisk_addr_r "0x4b000000"  # uInitrd staging, above the FDT
-setenv load_addr "0x4d000000"       # armbianEnv + overlay scratch, above the ramdisk
+# The kernel zone is common to both branches.
+setenv kernel_addr_r "0x41000000"
+# Scratch address for armbianEnv.txt, before the branch is known.
+setenv load_addr "0x4d000000"
 
 setenv overlay_error "false"
 # default values
@@ -24,16 +22,48 @@ setenv earlycon "on"
 
 echo "Boot script loaded from ${devtype} ${devnum}"
 
-if test -e ${devtype} ${devnum} ${prefix}armbianEnv.txt; then
-	load ${devtype} ${devnum} ${load_addr} ${prefix}armbianEnv.txt
+# Vendor U-Boot reads from the whole device. Mainline U-Boot needs a partition.
+if test -n "${distro_bootpart}"; then
+	setenv envdev "${devnum}:${distro_bootpart}"
+else
+	setenv envdev "${devnum}"
+fi
+
+if test -e ${devtype} ${envdev} ${prefix}armbianEnv.txt; then
+	load ${devtype} ${envdev} ${load_addr} ${prefix}armbianEnv.txt || exit 1
 	env import -t ${load_addr} ${filesize}
+fi
+
+if test "${branch}" = "edge"; then
+	test -n "${distro_bootpart}" || setenv distro_bootpart "1"
+	setenv devspec "${devnum}:${distro_bootpart}"
+	setenv fdt_addr_r "0x4fa00000"
+	setenv ramdisk_addr_r "0x50000000"
+	setenv load_addr "0x58000000"
+else
+	setenv devspec "${devnum}"
+	setenv fdt_addr_r "0x4a000000"
+	setenv ramdisk_addr_r "0x4b000000"
+	setenv load_addr "0x4d000000"
 fi
 
 if test "${logo}" = "disabled"; then setenv logo "logo.nologo"; fi
 
 if test "${console}" = "display" || test "${console}" = "both"; then setenv consoleargs "console=tty1"; fi
-if test "${console}" = "serial" || test "${console}" = "both"; then setenv consoleargs "console=ttyS0,115200 ${consoleargs}"; fi
-if test "${earlycon}" = "on"; then setenv consoleargs "earlyprintk=sunxi-uart,0x02500000 initcall_debug=0 ${consoleargs}"; fi
+if test "${console}" = "serial" || test "${console}" = "both"; then
+	if test "${branch}" = "edge"; then
+		setenv consoleargs "${consoleargs} console=ttyS0,115200"
+	else
+		setenv consoleargs "console=ttyS0,115200 ${consoleargs}"
+	fi
+fi
+if test "${earlycon}" = "on"; then
+	if test "${branch}" = "edge"; then
+		setenv consoleargs "earlycon=uart8250,mmio32,0x02500000 ${consoleargs}"
+	else
+		setenv consoleargs "earlyprintk=sunxi-uart,0x02500000 initcall_debug=0 ${consoleargs}"
+	fi
+fi
 
 part uuid ${devtype} ${devnum}:1 partuuid
 
@@ -43,36 +73,36 @@ setenv bootargs "root=${rootdev} rootwait rootfstype=${rootfstype} ${consoleargs
 
 if test "${docker_optimizations}" = "on"; then setenv bootargs "${bootargs} cgroup_enable=cpuset cgroup_memory=1 cgroup_enable=memory swapaccount=1"; fi
 
-load ${devtype} ${devnum} ${ramdisk_addr_r} ${prefix}uInitrd
-load ${devtype} ${devnum} ${kernel_addr_r} ${prefix}Image
+load ${devtype} ${devspec} ${ramdisk_addr_r} ${prefix}uInitrd || exit 1
+load ${devtype} ${devspec} ${kernel_addr_r} ${prefix}Image || exit 1
 
-load ${devtype} ${devnum} ${fdt_addr_r} ${prefix}dtb/${fdtfile}
-fdt addr ${fdt_addr_r}
-fdt resize 65536
+load ${devtype} ${devspec} ${fdt_addr_r} ${prefix}dtb/${fdtfile} || exit 1
+fdt addr ${fdt_addr_r} || exit 1
+fdt resize 65536 || exit 1
 # overlay_prefix holds one or more prefixes. The first match wins. Full overlay names also work.
 for overlay_file in ${overlays}; do
 	setenv overlay_found "false"
 	for overlay_prefix_item in ${overlay_prefix}; do
-		if test "${overlay_found}" = "false" && test -e ${devtype} ${devnum} ${prefix}dtb/allwinner/overlay/${overlay_prefix_item}-${overlay_file}.dtbo && load ${devtype} ${devnum} ${load_addr} ${prefix}dtb/allwinner/overlay/${overlay_prefix_item}-${overlay_file}.dtbo; then
+		if test "${overlay_found}" = "false" && test -e ${devtype} ${devspec} ${prefix}dtb/allwinner/overlay/${overlay_prefix_item}-${overlay_file}.dtbo && load ${devtype} ${devspec} ${load_addr} ${prefix}dtb/allwinner/overlay/${overlay_prefix_item}-${overlay_file}.dtbo; then
 			setenv overlay_found "true"
 			echo "Applying kernel provided DT overlay ${overlay_prefix_item}-${overlay_file}.dtbo"
 			fdt apply ${load_addr} || setenv overlay_error "true"
 		fi
 	done
-	if test "${overlay_found}" = "false" && test -e ${devtype} ${devnum} ${prefix}dtb/allwinner/overlay/${overlay_file}.dtbo && load ${devtype} ${devnum} ${load_addr} ${prefix}dtb/allwinner/overlay/${overlay_file}.dtbo; then
+	if test "${overlay_found}" = "false" && test -e ${devtype} ${devspec} ${prefix}dtb/allwinner/overlay/${overlay_file}.dtbo && load ${devtype} ${devspec} ${load_addr} ${prefix}dtb/allwinner/overlay/${overlay_file}.dtbo; then
 		echo "Applying kernel provided DT overlay ${overlay_file}.dtbo"
 		fdt apply ${load_addr} || setenv overlay_error "true"
 	fi
 done
 for overlay_file in ${user_overlays}; do
-	if load ${devtype} ${devnum} ${load_addr} ${prefix}overlay-user/${overlay_file}.dtbo; then
+	if load ${devtype} ${devspec} ${load_addr} ${prefix}overlay-user/${overlay_file}.dtbo; then
 		echo "Applying user provided DT overlay ${overlay_file}.dtbo"
 		fdt apply ${load_addr} || setenv overlay_error "true"
 	fi
 done
 if test "${overlay_error}" = "true"; then
 	echo "Error applying DT overlays, restoring original DT"
-	load ${devtype} ${devnum} ${fdt_addr_r} ${prefix}dtb/${fdtfile}
+	load ${devtype} ${devspec} ${fdt_addr_r} ${prefix}dtb/${fdtfile}
 fi
 
 booti ${kernel_addr_r} ${ramdisk_addr_r} ${fdt_addr_r}

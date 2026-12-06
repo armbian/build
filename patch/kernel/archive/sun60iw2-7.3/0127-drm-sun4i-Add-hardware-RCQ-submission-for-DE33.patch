@@ -1,0 +1,976 @@
+From bf002586f294106c4c433f5f8439d8ab7c7a14e2 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Sun, 19 Jul 2026 16:13:52 +0200
+Subject: [PATCH 127/211] drm/sun4i: Add hardware RCQ submission for DE33
+
+DE33 uses a register command queue to latch display state
+atomically. Extend the register-shadow helper to build an RCQ head list,
+copy dirty regions into 32-byte-aligned coherent staging blocks and
+trigger the queue at atomic commit. Register offsets are relative to
+the DE bus window.
+
+The queue follows the vendor update protocol: wait until the previous
+fetch was consumed before touching the head list, gate fetches while
+the staging memory is inconsistent, and retire consumed dirty flags so
+a spurious refetch applies nothing. If the hardware never consumed the
+previous update, fall back to writing the registers with the CPU. An
+engine sync hook exposes the same wait to other update sources sharing
+the fetch engine, like the writeback queue.
+
+Convert mixer-global and blender state to the same shadow interface. Older
+engines retain the software fallback, which writes dirty shadow regions
+to MMIO at the end of the commit. No display-engine state is read back
+or updated with read-modify-write cycles.
+
+Blender registers are now addressed relative to their shadow region, so
+drop the base argument from the blend macros. The few registers outside
+shadow regions use writel() directly.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ drivers/gpu/drm/sun4i/sun8i_csc.c       |   6 +-
+ drivers/gpu/drm/sun4i/sun8i_csc.h       |   2 +-
+ drivers/gpu/drm/sun4i/sun8i_mixer.c     | 167 +++++++++++-----
+ drivers/gpu/drm/sun4i/sun8i_mixer.h     |  36 ++--
+ drivers/gpu/drm/sun4i/sun8i_rdma.c      | 252 ++++++++++++++++++++++--
+ drivers/gpu/drm/sun4i/sun8i_rdma.h      |  11 +-
+ drivers/gpu/drm/sun4i/sun8i_ui_layer.c  |   6 +-
+ drivers/gpu/drm/sun4i/sun8i_ui_scaler.c |   5 +-
+ drivers/gpu/drm/sun4i/sun8i_ui_scaler.h |   2 +-
+ drivers/gpu/drm/sun4i/sun8i_vi_layer.c  |  13 +-
+ drivers/gpu/drm/sun4i/sun8i_vi_scaler.c |   5 +-
+ drivers/gpu/drm/sun4i/sun8i_vi_scaler.h |   2 +-
+ drivers/gpu/drm/sun4i/sunxi_engine.h    |  25 +++
+ 13 files changed, 431 insertions(+), 101 deletions(-)
+
+diff --git a/drivers/gpu/drm/sun4i/sun8i_csc.c b/drivers/gpu/drm/sun4i/sun8i_csc.c
+index bfb87d401b88..5f68608d7457 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_csc.c
++++ b/drivers/gpu/drm/sun4i/sun8i_csc.c
+@@ -42,7 +42,7 @@ static const u32 ccsc_base[][2] = {
+ };
+ 
+ int sun8i_csc_init(struct sun8i_layer *layer, struct sun8i_rdma *rdma,
+-		   void __iomem *reg_base)
++		   void __iomem *reg_base, u32 reg_offset_base)
+ {
+ 	const struct reg_region *regions;
+ 	u32 base, size;
+@@ -61,8 +61,8 @@ int sun8i_csc_init(struct sun8i_layer *layer, struct sun8i_rdma *rdma,
+ 		size = 0x40;
+ 	}
+ 
+-	layer->csc_rdma = sun8i_rdma_add_unit(rdma, reg_base + base, size,
+-					      regions);
++	layer->csc_rdma = sun8i_rdma_add_unit(rdma, reg_base + base,
++					      reg_offset_base + base, size, regions);
+ 
+ 	return layer->csc_rdma ? 0 : -ENOMEM;
+ }
+diff --git a/drivers/gpu/drm/sun4i/sun8i_csc.h b/drivers/gpu/drm/sun4i/sun8i_csc.h
+index 4957e0b148b7..ff048ba25737 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_csc.h
++++ b/drivers/gpu/drm/sun4i/sun8i_csc.h
+@@ -32,6 +32,6 @@ struct sun8i_rdma;
+ void sun8i_csc_config(struct sun8i_layer *layer,
+ 		      struct drm_plane_state *state);
+ int sun8i_csc_init(struct sun8i_layer *layer, struct sun8i_rdma *rdma,
+-		   void __iomem *reg_base);
++		   void __iomem *reg_base, u32 reg_offset_base);
+ 
+ #endif
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.c b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+index 124fff8b0462..cece305a13f3 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -38,6 +38,21 @@ struct de2_fmt_info {
+ 	u32	de2_fmt;
+ };
+ 
++static const struct reg_region sun8i_global_regions[] = {
++	{ SUN8I_MIXER_GLOBAL_CTL, 1 },
++	{ SUN8I_MIXER_GLOBAL_SIZE, 1 },
++	{ }
++};
++
++static const struct reg_region sun8i_blender_regions[] = {
++	{ 0x000, 1 },
++	{ 0x004, 16 },
++	{ 0x080, 16 },
++	{ 0x0c0, 16 },
++	{ 0x100, 1 },
++	{ }
++};
++
+ static const struct de2_fmt_info de2_formats[] = {
+ 	{
+ 		.drm_fmt = DRM_FORMAT_ARGB8888,
+@@ -259,7 +274,6 @@ static void sun8i_mixer_commit(struct sunxi_engine *engine,
+ 			       struct drm_atomic_commit *state)
+ {
+ 	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
+-	u32 bld_base = sun8i_blender_base(mixer);
+ 	struct drm_plane_state *plane_state;
+ 	struct drm_plane *plane;
+ 	u32 route = 0, pipe_en = 0;
+@@ -296,23 +310,29 @@ static void sun8i_mixer_commit(struct sunxi_engine *engine,
+ 		route |= layer->index << SUN8I_MIXER_BLEND_ROUTE_PIPE_SHIFT(zpos);
+ 		pipe_en |= SUN8I_MIXER_BLEND_PIPE_CTL_EN(zpos);
+ 
+-		regmap_write(engine->regs,
+-			     SUN8I_MIXER_BLEND_ATTR_COORD(bld_base, zpos),
+-			     SUN8I_MIXER_COORD(x, y));
+-		regmap_write(engine->regs,
+-			     SUN8I_MIXER_BLEND_ATTR_INSIZE(bld_base, zpos),
+-			     SUN8I_MIXER_SIZE(w, h));
++		sun8i_rdma_write(mixer->blender_rdma,
++				 SUN8I_MIXER_BLEND_ATTR_COORD(zpos),
++				 SUN8I_MIXER_COORD(x, y));
++		sun8i_rdma_write(mixer->blender_rdma,
++				 SUN8I_MIXER_BLEND_ATTR_INSIZE(zpos),
++				 SUN8I_MIXER_SIZE(w, h));
+ 	}
+ 
+-	regmap_write(engine->regs, SUN8I_MIXER_BLEND_ROUTE(bld_base), route);
+-	regmap_write(engine->regs, SUN8I_MIXER_BLEND_PIPE_CTL(bld_base),
+-		     pipe_en | SUN8I_MIXER_BLEND_PIPE_CTL_FC_EN(0));
++	sun8i_rdma_write(mixer->blender_rdma,
++			 SUN8I_MIXER_BLEND_ROUTE, route);
++	sun8i_rdma_write(mixer->blender_rdma,
++			 SUN8I_MIXER_BLEND_PIPE_CTL,
++			 pipe_en | SUN8I_MIXER_BLEND_PIPE_CTL_FC_EN(0));
++
++	if (mixer->cfg->de_type == SUN8I_MIXER_DE33)
++		writel(mixer->global_size,
++		       mixer->top + SUN50I_MIXER_GLOBAL_SIZE);
+ 
+-	sun8i_rdma_apply(mixer->rdma);
++	WARN_ON(sun8i_rdma_apply(mixer->rdma));
+ 
+ 	if (mixer->cfg->de_type != SUN8I_MIXER_DE33)
+-		regmap_write(engine->regs, SUN8I_MIXER_GLOBAL_DBUFF,
+-			     SUN8I_MIXER_GLOBAL_DBUFF_ENABLE);
++		writel(SUN8I_MIXER_GLOBAL_DBUFF_ENABLE,
++		       mixer->base + SUN8I_MIXER_GLOBAL_DBUFF);
+ }
+ 
+ static struct drm_plane **sun8i_layers_init(struct drm_device *drm,
+@@ -377,9 +397,8 @@ static struct drm_plane **sun50i_layers_init(struct drm_device *drm,
+ 					     struct sunxi_engine *engine)
+ {
+ 	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
+-	unsigned int base = sun8i_blender_base(mixer);
+ 	struct drm_plane **planes;
+-	int i;
++	int i, ret;
+ 
+ 	planes = sun50i_planes_setup(mixer->planes_dev, drm,
+ 				     engine->id, mixer->rdma);
+@@ -387,9 +406,13 @@ static struct drm_plane **sun50i_layers_init(struct drm_device *drm,
+ 		return planes;
+ 
+ 	for (i = 0; planes[i]; i++)
+-		regmap_write(engine->regs,
+-			     SUN8I_MIXER_BLEND_MODE(base, i),
+-			     SUN8I_MIXER_BLEND_MODE_DEF);
++		sun8i_rdma_write(mixer->blender_rdma,
++				 SUN8I_MIXER_BLEND_MODE(i),
++				 SUN8I_MIXER_BLEND_MODE_DEF);
++
++	ret = sun8i_rdma_prepare(mixer->rdma);
++	if (ret)
++		return ERR_PTR(ret);
+ 
+ 	return planes;
+ }
+@@ -398,10 +421,9 @@ static void sun8i_mixer_mode_set(struct sunxi_engine *engine,
+ 				 const struct drm_display_mode *mode)
+ {
+ 	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
+-	u32 bld_base, size, val;
++	u32 size, val;
+ 	bool interlaced;
+ 
+-	bld_base = sun8i_blender_base(mixer);
+ 	interlaced = !!(mode->flags & DRM_MODE_FLAG_INTERLACE);
+ 	size = SUN8I_MIXER_SIZE(mode->hdisplay, mode->vdisplay);
+ 
+@@ -409,18 +431,21 @@ static void sun8i_mixer_mode_set(struct sunxi_engine *engine,
+ 			 mode->hdisplay, mode->vdisplay);
+ 
+ 	if (mixer->cfg->de_type == SUN8I_MIXER_DE33)
+-		regmap_write(mixer->top_regs, SUN50I_MIXER_GLOBAL_SIZE, size);
++		mixer->global_size = size;
+ 	else
+-		regmap_write(mixer->engine.regs, SUN8I_MIXER_GLOBAL_SIZE, size);
++		sun8i_rdma_write(mixer->global_rdma, SUN8I_MIXER_GLOBAL_SIZE,
++				 size);
+ 
+-	regmap_write(engine->regs, SUN8I_MIXER_BLEND_OUTSIZE(bld_base), size);
++	sun8i_rdma_write(mixer->blender_rdma,
++			 SUN8I_MIXER_BLEND_OUTSIZE, size);
+ 
+ 	if (interlaced)
+ 		val = SUN8I_MIXER_BLEND_OUTCTL_INTERLACED;
+ 	else
+ 		val = 0;
+ 
+-	regmap_write(engine->regs, SUN8I_MIXER_BLEND_OUTCTL(bld_base), val);
++	sun8i_rdma_write(mixer->blender_rdma,
++			 SUN8I_MIXER_BLEND_OUTCTL, val);
+ 
+ 	DRM_DEBUG_DRIVER("Switching display mixer interlaced mode %s\n",
+ 			 interlaced ? "on" : "off");
+@@ -432,7 +457,15 @@ static const struct sunxi_engine_ops sun8i_engine_ops = {
+ 	.mode_set	= sun8i_mixer_mode_set,
+ };
+ 
++static void sun8i_mixer_sync(struct sunxi_engine *engine)
++{
++	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
++
++	sun8i_rdma_sync(mixer->rdma);
++}
++
+ static const struct sunxi_engine_ops sun50i_engine_ops = {
++	.sync		= sun8i_mixer_sync,
+ 	.commit		= sun8i_mixer_commit,
+ 	.layers_init	= sun50i_layers_init,
+ 	.mode_set	= sun8i_mixer_mode_set,
+@@ -474,36 +507,51 @@ static int sun8i_mixer_of_get_id(struct device_node *node)
+ 	return of_ep.id;
+ }
+ 
+-static void sun8i_mixer_init(struct sun8i_mixer *mixer)
++static int sun8i_mixer_init(struct sun8i_mixer *mixer)
+ {
+ 	unsigned int base = sun8i_blender_base(mixer);
+-	struct regmap *top_regs;
++	u32 reg_offset = 0;
+ 	int plane_cnt, i;
+ 
+ 	if (mixer->cfg->de_type == SUN8I_MIXER_DE33)
+-		top_regs = mixer->top_regs;
+-	else
+-		top_regs = mixer->engine.regs;
++		reg_offset = 0x280000 + mixer->engine.id * 0x20000;
+ 
+-	/* Enable the mixer */
+-	regmap_write(top_regs, SUN8I_MIXER_GLOBAL_CTL,
+-		     SUN8I_MIXER_GLOBAL_CTL_RT_EN);
++	mixer->blender_rdma = sun8i_rdma_add_unit(mixer->rdma,
++						  mixer->base + base,
++						  reg_offset + base, 0x104,
++						  sun8i_blender_regions);
++	if (!mixer->blender_rdma)
++		return -ENOMEM;
+ 
+-	if (mixer->cfg->de_type == SUN8I_MIXER_DE33)
+-		regmap_write(top_regs, SUN50I_MIXER_GLOBAL_CLK, 1);
++	if (mixer->cfg->de_type == SUN8I_MIXER_DE33) {
++		writel(SUN8I_MIXER_GLOBAL_CTL_RT_EN,
++		       mixer->top + SUN8I_MIXER_GLOBAL_CTL);
++		writel(1, mixer->top + SUN50I_MIXER_GLOBAL_CLK);
++	} else {
++		mixer->global_rdma = sun8i_rdma_add_unit(mixer->rdma,
++							 mixer->base, 0, 0x10,
++							 sun8i_global_regions);
++		if (!mixer->global_rdma)
++			return -ENOMEM;
++		sun8i_rdma_write(mixer->global_rdma, SUN8I_MIXER_GLOBAL_CTL,
++				 SUN8I_MIXER_GLOBAL_CTL_RT_EN);
++	}
+ 
+ 	/* Set background color to black */
+-	regmap_write(mixer->engine.regs, SUN8I_MIXER_BLEND_BKCOLOR(base),
+-		     SUN8I_MIXER_BLEND_COLOR_BLACK);
++	sun8i_rdma_write(mixer->blender_rdma,
++			 SUN8I_MIXER_BLEND_BKCOLOR,
++			 SUN8I_MIXER_BLEND_COLOR_BLACK);
+ 
+ 	/*
+ 	 * Set fill color of bottom plane to black. Generally not needed
+ 	 * except when VI plane is at bottom (zpos = 0) and enabled.
+ 	 */
+-	regmap_write(mixer->engine.regs, SUN8I_MIXER_BLEND_PIPE_CTL(base),
+-		     SUN8I_MIXER_BLEND_PIPE_CTL_FC_EN(0));
+-	regmap_write(mixer->engine.regs, SUN8I_MIXER_BLEND_ATTR_FCOLOR(base, 0),
+-		     SUN8I_MIXER_BLEND_COLOR_BLACK);
++	sun8i_rdma_write(mixer->blender_rdma,
++			 SUN8I_MIXER_BLEND_PIPE_CTL,
++			 SUN8I_MIXER_BLEND_PIPE_CTL_FC_EN(0));
++	sun8i_rdma_write(mixer->blender_rdma,
++			 SUN8I_MIXER_BLEND_ATTR_FCOLOR(0),
++			 SUN8I_MIXER_BLEND_COLOR_BLACK);
+ 
+ 	/*
+ 	 * plane_cnt is 0 for DE33. Blend mode will be initialized in
+@@ -511,9 +559,9 @@ static void sun8i_mixer_init(struct sun8i_mixer *mixer)
+ 	 */
+ 	plane_cnt = mixer->cfg->vi_num + mixer->cfg->ui_num;
+ 	for (i = 0; i < plane_cnt; i++)
+-		regmap_write(mixer->engine.regs,
+-			     SUN8I_MIXER_BLEND_MODE(base, i),
+-			     SUN8I_MIXER_BLEND_MODE_DEF);
++		sun8i_rdma_write(mixer->blender_rdma,
++				 SUN8I_MIXER_BLEND_MODE(i),
++				 SUN8I_MIXER_BLEND_MODE_DEF);
+ 
+ 	/*
+ 	 * Enable all CSC units by default, same as in vendor driver. It
+@@ -522,12 +570,14 @@ static void sun8i_mixer_init(struct sun8i_mixer *mixer)
+ 	 * time doesn't have negative effects.
+ 	 */
+ 	if (mixer->cfg->de_type == SUN8I_MIXER_DE3)
+-		regmap_write(mixer->engine.regs,
+-			     SUN50I_MIXER_BLEND_CSC_CTL(DE3_BLD_BASE),
+-			     SUN50I_MIXER_BLEND_CSC_CTL_EN(0) |
+-			     SUN50I_MIXER_BLEND_CSC_CTL_EN(1) |
+-			     SUN50I_MIXER_BLEND_CSC_CTL_EN(2) |
+-			     SUN50I_MIXER_BLEND_CSC_CTL_EN(3));
++		sun8i_rdma_write(mixer->blender_rdma,
++				 SUN50I_MIXER_BLEND_CSC_CTL,
++				 SUN50I_MIXER_BLEND_CSC_CTL_EN(0) |
++				 SUN50I_MIXER_BLEND_CSC_CTL_EN(1) |
++				 SUN50I_MIXER_BLEND_CSC_CTL_EN(2) |
++				 SUN50I_MIXER_BLEND_CSC_CTL_EN(3));
++
++	return 0;
+ }
+ 
+ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+@@ -546,7 +596,7 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 	 * Restrict the DMA mask so that the mixer won't be
+ 	 * allocated some memory that is too high.
+ 	 */
+-	ret = dma_set_mask(dev, DMA_BIT_MASK(32));
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+ 	if (ret) {
+ 		dev_err(dev, "Cannot do 32-bit DMA.\n");
+ 		return ret;
+@@ -688,7 +738,10 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 		}
+ 	}
+ 
+-	mixer->rdma = sun8i_rdma_init();
++	mixer->rdma = sun8i_rdma_init(dev,
++				      mixer->cfg->de_type == SUN8I_MIXER_DE33 ?
++				      mixer->top + 0x10 : NULL,
++				      mixer->cfg->de_type == SUN8I_MIXER_DE33);
+ 	if (!mixer->rdma) {
+ 		ret = -ENOMEM;
+ 		if (mixer->cfg->de_type == SUN8I_MIXER_DE33)
+@@ -698,11 +751,19 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 
+ 	list_add_tail(&mixer->engine.list, &drv->engine_list);
+ 
+-	sun8i_mixer_init(mixer);
++	ret = sun8i_mixer_init(mixer);
++	if (ret) {
++		list_del(&mixer->engine.list);
++		sun8i_rdma_deinit(mixer->rdma);
++		mixer->rdma = NULL;
++		goto err_put_device;
++	}
+ 
+ 	return 0;
++
+ err_put_device:
+-	put_device(mixer->planes_dev);
++	if (mixer->planes_dev)
++		put_device(mixer->planes_dev);
+ err_disable_mod_clk:
+ 	clk_disable_unprepare(mixer->mod_clk);
+ err_disable_bus_clk:
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.h b/drivers/gpu/drm/sun4i/sun8i_mixer.h
+index 229b42e6784f..b028f3afd802 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.h
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.h
+@@ -44,23 +44,22 @@
+ 
+ #define SUN8I_MIXER_FCC				0xaa000
+ 
+-#define SUN8I_MIXER_BLEND_PIPE_CTL(base)	((base) + 0)
+-#define SUN8I_MIXER_BLEND_ATTR_FCOLOR(base, x)	((base) + 0x4 + 0x10 * (x))
+-#define SUN8I_MIXER_BLEND_ATTR_INSIZE(base, x)	((base) + 0x8 + 0x10 * (x))
+-#define SUN8I_MIXER_BLEND_ATTR_COORD(base, x)	((base) + 0xc + 0x10 * (x))
+-#define SUN8I_MIXER_BLEND_ROUTE(base)		((base) + 0x80)
+-#define SUN8I_MIXER_BLEND_PREMULTIPLY(base)	((base) + 0x84)
+-#define SUN8I_MIXER_BLEND_BKCOLOR(base)		((base) + 0x88)
+-#define SUN8I_MIXER_BLEND_OUTSIZE(base)		((base) + 0x8c)
+-#define SUN8I_MIXER_BLEND_MODE(base, x)		((base) + 0x90 + 0x04 * (x))
+-#define SUN8I_MIXER_BLEND_CK_CTL(base)		((base) + 0xb0)
+-#define SUN8I_MIXER_BLEND_CK_CFG(base)		((base) + 0xb4)
+-#define SUN8I_MIXER_BLEND_CK_MAX(base, x)	((base) + 0xc0 + 0x04 * (x))
+-#define SUN8I_MIXER_BLEND_CK_MIN(base, x)	((base) + 0xe0 + 0x04 * (x))
+-#define SUN8I_MIXER_BLEND_OUTCTL(base)		((base) + 0xfc)
+-#define SUN50I_MIXER_BLEND_CSC_CTL(base)	((base) + 0x100)
+-#define SUN50I_MIXER_BLEND_CSC_COEFF(base, layer, x) \
+-	((base) + 0x110 + (layer) * 0x30 +  (x) * 4)
++#define SUN8I_MIXER_BLEND_PIPE_CTL		0x0
++#define SUN8I_MIXER_BLEND_ATTR_FCOLOR(x)	(0x4 + 0x10 * (x))
++#define SUN8I_MIXER_BLEND_ATTR_INSIZE(x)	(0x8 + 0x10 * (x))
++#define SUN8I_MIXER_BLEND_ATTR_COORD(x)		(0xc + 0x10 * (x))
++#define SUN8I_MIXER_BLEND_ROUTE			0x80
++#define SUN8I_MIXER_BLEND_PREMULTIPLY		0x84
++#define SUN8I_MIXER_BLEND_BKCOLOR		0x88
++#define SUN8I_MIXER_BLEND_OUTSIZE		0x8c
++#define SUN8I_MIXER_BLEND_MODE(x)		(0x90 + 0x04 * (x))
++#define SUN8I_MIXER_BLEND_CK_CTL		0xb0
++#define SUN8I_MIXER_BLEND_CK_CFG		0xb4
++#define SUN8I_MIXER_BLEND_CK_MAX(x)		(0xc0 + 0x04 * (x))
++#define SUN8I_MIXER_BLEND_CK_MIN(x)		(0xe0 + 0x04 * (x))
++#define SUN8I_MIXER_BLEND_OUTCTL		0xfc
++#define SUN50I_MIXER_BLEND_CSC_CTL		0x100
++#define SUN50I_MIXER_BLEND_CSC_COEFF(layer, x)	(0x110 + (layer) * 0x30 + (x) * 4)
+ 
+ #define SUN8I_MIXER_BLEND_PIPE_CTL_EN_MSK	GENMASK(12, 8)
+ #define SUN8I_MIXER_BLEND_PIPE_CTL_EN(pipe)	BIT(8 + pipe)
+@@ -233,6 +232,9 @@ struct sun8i_mixer {
+ 	struct device			*planes_dev;
+ 
+ 	struct sun8i_rdma		*rdma;
++	struct sun8i_rdma_unit		*global_rdma;
++	struct sun8i_rdma_unit		*blender_rdma;
++	u32				global_size;
+ 	void __iomem			*base;
+ 	void __iomem			*top;
+ };
+diff --git a/drivers/gpu/drm/sun4i/sun8i_rdma.c b/drivers/gpu/drm/sun4i/sun8i_rdma.c
+index 90b159864225..f6caafd09437 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_rdma.c
++++ b/drivers/gpu/drm/sun4i/sun8i_rdma.c
+@@ -3,42 +3,90 @@
+  * Copyright (C) Jernej Skrabec <jernej.skrabec@gmail.com>
+  */
+ 
++#include <linux/dma-mapping.h>
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/list.h>
+ #include <linux/slab.h>
+ 
+ #include "sun8i_rdma.h"
+ 
++#define SUN8I_RCQ_STATUS_OFFSET	0x0c
++#define SUN8I_RCQ_STATUS_FINISH	BIT(2)
++#define SUN8I_RCQ_STATUS_ACCEPT	BIT(3)
++#define SUN8I_RCQ_STATUS_W1C	(BIT(0) | GENMASK(3, 2))
++
++/* Two frame periods at the lowest supported refresh rate. */
++#define SUN8I_RCQ_FINISH_TIMEOUT_US	40000
++
++struct sun8i_rcq_head {
++	u32 low_addr;
++	u32 len_hi;
++	u32 dirty;
++	u32 reg_offset;
++};
++
+ struct sun8i_rdma_unit {
+ 	struct list_head node;
+ 	void __iomem *base;
+ 	void *mem;
++	void *rcq_mem;
++	dma_addr_t rcq_dma;
++	size_t rcq_size;
++	u32 reg_offset;
++	u32 size;
+ 	const struct reg_region *regions;
++	unsigned int first_head;
++	bool dirty;
+ };
+ 
+ struct sun8i_rdma {
++	struct device *dev;
+ 	struct list_head list;
++	void __iomem *rcq;
++	struct sun8i_rcq_head *heads;
++	dma_addr_t heads_dma;
++	unsigned int head_count;
++	unsigned int head_alloc;
++	bool rcq_enabled;
++	bool rcq_ready;
++	bool rcq_armed;
+ };
+ 
+-struct sun8i_rdma *sun8i_rdma_init(void)
++struct sun8i_rdma *sun8i_rdma_init(struct device *dev,
++				   void __iomem *rcq, bool rcq_enabled)
+ {
+-	struct sun8i_rdma *priv;
++	struct sun8i_rdma *rdma;
+ 
+-	priv = kzalloc_obj(*priv, GFP_KERNEL);
+-	if (!priv)
++	rdma = kzalloc_obj(*rdma, GFP_KERNEL);
++	if (!rdma)
+ 		return NULL;
+ 
+-	INIT_LIST_HEAD(&priv->list);
++	rdma->dev = dev;
++	rdma->rcq = rcq;
++	rdma->rcq_enabled = rcq_enabled;
++	INIT_LIST_HEAD(&rdma->list);
+ 
+-	return priv;
++	return rdma;
+ }
+ 
+ void sun8i_rdma_deinit(struct sun8i_rdma *rdma)
+ {
+ 	struct sun8i_rdma_unit *unit, *tmp;
+ 
++	if (!rdma)
++		return;
++
++	if (rdma->heads)
++		dma_free_coherent(rdma->dev,
++				  rdma->head_alloc * sizeof(*rdma->heads),
++				  rdma->heads, rdma->heads_dma);
++
+ 	list_for_each_entry_safe(unit, tmp, &rdma->list, node) {
+ 		list_del(&unit->node);
++		if (rdma->rcq_enabled)
++			dma_free_coherent(rdma->dev, unit->rcq_size,
++					  unit->rcq_mem, unit->rcq_dma);
+ 		kfree(unit->mem);
+ 		kfree(unit);
+ 	}
+@@ -46,27 +94,186 @@ void sun8i_rdma_deinit(struct sun8i_rdma *rdma)
+ 	kfree(rdma);
+ }
+ 
+-void sun8i_rdma_apply(struct sun8i_rdma *rdma)
++int sun8i_rdma_prepare(struct sun8i_rdma *rdma)
+ {
+ 	struct sun8i_rdma_unit *unit;
++	unsigned int count = 0;
++
++	if (!rdma->rcq_enabled || rdma->rcq_ready)
++		return 0;
+ 
+ 	list_for_each_entry(unit, &rdma->list, node) {
+ 		const struct reg_region *region = unit->regions;
+ 
+ 		while (region->count) {
+-			writesl(unit->base + region->offset,
+-				unit->mem + region->offset,
+-				region->count);
++			count++;
++			region++;
++		}
++	}
++
++	/* The hardware fetches RCQ heads in pairs. */
++	rdma->head_alloc = ALIGN(count, 2);
++	rdma->heads = dma_alloc_coherent(rdma->dev,
++					 rdma->head_alloc * sizeof(*rdma->heads),
++					 &rdma->heads_dma, GFP_KERNEL);
++	if (!rdma->heads)
++		return -ENOMEM;
++	memset(rdma->heads, 0, rdma->head_alloc * sizeof(*rdma->heads));
++
++	count = 0;
++	list_for_each_entry(unit, &rdma->list, node) {
++		const struct reg_region *region = unit->regions;
++		size_t offset = 0;
++
++		unit->first_head = count;
++		while (region->count) {
++			struct sun8i_rcq_head *head = &rdma->heads[count++];
++			dma_addr_t addr = unit->rcq_dma + offset;
++
++			head->low_addr = lower_32_bits(addr);
++			head->len_hi = region->count * sizeof(u32) |
++				       (upper_32_bits(addr) << 24);
++			head->reg_offset = unit->reg_offset + region->offset;
++			offset += ALIGN(region->count * sizeof(u32), 32);
+ 			region++;
+ 		}
+ 	}
++	rdma->head_count = count;
++
++	writel(lower_32_bits(rdma->heads_dma), rdma->rcq + 0x4);
++	writel(upper_32_bits(rdma->heads_dma), rdma->rcq + 0x8);
++	writel(rdma->head_alloc * sizeof(*rdma->heads), rdma->rcq + 0xc);
++	rdma->rcq_ready = true;
++
++	return 0;
++}
++
++/* Wait until a previously triggered queue fetch was consumed. */
++void sun8i_rdma_sync(struct sun8i_rdma *rdma)
++{
++	u32 status;
++	int ret;
++
++	if (!rdma->rcq_enabled || !rdma->rcq_armed)
++		return;
++
++	ret = readl_poll_timeout(rdma->rcq - SUN8I_RCQ_STATUS_OFFSET, status,
++				 status & SUN8I_RCQ_STATUS_FINISH,
++				 10, SUN8I_RCQ_FINISH_TIMEOUT_US);
++	if (ret)
++		dev_warn(rdma->dev, "RCQ sync timed out\n");
++	rdma->rcq_armed = false;
++}
++
++int sun8i_rdma_apply(struct sun8i_rdma *rdma)
++{
++	struct sun8i_rdma_unit *unit;
++	bool dirty = false;
++	unsigned int i;
++
++	if (rdma->rcq_enabled) {
++		if (WARN_ON(!rdma->rcq_ready))
++			return -EINVAL;
++
++		/*
++		 * The queue may be fetched only once per update. Triggering
++		 * a new update before the previous one was consumed can
++		 * lose it entirely, leaving the hardware scanning out stale
++		 * buffer addresses. Wait for the previous fetch and fall
++		 * back to CPU writes if it never happened, like the vendor
++		 * driver does.
++		 */
++		if (rdma->rcq_armed) {
++			u32 status;
++			int ret;
++
++			ret = readl_poll_timeout(rdma->rcq - SUN8I_RCQ_STATUS_OFFSET,
++						 status,
++						 status & SUN8I_RCQ_STATUS_FINISH,
++						 10, SUN8I_RCQ_FINISH_TIMEOUT_US);
++			rdma->rcq_armed = false;
++			if (ret) {
++				dev_warn(rdma->dev,
++					 "RCQ not consumed, syncing registers with CPU\n");
++				writel(0, rdma->rcq);
++				writel(SUN8I_RCQ_STATUS_W1C,
++				       rdma->rcq - SUN8I_RCQ_STATUS_OFFSET);
++				list_for_each_entry(unit, &rdma->list, node) {
++					const struct reg_region *region;
++
++					for (region = unit->regions; region->count; region++)
++						writesl(unit->base + region->offset,
++							unit->mem + region->offset,
++							region->count);
++					unit->dirty = false;
++				}
++				return 0;
++			}
++		}
++
++		/*
++		 * Gate queue fetches while the head list and staging
++		 * memory are inconsistent, and retire the dirty flags of
++		 * the consumed update so a spurious refetch applies
++		 * nothing.
++		 */
++		writel(0, rdma->rcq);
++		writel(SUN8I_RCQ_STATUS_W1C,
++		       rdma->rcq - SUN8I_RCQ_STATUS_OFFSET);
++		for (i = 0; i < rdma->head_count; i++)
++			rdma->heads[i].dirty = 0;
++
++		list_for_each_entry(unit, &rdma->list, node) {
++			const struct reg_region *region;
++			unsigned int head;
++			size_t offset = 0;
++
++			if (!unit->dirty)
++				continue;
++
++			head = unit->first_head;
++			for (region = unit->regions; region->count; region++) {
++				memcpy(unit->rcq_mem + offset,
++				       unit->mem + region->offset,
++				       region->count * sizeof(u32));
++				rdma->heads[head++].dirty = 1;
++				offset += ALIGN(region->count * sizeof(u32), 32);
++			}
++			unit->dirty = false;
++			dirty = true;
++		}
++
++		if (dirty) {
++			dma_wmb();
++			writel(1, rdma->rcq);
++			rdma->rcq_armed = true;
++		}
++
++		return 0;
++	}
++
++	list_for_each_entry(unit, &rdma->list, node) {
++		const struct reg_region *region;
++
++		if (!unit->dirty)
++			continue;
++
++		for (region = unit->regions; region->count; region++)
++			writesl(unit->base + region->offset,
++				unit->mem + region->offset, region->count);
++		unit->dirty = false;
++	}
++
++	return 0;
+ }
+ 
+ struct sun8i_rdma_unit *
+ sun8i_rdma_add_unit(struct sun8i_rdma *rdma, void __iomem *base,
+-		    unsigned int size, const struct reg_region *regions)
++		    u32 reg_offset, unsigned int size,
++		    const struct reg_region *regions)
+ {
+ 	struct sun8i_rdma_unit *unit;
++	const struct reg_region *region;
+ 
+ 	unit = kzalloc_obj(*unit, GFP_KERNEL);
+ 	if (!unit)
+@@ -78,9 +285,24 @@ sun8i_rdma_add_unit(struct sun8i_rdma *rdma, void __iomem *base,
+ 		return NULL;
+ 	}
+ 
++	if (rdma->rcq_enabled) {
++		/* Every RCQ source block must start at a 32-byte boundary. */
++		for (region = regions; region->count; region++)
++			unit->rcq_size += ALIGN(region->count * sizeof(u32), 32);
++
++		unit->rcq_mem = dma_alloc_coherent(rdma->dev, unit->rcq_size,
++						   &unit->rcq_dma, GFP_KERNEL);
++		if (!unit->rcq_mem) {
++			kfree(unit->mem);
++			kfree(unit);
++			return NULL;
++		}
++	}
++
+ 	unit->base = base;
++	unit->reg_offset = reg_offset;
++	unit->size = size;
+ 	unit->regions = regions;
+-
+ 	list_add_tail(&unit->node, &rdma->list);
+ 
+ 	return unit;
+@@ -91,11 +313,15 @@ void sun8i_rdma_write(struct sun8i_rdma_unit *unit,
+ {
+ 	u32 *ptr = unit->mem + reg;
+ 
++	WARN_ON(reg + sizeof(*ptr) > unit->size);
+ 	*ptr = value;
++	unit->dirty = true;
+ }
+ 
+ void sun8i_rdma_memcpy(struct sun8i_rdma_unit *unit, unsigned int reg,
+ 		       const u32 *values, unsigned int count)
+ {
+-	memcpy(unit->mem + reg, values, count * 4);
++	WARN_ON(reg + count * sizeof(*values) > unit->size);
++	memcpy(unit->mem + reg, values, count * sizeof(*values));
++	unit->dirty = true;
+ }
+diff --git a/drivers/gpu/drm/sun4i/sun8i_rdma.h b/drivers/gpu/drm/sun4i/sun8i_rdma.h
+index aab092228ace..ea2bac8e2ee4 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_rdma.h
++++ b/drivers/gpu/drm/sun4i/sun8i_rdma.h
+@@ -6,6 +6,7 @@
+ 
+ #include <linux/types.h>
+ 
++struct device;
+ struct sun8i_rdma;
+ struct sun8i_rdma_unit;
+ 
+@@ -14,13 +15,17 @@ struct reg_region {
+ 	unsigned int count;
+ };
+ 
+-struct sun8i_rdma *sun8i_rdma_init(void);
++struct sun8i_rdma *sun8i_rdma_init(struct device *dev,
++				   void __iomem *rcq, bool rcq_enabled);
+ void sun8i_rdma_deinit(struct sun8i_rdma *rdma);
+-void sun8i_rdma_apply(struct sun8i_rdma *rdma);
++int sun8i_rdma_apply(struct sun8i_rdma *rdma);
++void sun8i_rdma_sync(struct sun8i_rdma *rdma);
++int sun8i_rdma_prepare(struct sun8i_rdma *rdma);
+ 
+ struct sun8i_rdma_unit *
+ sun8i_rdma_add_unit(struct sun8i_rdma *rdma, void __iomem *base,
+-		    unsigned int size, const struct reg_region *regions);
++		    u32 reg_offset, unsigned int size,
++		    const struct reg_region *regions);
+ void sun8i_rdma_write(struct sun8i_rdma_unit *unit,
+ 		      unsigned int reg, u32 value);
+ void sun8i_rdma_memcpy(struct sun8i_rdma_unit *unit, unsigned int reg,
+diff --git a/drivers/gpu/drm/sun4i/sun8i_ui_layer.c b/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
+index cdf4e20dc319..dbaf5aa55d50 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
+@@ -265,15 +265,17 @@ struct sun8i_layer *sun8i_ui_layer_init_one(struct drm_device *drm,
+ 
+ 	ch_base = sun8i_channel_base(layer);
+ 	layer->layer_rdma = sun8i_rdma_add_unit(rdma, reg_base + ch_base,
++						(layer->cfg->de_type == SUN8I_MIXER_DE33 ?
++						 0x100000 : 0) + ch_base,
+ 						0x100, ui_regions);
+ 	if (!layer->layer_rdma)
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	if (layer->cfg->scaler_type[phy_index] != SUN8I_SCALER_NONE) {
+ 		if (layer->cfg->de_type == SUN8I_MIXER_DE33)
+-			ret = sun8i_vi_scaler_init(layer, rdma, reg_base);
++			ret = sun8i_vi_scaler_init(layer, rdma, reg_base, 0x100000);
+ 		else
+-			ret = sun8i_ui_scaler_init(layer, rdma, reg_base);
++			ret = sun8i_ui_scaler_init(layer, rdma, reg_base, 0);
+ 		if (ret)
+ 			return ERR_PTR(ret);
+ 	}
+diff --git a/drivers/gpu/drm/sun4i/sun8i_ui_scaler.c b/drivers/gpu/drm/sun4i/sun8i_ui_scaler.c
+index d5faf1f3a364..c092f0f19cdd 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_ui_scaler.c
++++ b/drivers/gpu/drm/sun4i/sun8i_ui_scaler.c
+@@ -115,11 +115,12 @@ static u32 sun8i_ui_scaler_base(struct sun8i_layer *layer)
+ }
+ 
+ int sun8i_ui_scaler_init(struct sun8i_layer *layer, struct sun8i_rdma *rdma,
+-			 void __iomem *reg_base)
++			 void __iomem *reg_base, u32 reg_offset_base)
+ {
+ 	u32 base = sun8i_ui_scaler_base(layer);
+ 
+-	layer->scaler_rdma = sun8i_rdma_add_unit(rdma, reg_base + base, 0x240,
++	layer->scaler_rdma = sun8i_rdma_add_unit(rdma, reg_base + base,
++						 reg_offset_base + base, 0x240,
+ 						 sun8i_ui_scaler_regions);
+ 
+ 	return layer->scaler_rdma ? 0 : -ENOMEM;
+diff --git a/drivers/gpu/drm/sun4i/sun8i_ui_scaler.h b/drivers/gpu/drm/sun4i/sun8i_ui_scaler.h
+index 46da0ed4df94..35c75658bb89 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_ui_scaler.h
++++ b/drivers/gpu/drm/sun4i/sun8i_ui_scaler.h
+@@ -37,7 +37,7 @@
+ 
+ void sun8i_ui_scaler_enable(struct sun8i_layer *layer, bool enable);
+ int sun8i_ui_scaler_init(struct sun8i_layer *layer, struct sun8i_rdma *rdma,
+-			 void __iomem *reg_base);
++			 void __iomem *reg_base, u32 reg_offset_base);
+ void sun8i_ui_scaler_setup(struct sun8i_layer *layer,
+ 			   u32 src_w, u32 src_h, u32 dst_w, u32 dst_h,
+ 			   u32 hscale, u32 vscale, u32 hphase, u32 vphase);
+diff --git a/drivers/gpu/drm/sun4i/sun8i_vi_layer.c b/drivers/gpu/drm/sun4i/sun8i_vi_layer.c
+index 65f7ffb2d56a..0213c50016fe 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_vi_layer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_vi_layer.c
+@@ -440,23 +440,30 @@ struct sun8i_layer *sun8i_vi_layer_init_one(struct drm_device *drm,
+ 
+ 	ch_base = sun8i_channel_base(layer);
+ 	layer->layer_rdma = sun8i_rdma_add_unit(rdma, reg_base + ch_base,
++						(layer->cfg->de_type == SUN8I_MIXER_DE33 ?
++						 0x100000 : 0) + ch_base,
+ 						0x100, vi_regions);
+ 	if (!layer->layer_rdma)
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	if (layer->cfg->scaler_type[phy_index] != SUN8I_SCALER_NONE) {
+-		ret = sun8i_vi_scaler_init(layer, rdma, reg_base);
++		ret = sun8i_vi_scaler_init(layer, rdma, reg_base,
++					   layer->cfg->de_type == SUN8I_MIXER_DE33 ?
++					   0x100000 : 0);
+ 		if (ret)
+ 			return ERR_PTR(ret);
+ 	}
+ 
+-	ret = sun8i_csc_init(layer, rdma, reg_base);
++	ret = sun8i_csc_init(layer, rdma, reg_base,
++			     layer->cfg->de_type == SUN8I_MIXER_DE33 ?
++			     0x100000 : 0);
+ 	if (ret)
+ 		return ERR_PTR(ret);
+ 
+ 	if (layer->cfg->de2_fcc_alpha) {
+ 		layer->fcc_rdma = sun8i_rdma_add_unit(rdma, reg_base + SUN8I_MIXER_FCC,
+-						      0x94, fcc_regions);
++						      SUN8I_MIXER_FCC, 0x94,
++						      fcc_regions);
+ 		if (!layer->fcc_rdma)
+ 			return ERR_PTR(-ENOMEM);
+ 	}
+diff --git a/drivers/gpu/drm/sun4i/sun8i_vi_scaler.c b/drivers/gpu/drm/sun4i/sun8i_vi_scaler.c
+index fe38a9ea9456..130237aeee00 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_vi_scaler.c
++++ b/drivers/gpu/drm/sun4i/sun8i_vi_scaler.c
+@@ -868,11 +868,12 @@ static u32 sun8i_vi_scaler_base(struct sun8i_layer *layer)
+ }
+ 
+ int sun8i_vi_scaler_init(struct sun8i_layer *layer, struct sun8i_rdma *rdma,
+-			 void __iomem *reg_base)
++			 void __iomem *reg_base, u32 reg_offset_base)
+ {
+ 	u32 base = sun8i_vi_scaler_base(layer);
+ 
+-	layer->scaler_rdma = sun8i_rdma_add_unit(rdma, reg_base + base, 0x880,
++	layer->scaler_rdma = sun8i_rdma_add_unit(rdma, reg_base + base,
++						 reg_offset_base + base, 0x880,
+ 						 sun8i_vi_scaler_regions);
+ 
+ 	return layer->scaler_rdma ? 0 : -ENOMEM;
+diff --git a/drivers/gpu/drm/sun4i/sun8i_vi_scaler.h b/drivers/gpu/drm/sun4i/sun8i_vi_scaler.h
+index a73433546a66..28a9a0eb270a 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_vi_scaler.h
++++ b/drivers/gpu/drm/sun4i/sun8i_vi_scaler.h
+@@ -75,7 +75,7 @@
+ 
+ void sun8i_vi_scaler_enable(struct sun8i_layer *layer, bool enable);
+ int sun8i_vi_scaler_init(struct sun8i_layer *layer, struct sun8i_rdma *rdma,
+-			 void __iomem *reg_base);
++			 void __iomem *reg_base, u32 reg_offset_base);
+ void sun8i_vi_scaler_setup(struct sun8i_layer *layer,
+ 			   u32 src_w, u32 src_h, u32 dst_w, u32 dst_h,
+ 			   u32 hscale, u32 vscale, u32 hphase, u32 vphase,
+diff --git a/drivers/gpu/drm/sun4i/sunxi_engine.h b/drivers/gpu/drm/sun4i/sunxi_engine.h
+index 1711c274a41b..de4eb2f3810f 100644
+--- a/drivers/gpu/drm/sun4i/sunxi_engine.h
++++ b/drivers/gpu/drm/sun4i/sunxi_engine.h
+@@ -21,6 +21,18 @@ struct sunxi_engine;
+  * implement the proper behaviour.
+  */
+ struct sunxi_engine_ops {
++	/**
++	 * @sync:
++	 *
++	 * This callback synchronizes with any pending register update
++	 * mechanism of the engine, so another update source (like the
++	 * writeback register queue) can be triggered without racing
++	 * with it.
++	 *
++	 * This function is optional.
++	 */
++	void (*sync)(struct sunxi_engine *engine);
++
+ 	/**
+ 	 * @atomic_begin:
+ 	 *
+@@ -144,6 +156,19 @@ struct sunxi_engine {
+ 	struct list_head		list;
+ };
+ 
++/**
++ * sunxi_engine_commit() - commit all changes of the engine
++ * @engine:	pointer to the engine
++ * @crtc:	pointer to crtc the engine is associated with
++ * @state:	atomic state
++ */
++static inline void
++sunxi_engine_sync(struct sunxi_engine *engine)
++{
++	if (engine->ops && engine->ops->sync)
++		engine->ops->sync(engine);
++}
++
+ /**
+  * sunxi_engine_commit() - commit all changes of the engine
+  * @engine:	pointer to the engine
