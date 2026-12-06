@@ -33,8 +33,8 @@ function common_config_for_automated_patching() {
 	declare -g RELEASE="${RELEASE:-"noble"}" # or whatever, not relevant, just fool the configuration
 	declare -g BUILD_DESKTOP="no"            # config would ask for this otherwise, just fool the configuration
 
-	# initialize the config # @TODO: rpardini: switch this to prep_conf_main_minimal_ni()
-	prep_conf_main_build_single
+	# initialize the config, like the kernel/uboot artifacts do: non-interactive, and no aggregation (patching doesn't need it)
+	use_board="yes" prep_conf_main_minimal_ni < /dev/null # no stdin for this, so it bombs if tries to be interactive.
 }
 
 function cli_patch_kernel_run() {
@@ -52,9 +52,8 @@ function cli_patch_kernel_run() {
 	declare -a push_command=()
 	determine_git_push_details "${LINUXFAMILY}-${KERNEL_MAJOR_MINOR}" # fills in the above; parameter is the branch name
 
-	# Prepare the host and build kernel; without using standard build
-	prepare_host   # This handles its own logging sections, and is possibly interactive.
-	compile_kernel # This handles its own logging sections.
+	# Prepare the host (WORKDIR/TMPDIR, prepare_host, compilation vars...) and patch the kernel, like any other build
+	do_with_default_build compile_kernel # compile_kernel stops after patching, since PATCH_ONLY=yes
 
 	display_alert "Done patching kernel" "${BRANCH} - ${LINUXFAMILY} - ${KERNEL_MAJOR_MINOR}" "cachehit"
 
@@ -93,19 +92,8 @@ function cli_patch_uboot_run() {
 	declare -a push_command=()
 	determine_git_push_details "${BOARD}-${BRANCH}" # fills in the above; parameter is the branch name
 
-	# Prepare the host
-	prepare_host # This handles its own logging sections, and is possibly interactive.
-
-	# Prepare git...
-	declare uboot_git_revision="not_determined_yet"
-	LOG_SECTION="uboot_prepare_git" do_with_logging_unless_user_terminal uboot_prepare_git
-
-	# change dir to u-boot checkout, since patch_uboot_target expects to be run there
-	local ubootdir="${SRC}/cache/sources/${BOOTSOURCEDIR}"
-	cd "${ubootdir}" || exit_with_error "Could not cd to ${ubootdir}"
-
-	# do the patching
-	LOG_SECTION="patch_uboot_target" do_with_logging patch_uboot_target
+	# Prepare the host (WORKDIR/TMPDIR, prepare_host, compilation vars...) and patch u-boot, like any other build
+	do_with_default_build cli_patch_uboot_prepare_git_and_patch
 
 	display_alert "Done patching u-boot" "${BRANCH} - ${LINUXFAMILY} - ${BOOTSOURCE}#${BOOTBRANCH}" "cachehit"
 
@@ -117,6 +105,20 @@ function cli_patch_uboot_run() {
 		execute_git_push
 	fi
 
+}
+
+# u-boot has no single "compile until patched" function like compile_kernel; this is it, for do_with_default_build.
+function cli_patch_uboot_prepare_git_and_patch() {
+	# Prepare git...
+	declare uboot_git_revision="not_determined_yet"
+	LOG_SECTION="uboot_prepare_git" do_with_logging_unless_user_terminal uboot_prepare_git
+
+	# change dir to u-boot checkout, since patch_uboot_target expects to be run there
+	declare ubootdir="${SRC}/cache/sources/${BOOTSOURCEDIR}"
+	cd "${ubootdir}" || exit_with_error "Could not cd to ${ubootdir}"
+
+	# do the patching
+	LOG_SECTION="patch_uboot_target" do_with_logging patch_uboot_target
 }
 
 # Redact user:pass@ / token@ credentials from a git URL (or a command string
