@@ -84,8 +84,8 @@ function trap_handler_cleanup_logging() {
 	CURRENT_LOGFILE=""
 	unset CURRENT_LOGFILE
 
-	# Check if fd 13 is still open; close it and wait for tee to die. This is done again in discard_logs_tmp_dir()
-	check_and_close_fd_13
+	# Check if the log fd is still open; close it and wait for tee to die. This is done again in discard_logs_tmp_dir()
+	check_and_close_log_fd
 
 	# Export ANSI logs.
 	local target_file="${target_path}/log-${ARMBIAN_LOG_CLI_ID}-${ARMBIAN_BUILD_UUID}.log.ans"
