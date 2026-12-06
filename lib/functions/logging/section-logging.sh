@@ -59,18 +59,21 @@ function do_with_logging() {
 	# So whatever is being called, should prevent rogue stuff writing to stderr.
 	# this is mostly handled by redirecting stderr to stdout: 2>&1
 
-	# global var to store the pid of spawned logging process.
+	# global vars to store the pid of spawned logging process, and the file descriptor writing to it.
 	declare -g -i global_tee_pid=0
+	declare -g -i global_tee_fd=0
 
 	if [[ "${SHOW_LOG}" == "yes" ]]; then
 		local prefix_sed_contents
 		prefix_sed_contents="$(logging_echo_prefix_for_pv "tool")   $(echo -n -e "${tool_color}")" # spaces are significant
 		local prefix_sed_cmd="s/^/${prefix_sed_contents}/;"
 
-		# Create a 13rd file descriptor sending it to sed. https://unix.stackexchange.com/questions/174849/redirecting-stdout-to-terminal-and-file-without-using-a-pipe
+		# Create a file descriptor sending it to sed. https://unix.stackexchange.com/questions/174849/redirecting-stdout-to-terminal-and-file-without-using-a-pipe
+		# Let bash pick its number: a fixed one can be a descriptor where bash keeps the original of a redirected fd,
+		# eg, the stdin of a hook called with a heredoc; overwriting it makes every write to stdout in the section fail.
 		# Also terrible: don't hold a reference to cwd by changing to SRC always
-		# There's handling of this fd 13 in check_and_close_fd_13()
-		exec 13> >(
+		# There's handling of this fd in check_and_close_log_fd()
+		exec {global_tee_fd}> >(
 			cd "${SRC}" || exit 2
 			# First, log to file, then add prefix via sed for what goes to screen.
 			tee -a "${CURRENT_LOGFILE}" | sed -u -e "${prefix_sed_cmd}"
@@ -78,8 +81,9 @@ function do_with_logging() {
 		# get the pid of the spawned process, so we can kill it later.
 		global_tee_pid=$!
 
-		"$@" >&13
-		exec 13>&- # close the file descriptor, lest sed keeps running forever.
+		"$@" >&"${global_tee_fd}"
+		exec {global_tee_fd}>&- # close the file descriptor, lest sed keeps running forever.
+		global_tee_fd=0
 	else
 		# If not showing the log, just send stdout to logfile. stderr will flow to screen.
 		"$@" >> "${CURRENT_LOGFILE}"
