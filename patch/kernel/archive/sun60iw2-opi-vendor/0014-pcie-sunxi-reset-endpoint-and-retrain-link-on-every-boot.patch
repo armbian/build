@@ -1,0 +1,74 @@
+From: Djair Guilherme da Silva Junior <djair.jr@gmail.com>
+Subject: [PATCH] pci: sunxi: reset the endpoint and retrain the link on every boot
+
+When U-Boot boots from NVMe, or after repeated warm resets, the root port enumerated with no device behind it (no 0000:01:00.0, no nvme0).
+The driver only reset the endpoint and enabled the LTSSM when the link was down at init. Always run the cold-start sequence: assert PERST#,
+wait until the link drops, restart the LTSSM explicitly (is_link_up() can be stale), wait for the link and give the SSD time to answer.
+
+---
+--- a/bsp/drivers/pci/controller/allwinner/pcie-sunxi-rc.c
++++ b/bsp/drivers/pci/controller/allwinner/pcie-sunxi-rc.c
+@@ -693,6 +693,8 @@
+ 	return 0;
+ }
+ 
++static int sunxi_pcie_host_wait_for_link(struct sunxi_pcie_port *pp);
++
+ static void __sunxi_pcie_host_init(struct sunxi_pcie_port *pp)
+ {
+ 	struct sunxi_pcie *pci = to_sunxi_pcie_from_pp(pp);
+@@ -700,29 +702,37 @@
+ 	if (!IS_ERR(pci->pwr_gpio))
+ 		gpiod_set_value(pci->pwr_gpio, 1);
+ 
+-	if (!sunxi_pcie_host_is_link_up(pp)) {
+-		sunxi_pcie_plat_ltssm_disable(pci);
+-		if (!IS_ERR(pci->rst_gpio)) {
+-			gpiod_set_raw_value(pci->rst_gpio, 0);
+-			msleep(100);
+-			gpiod_set_raw_value(pci->rst_gpio, 1);
+-		}
++	/*
++	 * Cold-start sequence on every boot. U-Boot may have left the link up and the SSD in use (it reads the kernel from the NVMe),
++	 * and a wedged SSD stays unreachable until it is reset. is_link_up() can still read "up" right after the LTSSM is disabled and
++	 * PERST# is pulsed, so the link state must not decide anything here: reset the endpoint, wait until the link really drops,
++	 * restart the LTSSM explicitly, wait for the link and give the SSD time to answer configuration requests.
++	 */
++	sunxi_pcie_plat_ltssm_disable(pci);
++	if (!IS_ERR(pci->rst_gpio)) {
++		int i;
++
++		gpiod_set_raw_value(pci->rst_gpio, 0);
++		msleep(100);			/* Tpvperl */
++		for (i = 0; i < 50 && sunxi_pcie_host_is_link_up(pp); i++)
++			msleep(10);
++		if (sunxi_pcie_host_is_link_up(pp))
++			sunxi_warn(pci->dev, "link still reports up with PERST# asserted\n");
++		gpiod_set_raw_value(pci->rst_gpio, 1);
+ 	} else {
+ 		msleep(100);
+ 	}
+ 
+-
+ 	sunxi_pcie_host_setup_rc(pp);
+ 
+-	if (sunxi_pcie_host_is_link_up(pp)) {
+-		sunxi_info(pci->dev, "pcie is already link up\n");
+-
+-		sunxi_pcie_host_read_speed(pci);
+-	} else {
+-		sunxi_pcie_host_establish_link(pci);
+-
+-		sunxi_pcie_host_speed_change(pci, pci->link_gen);
+-	}
++	sunxi_pcie_plat_ltssm_enable(pci);
++	msleep(200);				/* let the training start before trusting the status bits */
++	if (sunxi_pcie_host_wait_for_link(pp)) {
++		sunxi_err(pci->dev, "link did not come up after the endpoint reset\n");
++		return;
++	}
++	msleep(300);				/* the SSD needs time before it answers configuration reads */
++	sunxi_pcie_host_speed_change(pci, pci->link_gen);
+ }
+ 
+ static bool sunxi_pcie_host_link_up_status(struct sunxi_pcie_port *pp)
