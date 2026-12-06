@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Niklas Hangeland <66720563+nhangeland@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 00:00:00 +0000
+Subject: pci: pcie_dw_rockchip: wait 100 ms after the PERST# release before
+ the first link check
+
+The driver checks the link at once after it releases PERST#. If the
+link is up at that moment, the scan of the bus starts without a wait.
+
+A device that had power with PERST# high before U-Boot started can
+ignore the PERST# pulse. Measured on an Orange Pi 5 (RK3588S) with a
+Maxio MAP1202 NVMe drive (1e4b:1202) after a cold power-on, with times
+from the PERST# release:
+
+- The link is in L0 while the driver holds PERST# low.
+- The first link check is true, and the driver returns.
+- The drive goes to Recovery at 0.14 ms. The link goes down at 50 ms
+  and is in L0 again at 52 ms.
+- The first configuration read starts at 0.24 ms. It returns
+  0xffffffff when the link goes down.
+
+U-Boot then finds no device, or it stalls in the iATU register write
+that follows the failed read. The board cannot boot from NVMe.
+
+PCIe r6.0, sec 6.6.1: "With a Downstream Port that does not support
+Link speeds greater than 5.0 GT/s, software must wait a minimum of
+100 ms following exit from a Conventional Reset before sending a
+Configuration Request to the device immediately below that Port."
+The root port of the Orange Pi 5 has a maximum speed of 5.0 GT/s.
+
+The same section gives a component that supports more than 5.0 GT/s a
+time of 100 ms after the end of the reset to enter the Detect state.
+The drive supports 8.0 GT/s and enters Detect at 50 ms, which is in
+that limit.
+
+Move the mdelay(100) in front of the link check. The first check then
+also comes 100 ms after the release.
+
+A link that trains after the release was found at the second check,
+100 ms after the release. That time does not change. The maximum wait
+stays at 2.5 s.
+
+For a port with a speed greater than 5.0 GT/s, the same section
+requires 100 ms after the completion of Link training. This patch does
+not add that wait.
+
+Tested on an Orange Pi 5 with the Maxio MAP1202 drive: the drive is
+found after a cold power-on and after a warm reset.
+
+Signed-off-by: Niklas Hangeland <66720563+nhangeland@users.noreply.github.com>
+---
+ drivers/pci/pcie_dw_rockchip.c | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/pci/pcie_dw_rockchip.c b/drivers/pci/pcie_dw_rockchip.c
+index 111111111111..222222222222 100644
+--- a/drivers/pci/pcie_dw_rockchip.c
++++ b/drivers/pci/pcie_dw_rockchip.c
+@@ -268,12 +268,19 @@ static int rk_pcie_link_up(struct rk_pcie *priv)
+ 	if (dm_gpio_is_valid(&priv->rst_gpio))
+ 		dm_gpio_set_value(&priv->rst_gpio, 1);
+
+-	/* Check if the link is up or not */
++	/*
++	 * PCIe r6.0, sec 6.6.1: with a Downstream Port that does not
++	 * support Link speeds greater than 5.0 GT/s, software must wait a
++	 * minimum of 100 ms following exit from a Conventional Reset before
++	 * it sends a Configuration Request. Thus wait before each check,
++	 * the first check included. A device can show a link at the moment
++	 * of the PERST# release and then reset that link.
++	 */
+ 	for (retries = 0; retries < 25; retries++) {
++		mdelay(100);
++
+ 		if (is_link_up(priv))
+ 			break;
+-
+-		mdelay(100);
+ 	}
+
+ 	if (retries >= 25) {
+--
+Armbian
+
