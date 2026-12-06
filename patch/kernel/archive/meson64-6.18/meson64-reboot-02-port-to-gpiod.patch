@@ -7,13 +7,14 @@ The driver stopped building on 7.x when <linux/of_gpio.h> was removed.
 Port it to the descriptor API and keep only the SD card power cycle on
 restart.
 
-The lines belong to the SD regulators: regulator-gpio requests the IO
+Where the SD regulators drive the lines, regulator-gpio requests the IO
 voltage switch exclusively, and the regulators configure the lines from
 their own DT flags. Wait for the regulators named by vqmmc-supply and
-vmmc-supply, then take the same lines from their GPIO controller. The
-DT properties keep their names without the -gpios suffix: from 7.4 on,
-gpiolib puts a shared proxy in front of a line that two *-gpios
-properties name, and the proxy refuses to drive a line that the
+vmmc-supply, then take those lines from their GPIO controller. Request
+a line that no regulator holds, so that its pad switches to GPIO
+function. The DT properties keep their names without the -gpios suffix:
+from 7.4 on, gpiolib puts a shared proxy in front of a line that two
+*-gpios properties name, and the proxy refuses to drive a line that the
 regulator has set up. On ODROID-HC4 with 7.4-rc5 the card kept its
 power over a reboot. A line that cannot be switched is reported with
 pr_emerg.
@@ -30,8 +31,8 @@ Assisted-by: LLM
 Signed-off-by: Igor Velkov <iav@iav.lv>
 ---
  drivers/power/reset/Kconfig          |   6 +-
- drivers/power/reset/meson64-reboot.c | 228 +++++++++++++--------------
- 2 files changed, 116 insertions(+), 118 deletions(-)
+ drivers/power/reset/meson64-reboot.c | 255 ++++++++++++++-------------
+ 2 files changed, 140 insertions(+), 121 deletions(-)
 
 diff --git a/drivers/power/reset/Kconfig b/drivers/power/reset/Kconfig
 index 111111111111..222222222222 100644
@@ -56,7 +57,7 @@ diff --git a/drivers/power/reset/meson64-reboot.c b/drivers/power/reset/meson64-
 index 111111111111..222222222222 100644
 --- a/drivers/power/reset/meson64-reboot.c
 +++ b/drivers/power/reset/meson64-reboot.c
-@@ -19,151 +19,154 @@
+@@ -19,151 +19,175 @@
  
  #include <linux/delay.h>
  #include <linux/err.h>
@@ -65,6 +66,7 @@ index 111111111111..222222222222 100644
 -#include <linux/io.h>
 +#include <linux/gpio/consumer.h>
 +#include <linux/gpio/driver.h>
++#include <linux/gpio/machine.h>
 +#include <linux/module.h>
  #include <linux/of.h>
  #include <linux/platform_device.h>
@@ -136,11 +138,11 @@ index 111111111111..222222222222 100644
 +static int meson64_card_reset(struct sys_off_data *data)
  {
 -	int ret = 0;
-+	struct meson64_reboot *mr = data->cb_data;
- 
+-
 -	if ((sd_vqsw == 0) && (sd_vmmc == 0))
 -		return;
--
++	struct meson64_reboot *mr = data->cb_data;
+ 
 -	if (sd_vqen == 0) {
 -		gpio_free(sd_vqsw);
 -		gpio_free(sd_vmmc);
@@ -222,57 +224,80 @@ index 111111111111..222222222222 100644
  }
  
 -static int meson64_restart_probe(struct platform_device *pdev)
++static void meson64_free_line(void *desc)
+ {
+-	struct device_node *of_node;
+-	u32 id;
+-
+-	if (!of_property_read_u32(pdev->dev.of_node, "sys_reset", &id)) {
+-		psci_function_id_restart = id;
+-		register_restart_handler(&meson64_restart_handler);
+-	}
++	gpiochip_free_own_desc(desc);
++}
+ 
+-	if (!of_property_read_u32(pdev->dev.of_node, "sys_poweroff", &id)) {
+-		psci_function_id_poweroff = id;
+-		pm_power_off = do_meson64_poweroff;
 +/*
 + * The properties lack the -gpios suffix, so gpiolib puts no shared proxy in
 + * front of the lines; the proxy refuses to drive a line the regulator set up.
 + */
 +static int meson64_get_line(struct device *dev, struct meson64_sd_line *line,
 +			    const char *name, bool optional)
- {
--	struct device_node *of_node;
--	u32 id;
++{
 +	struct of_phandle_args args;
 +	struct gpio_device *gdev;
 +	struct gpio_desc *desc;
++	struct gpio_chip *gc;
 +	int ret;
- 
--	if (!of_property_read_u32(pdev->dev.of_node, "sys_reset", &id)) {
--		psci_function_id_restart = id;
--		register_restart_handler(&meson64_restart_handler);
--	}
--
--	if (!of_property_read_u32(pdev->dev.of_node, "sys_poweroff", &id)) {
--		psci_function_id_poweroff = id;
--		pm_power_off = do_meson64_poweroff;
--	}
++
 +	line->name = name;
- 
--	of_node = pdev->dev.of_node;
++
 +	ret = of_parse_phandle_with_fixed_args(dev->of_node, name, 2, 0, &args);
 +	if (ret == -ENOENT && optional)
 +		return 0;
 +	if (ret)
 +		return dev_err_probe(dev, ret, "%s line\n", name);
- 
--	sd_vqsw = of_get_named_gpio(of_node, "sd-vqsw", 0);
--	if (!gpio_is_valid(sd_vqsw)) sd_vqsw = 0;
++
 +	gdev = gpio_device_find_by_fwnode(of_fwnode_handle(args.np));
 +	of_node_put(args.np);
 +	if (!gdev)
 +		return dev_err_probe(dev, -EPROBE_DEFER, "%s controller\n", name);
- 
--	sd_vmmc = of_get_named_gpio(of_node, "sd-vmmc", 0);
--	if (!gpio_is_valid(sd_vmmc)) sd_vmmc = 0;
++
 +	ret = devm_add_action_or_reset(dev, meson64_put_gpio_device, gdev);
 +	if (ret)
 +		return ret;
- 
--	sd_vqen = of_get_named_gpio(of_node, "sd-vqen", 0);
--	if (!gpio_is_valid(sd_vqen)) sd_vqen = 0;
-+	desc = gpio_device_get_desc(gdev, args.args[0]);
++
++	gc = gpio_device_get_chip(gdev);
++	if (!gc)
++		return dev_err_probe(dev, -ENODEV, "%s controller\n", name);
++
++	/* The request switches the pad to GPIO function */
++	desc = gpiochip_request_own_desc(gc, args.args[0], name,
++					 GPIO_LOOKUP_FLAGS_DEFAULT, GPIOD_ASIS);
++	if (!IS_ERR(desc)) {
++		ret = devm_add_action_or_reset(dev, meson64_free_line, desc);
++		if (ret)
++			return ret;
++	} else if (PTR_ERR(desc) == -EBUSY) {
++		/* The SD regulator holds the line and has set up its pad */
++		desc = gpio_device_get_desc(gdev, args.args[0]);
+ 	}
 +	if (IS_ERR(desc))
 +		return dev_err_probe(dev, PTR_ERR(desc), "%s line\n", name);
  
+-	of_node = pdev->dev.of_node;
+-
+-	sd_vqsw = of_get_named_gpio(of_node, "sd-vqsw", 0);
+-	if (!gpio_is_valid(sd_vqsw)) sd_vqsw = 0;
+-
+-	sd_vmmc = of_get_named_gpio(of_node, "sd-vmmc", 0);
+-	if (!gpio_is_valid(sd_vmmc)) sd_vmmc = 0;
+-
+-	sd_vqen = of_get_named_gpio(of_node, "sd-vqen", 0);
+-	if (!gpio_is_valid(sd_vqen)) sd_vqen = 0;
+-
 +	line->desc = desc;
  	return 0;
  }
@@ -318,7 +343,7 @@ index 111111111111..222222222222 100644
  static const struct of_device_id of_meson64_restart_match[] = {
  	{ .compatible = "meson64,reboot", },
  	{},
-@@ -174,13 +177,8 @@ static struct platform_driver meson64_restart_driver = {
+@@ -174,13 +198,8 @@ static struct platform_driver meson64_restart_driver = {
  	.probe = meson64_restart_probe,
  	.driver = {
  		.name = "meson64-restart",
