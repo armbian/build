@@ -28,7 +28,7 @@ function write_uboot_platform_mtd() {
 	sync
 }
 
-# Board files: NVMe recovery in the initramfs, HDMI re-enable after hotplug, quiet console after boot,
+# Board files: NVMe recovery in the initramfs, quiet console after boot,
 # readable console font. Source: packages/bsp/orangepi4pro/
 function post_family_tweaks__orangepi4pro() {
 	display_alert "Orange Pi 4 Pro board tweaks" "${BOARD}" "info"
@@ -39,13 +39,6 @@ function post_family_tweaks__orangepi4pro() {
 		sed -i 's/^MODULES=.*/MODULES=most/' "${SDCARD}/etc/initramfs-tools/initramfs.conf"
 	fi
 	run_host_command_logged install -D -m 0755 "${bsp}/a733-nvme-pcie-recover" "${SDCARD}/etc/initramfs-tools/scripts/local-top/a733-nvme-pcie-recover"
-
-	# HDMI: the TV drops HPD at boot and the vendor driver leaves the output off. DPMS off/on enables it again.
-	chroot_sdcard_apt_get_install libdrm-tests
-	run_host_command_logged install -D -m 0755 "${bsp}/a733-hdmi-reenable" "${SDCARD}/usr/local/sbin/a733-hdmi-reenable"
-	run_host_command_logged install -D -m 0644 "${bsp}/90-a733-hdmi-reenable.rules" "${SDCARD}/etc/udev/rules.d/90-a733-hdmi-reenable.rules"
-	run_host_command_logged install -D -m 0644 "${bsp}/a733-hdmi-reenable.service" "${SDCARD}/etc/systemd/system/a733-hdmi-reenable.service"
-	chroot_sdcard systemctl --no-reload enable a733-hdmi-reenable.service
 
 	# Only warnings and errors on the console after boot. Vendor drivers are noisy.
 	run_host_command_logged install -D -m 0644 "${bsp}/20-a733-console-loglevel.conf" "${SDCARD}/etc/sysctl.d/20-a733-console-loglevel.conf"
