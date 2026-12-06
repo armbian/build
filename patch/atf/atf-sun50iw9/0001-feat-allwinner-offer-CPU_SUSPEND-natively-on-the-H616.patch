@@ -1,4 +1,4 @@
-From f6fe7c81c40939ea91af2a21a590b540cb329ee9 Mon Sep 17 00:00:00 2001
+From 2d2363e806c5297c4cfe79d333d31d48ea03bffe Mon Sep 17 00:00:00 2001
 From: Arun Iyengar <aiyengar1990@gmail.com>
 Date: Mon, 2 Nov 2026 02:54:41 +0000
 Subject: [PATCH 1/2] feat(allwinner): offer CPU_SUSPEND natively on the H616
@@ -14,6 +14,12 @@ it to the block, and CPU_ON then sets the core's wake bit and sends it
 an SGI. All cores are set to AArch64 once at setup, so a power-cycled
 core 0 does not restart in the BROM.
 
+On the die variant without per-cluster registers the BSP BL31 uses
+neither CORE_CLOSE nor CPUIDLE_WAKE and powers cores down through other
+registers, so park only on the other variant. If a core still does not
+park, log it, keep the old CPU_ON and CPU_OFF and do not offer
+CPU_SUSPEND, instead of panicking (H618 boards panicked here).
+
 Backport of the version under upstream review to lts-v2.14.11.
 
 Link: https://review.trustedfirmware.org/c/TF-A/trusted-firmware-a/+/56325
@@ -21,16 +27,16 @@ Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
 ---
  plat/allwinner/common/allwinner-common.mk     |  11 +
  .../common/include/sunxi_cpucfg_ncat.h        |   3 +
- plat/allwinner/common/include/sunxi_private.h |   5 +
+ plat/allwinner/common/include/sunxi_private.h |  13 +
  plat/allwinner/common/plat_helpers.S          |  31 +++
- plat/allwinner/common/sunxi_cpu_ops.c         |  42 +++-
- plat/allwinner/common/sunxi_native_pm.c       | 194 +++++++++++++++++-
- plat/allwinner/common/sunxi_pm.c              |  50 +++--
+ plat/allwinner/common/sunxi_cpu_ops.c         |  42 ++-
+ plat/allwinner/common/sunxi_native_pm.c       | 241 +++++++++++++++++-
+ plat/allwinner/common/sunxi_pm.c              |  50 ++--
  plat/allwinner/common/sunxi_prepare_dtb.c     |   7 +-
  plat/allwinner/sun50i_h616/platform.mk        |   2 +
  .../allwinner/sun50i_h616/sunxi_idle_states.c |  20 ++
  plat/allwinner/sun50i_h616/sunxi_power.c      |   4 -
- 11 files changed, 340 insertions(+), 29 deletions(-)
+ 11 files changed, 395 insertions(+), 29 deletions(-)
 
 diff --git a/plat/allwinner/common/allwinner-common.mk b/plat/allwinner/common/allwinner-common.mk
 index bc91c47ee..3faa44af1 100644
@@ -69,7 +75,7 @@ index 22828c271..18a7654d5 100644
  #define SUNXI_CONFIG_DELAY_REG		(SUNXI_R_CPUCFG_BASE + 0x0144)
  
 diff --git a/plat/allwinner/common/include/sunxi_private.h b/plat/allwinner/common/include/sunxi_private.h
-index b9ca3f600..9695bdc40 100644
+index b9ca3f600..bf0ebebc5 100644
 --- a/plat/allwinner/common/include/sunxi_private.h
 +++ b/plat/allwinner/common/include/sunxi_private.h
 @@ -16,8 +16,12 @@ extern const struct psci_cpu_idle_state sunxi_idle_states[];
@@ -85,7 +91,22 @@ index b9ca3f600..9695bdc40 100644
  void sunxi_power_down(void);
  
  #if SUNXI_PSCI_USE_NATIVE
-@@ -41,6 +45,7 @@ static inline int sunxi_set_scpi_psci_ops(const plat_psci_ops_t **psci_ops)
+@@ -27,6 +31,14 @@ static inline void sunxi_set_native_psci_ops(const plat_psci_ops_t **psci_ops)
+ {
+ }
+ #endif
++#if SUNXI_NATIVE_CPU_SUSPEND
++bool sunxi_native_has_cpu_suspend(void);
++#else
++static inline bool sunxi_native_has_cpu_suspend(void)
++{
++	return false;
++}
++#endif
+ #if SUNXI_PSCI_USE_SCPI
+ bool sunxi_psci_is_scpi(void);
+ int sunxi_set_scpi_psci_ops(const plat_psci_ops_t **psci_ops);
+@@ -41,6 +53,7 @@ static inline int sunxi_set_scpi_psci_ops(const plat_psci_ops_t **psci_ops)
  }
  #endif
  int sunxi_validate_ns_entrypoint(uintptr_t ns_entrypoint);
@@ -210,7 +231,7 @@ index 30841e2ea..826b504a4 100644
  		sunxi_cpu_enable_power(cluster, core);
  
 diff --git a/plat/allwinner/common/sunxi_native_pm.c b/plat/allwinner/common/sunxi_native_pm.c
-index 28abd3c67..2269d55b8 100644
+index 28abd3c67..d25ba9bfd 100644
 --- a/plat/allwinner/common/sunxi_native_pm.c
 +++ b/plat/allwinner/common/sunxi_native_pm.c
 @@ -4,13 +4,18 @@
@@ -232,7 +253,7 @@ index 28abd3c67..2269d55b8 100644
  #include <sunxi_mmap.h>
  #include <sunxi_private.h>
  
-@@ -18,15 +23,66 @@
+@@ -18,8 +23,62 @@
  #define SUNXI_WDOG0_CFG_REG		(SUNXI_R_WDOG_BASE + 0x0014)
  #define SUNXI_WDOG0_MODE_REG		(SUNXI_R_WDOG_BASE + 0x0018)
  
@@ -261,6 +282,14 @@ index 28abd3c67..2269d55b8 100644
 +
 +/* CPU_OFF takes it with the data cache off; the idle path never does. */
 +static DEFINE_BAKERY_LOCK(sunxi_cpuidle_wake_lock);
++
++/* Set at setup if every secondary core was left to the CPUIDLE block. */
++static bool sunxi_cpuidle_parked;
++
++bool sunxi_native_has_cpu_suspend(void)
++{
++	return sunxi_cpuidle_parked;
++}
 +#endif
 +
 +/*
@@ -272,34 +301,39 @@ index 28abd3c67..2269d55b8 100644
  static int sunxi_pwr_domain_on(u_register_t mpidr)
  {
 +#if SUNXI_NATIVE_CPU_SUSPEND
-+	uint32_t bit = BIT_32(plat_core_pos_by_mpidr(mpidr));
++	if (sunxi_cpuidle_parked) {
++		uint32_t bit = BIT_32(plat_core_pos_by_mpidr(mpidr));
 +
-+	bakery_lock_get(&sunxi_cpuidle_wake_lock);
-+	mmio_setbits_32(SUNXI_CPUIDLE_WAKE_REG, bit);
-+	bakery_lock_release(&sunxi_cpuidle_wake_lock);
-+	mmio_write_32(SUNXI_GICD_BASE + GICD_SGIR,
-+		      GICV2_SGIR_VALUE(SGIR_TGT_SPECIFIC, bit, true,
-+				       SUNXI_CPU_ON_SGI));
-+#else
- 	sunxi_cpu_on(mpidr);
++		bakery_lock_get(&sunxi_cpuidle_wake_lock);
++		mmio_setbits_32(SUNXI_CPUIDLE_WAKE_REG, bit);
++		bakery_lock_release(&sunxi_cpuidle_wake_lock);
++		mmio_write_32(SUNXI_GICD_BASE + GICD_SGIR,
++			      GICV2_SGIR_VALUE(SGIR_TGT_SPECIFIC, bit, true,
++					       SUNXI_CPU_ON_SGI));
++		return PSCI_E_SUCCESS;
++	}
 +#endif
+ 	sunxi_cpu_on(mpidr);
  
  	return PSCI_E_SUCCESS;
- }
+@@ -27,6 +86,16 @@ static int sunxi_pwr_domain_on(u_register_t mpidr)
  
  static void sunxi_pwr_domain_off(const psci_power_state_t *target_state)
  {
 +#if SUNXI_NATIVE_CPU_SUSPEND
-+	bakery_lock_get(&sunxi_cpuidle_wake_lock);
-+	/* An offline core must stay off whatever interrupts target it. */
-+	mmio_clrbits_32(SUNXI_CPUIDLE_WAKE_REG, BIT_32(plat_my_core_pos()));
-+	bakery_lock_release(&sunxi_cpuidle_wake_lock);
++	if (sunxi_cpuidle_parked) {
++		bakery_lock_get(&sunxi_cpuidle_wake_lock);
++		/* An offline core must stay off whatever interrupts target it. */
++		mmio_clrbits_32(SUNXI_CPUIDLE_WAKE_REG,
++				BIT_32(plat_my_core_pos()));
++		bakery_lock_release(&sunxi_cpuidle_wake_lock);
++	}
 +#endif
 +
  	gicv2_cpuif_disable();
  
  	sunxi_cpu_power_off_self();
-@@ -34,10 +90,119 @@ static void sunxi_pwr_domain_off(const psci_power_state_t *target_state)
+@@ -34,10 +103,121 @@ static void sunxi_pwr_domain_off(const psci_power_state_t *target_state)
  
  static void sunxi_pwr_domain_on_finish(const psci_power_state_t *target_state)
  {
@@ -394,7 +428,7 @@ index 28abd3c67..2269d55b8 100644
 + * stub that hands it to the CPUIDLE block. The block powers it off and sets
 + * its power switch to 0xff.
 + */
-+static void sunxi_cpuidle_park_secondaries(void)
++static bool sunxi_cpuidle_park_secondaries(void)
 +{
 +	unsigned int self = plat_my_core_pos();
 +	unsigned int core;
@@ -410,30 +444,34 @@ index 28abd3c67..2269d55b8 100644
 +		for (us = 0U; mmio_read_32(SUNXI_CPU_POWER_CLAMP_REG(0, core)) != 0xffU; ++us) {
 +			if (us == 10000U) {
 +				ERROR("PSCI: core %u did not power down\n", core);
-+				panic();
++				return false;
 +			}
 +			udelay(1);
 +		}
 +	}
++
++	return true;
 +}
 +#endif /* SUNXI_NATIVE_CPU_SUSPEND */
 +
  static void sunxi_system_off(void)
  {
  	gicv2_cpuif_disable();
-@@ -45,6 +210,11 @@ static void sunxi_system_off(void)
+@@ -45,6 +225,13 @@ static void sunxi_system_off(void)
  	/* Attempt to power down the board (may not return) */
  	sunxi_power_down();
  
 +#if SUNXI_NATIVE_CPU_SUSPEND
 +	/* Nothing may wake a core again. */
-+	mmio_write_32(SUNXI_CPUIDLE_WAKE_REG, 0);
++	if (sunxi_cpuidle_parked) {
++		mmio_write_32(SUNXI_CPUIDLE_WAKE_REG, 0);
++	}
 +#endif
 +
  	/* Turn off all CPUs */
  	sunxi_cpu_power_off_others();
  	sunxi_cpu_power_off_self();
-@@ -69,6 +239,12 @@ static const plat_psci_ops_t sunxi_native_psci_ops = {
+@@ -69,12 +256,62 @@ static const plat_psci_ops_t sunxi_native_psci_ops = {
  	.pwr_domain_on			= sunxi_pwr_domain_on,
  	.pwr_domain_off			= sunxi_pwr_domain_off,
  	.pwr_domain_on_finish		= sunxi_pwr_domain_on_finish,
@@ -446,8 +484,20 @@ index 28abd3c67..2269d55b8 100644
  	.system_off			= sunxi_system_off,
  	.system_reset			= sunxi_system_reset,
  	.validate_ns_entrypoint		= sunxi_validate_ns_entrypoint,
-@@ -76,5 +252,19 @@ static const plat_psci_ops_t sunxi_native_psci_ops = {
+ };
  
++#if SUNXI_NATIVE_CPU_SUSPEND
++/* The cores are not parked: the ops of a build without CPU_SUSPEND. */
++static const plat_psci_ops_t sunxi_native_psci_ops_nopark = {
++	.pwr_domain_on			= sunxi_pwr_domain_on,
++	.pwr_domain_off			= sunxi_pwr_domain_off,
++	.pwr_domain_on_finish		= sunxi_pwr_domain_on_finish,
++	.system_off			= sunxi_system_off,
++	.system_reset			= sunxi_system_reset,
++	.validate_ns_entrypoint		= sunxi_validate_ns_entrypoint,
++};
++#endif
++
  void sunxi_set_native_psci_ops(const plat_psci_ops_t **psci_ops)
  {
 +	/*
@@ -460,14 +510,32 @@ index 28abd3c67..2269d55b8 100644
 +	sunxi_cpuidle_enable();
 +
 +#if SUNXI_NATIVE_CPU_SUSPEND
-+	mmio_write_32(SUNXI_CPUIDLE_WAKE_REG, BIT_32(plat_my_core_pos()));
-+	sunxi_cpuidle_park_secondaries();
++	/*
++	 * On the die variant without per-cluster registers the BSP BL31 uses
++	 * neither CORE_CLOSE nor CPUIDLE_WAKE, so CPU_ON keeps using
++	 * sunxi_cpu_on() there.
++	 */
++	if (sunxi_cpucfg_has_per_cluster_regs()) {
++		mmio_write_32(SUNXI_CPUIDLE_WAKE_REG, BIT_32(plat_my_core_pos()));
++		sunxi_cpuidle_parked = sunxi_cpuidle_park_secondaries();
++		/* CPU_OFF reads it with the data cache off. */
++		flush_dcache_range((uintptr_t)&sunxi_cpuidle_parked,
++				   sizeof(sunxi_cpuidle_parked));
++		if (!sunxi_cpuidle_parked) {
++			mmio_write_32(SUNXI_CPUIDLE_WAKE_REG, 0);
++		}
++	}
++
++	if (!sunxi_cpuidle_parked) {
++		*psci_ops = &sunxi_native_psci_ops_nopark;
++		return;
++	}
 +#endif
 +
  	*psci_ops = &sunxi_native_psci_ops;
  }
 diff --git a/plat/allwinner/common/sunxi_pm.c b/plat/allwinner/common/sunxi_pm.c
-index ebc406b91..a601cf5d7 100644
+index ebc406b91..b3b6c5697 100644
 --- a/plat/allwinner/common/sunxi_pm.c
 +++ b/plat/allwinner/common/sunxi_pm.c
 @@ -30,6 +30,15 @@ bool sunxi_psci_is_scpi(void)
@@ -480,13 +548,13 @@ index ebc406b91..a601cf5d7 100644
 + */
 +bool sunxi_psci_has_cpu_suspend(void)
 +{
-+	return psci_is_scpi || (SUNXI_NATIVE_CPU_SUSPEND != 0);
++	return psci_is_scpi || sunxi_native_has_cpu_suspend();
 +}
 +
  int sunxi_validate_ns_entrypoint(uintptr_t ns_entrypoint)
  {
  	/* The non-secure entry point must be in DRAM */
-@@ -40,33 +49,42 @@ int sunxi_validate_ns_entrypoint(uintptr_t ns_entrypoint)
+@@ -40,32 +49,41 @@ int sunxi_validate_ns_entrypoint(uintptr_t ns_entrypoint)
  	return PSCI_E_SUCCESS;
  }
  
@@ -530,21 +598,20 @@ index ebc406b91..a601cf5d7 100644
  		psci_is_scpi = true;
  	} else {
 -		INFO("PSCI: Suspend is unavailable\n");
-+		if (SUNXI_NATIVE_CPU_SUSPEND != 0) {
+ 		sunxi_set_native_psci_ops(psci_ops);
++		if (sunxi_native_has_cpu_suspend()) {
 +			INFO("PSCI: CPU suspend is available natively\n");
 +		} else {
 +			INFO("PSCI: Suspend is unavailable\n");
 +		}
- 		sunxi_set_native_psci_ops(psci_ops);
- 	}
- 
++	}
++
 +	/* After the native ops setup, which may have used other entry points. */
 +	for (unsigned int cpu = 0; cpu < PLATFORM_CORE_COUNT; ++cpu) {
 +		sunxi_set_entrypoint(cpu, sec_entrypoint);
-+	}
-+
+ 	}
+ 
  	return 0;
- }
 diff --git a/plat/allwinner/common/sunxi_prepare_dtb.c b/plat/allwinner/common/sunxi_prepare_dtb.c
 index 0f689744a..7072d51d3 100644
 --- a/plat/allwinner/common/sunxi_prepare_dtb.c
