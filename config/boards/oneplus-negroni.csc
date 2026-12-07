@@ -41,6 +41,7 @@ function post_family_tweaks_bsp__oneplus-negroni_boot() {
 	# ABL concatenates the initramfs directly after its legacy LZ4 vendor ramdisk.
 	install -Dm644 "${src}/initramfs-compress.conf" "${destination}/etc/initramfs-tools/conf.d/negroni-compress"
 	# Grow ext4 inside userdata; never touch the vendor partition table.
+	install -Dm755 "${src}/resize-rootfs" "${destination}/usr/lib/negroni/resize-rootfs"
 	install -Dm644 "${src}/resize-filesystem.conf" \
 		"${destination}/usr/lib/systemd/system/armbian-resize-filesystem.service.d/10-negroni-ufs.conf"
 }
@@ -50,6 +51,11 @@ function post_family_tweaks_bsp__oneplus-negroni_usb_gadget() {
 
 	install -Dm755 "${src}/usb-gadget" "${destination}/usr/lib/negroni/usb-gadget"
 	install -Dm644 "${src}/negroni-usb-gadget.service" "${destination}/usr/lib/systemd/system/negroni-usb-gadget.service"
+}
+
+# As armbian-firstrun-gui does on UEFI images: the root filesystem grows after the first login.
+function post_family_tweaks__oneplus-negroni_defer_resize() {
+	touch "${SDCARD}/root/.defer_rootfs_resize"
 }
 
 function post_family_tweaks__oneplus-negroni_userspace() {
