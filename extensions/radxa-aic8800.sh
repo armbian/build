@@ -1,4 +1,4 @@
-# @description Installs the AIC8800 WiFi DKMS driver and firmware for Radxa boards. Downloads the `aic8800-<type>-dkms` and firmware debs (`pcie`/`sdio`/`usb` per `AIC8800_TYPE`) from the latest `radxa-pkg/aic8800` release, or the one set in `AIC8800_VERSION`, and builds the module in the chroot. Forces `INSTALL_HEADERS=yes` and needs working kernel headers. With `AIC8800_SDIO_BT=yes` it also installs the UART Bluetooth service, and `AIC8800_MODPROBE_OPTIONS` goes to /etc/modprobe.d/aic8800.conf.
+# @description Installs the AIC8800 WiFi DKMS driver and firmware for Radxa boards. Downloads the `aic8800-<type>-dkms` and firmware debs (`pcie`/`sdio`/`usb` per `AIC8800_TYPE`) from the latest `radxa-pkg/aic8800` release, or the one set in `AIC8800_VERSION`, and builds the module in the chroot. Forces `INSTALL_HEADERS=yes` and needs working kernel headers. With `AIC8800_SDIO_BT=yes` it also installs the UART Bluetooth service on `AIC8800_BT_UART` (default `/dev/ttyS1`), and `AIC8800_MODPROBE_OPTIONS` goes to /etc/modprobe.d/aic8800.conf.
 
 function extension_finish_config__install_kernel_headers_for_aic8800_dkms() {
 
@@ -85,6 +85,11 @@ function post_family_tweaks_bsp__aic8800_config() {
 	printf '%s\n' hidp rfcomm bnep aic8800_btlpm_sdio > "${destination}/etc/modules-load.d/aic8800-btlpm.conf"
 	run_host_command_logged install -D -m 0755 "${SRC}/packages/bsp/aic8800/aic-bluetooth" "${destination}/usr/bin/aic-bluetooth"
 	run_host_command_logged install -D -m 0644 "${SRC}/packages/bsp/aic8800/aic-bluetooth.service" "${destination}/usr/lib/systemd/system/aic-bluetooth.service"
+	if [[ -n "${AIC8800_BT_UART:-}" ]]; then
+		[[ "${AIC8800_BT_UART}" =~ ^/dev/[A-Za-z0-9._-]+$ ]] ||
+			exit_with_error "AIC8800_BT_UART must be a device under /dev, got '${AIC8800_BT_UART}'"
+		sed -i "s|/dev/ttyS1|${AIC8800_BT_UART}|g" "${destination}/usr/bin/aic-bluetooth"
+	fi
 }
 
 function post_family_tweaks__aic8800_enable_bluetooth_service() {
