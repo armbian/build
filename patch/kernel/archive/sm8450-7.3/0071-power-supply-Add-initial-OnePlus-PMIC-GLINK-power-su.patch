@@ -1,0 +1,2452 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nazar Kompanets <xlie7669@gmail.com>
+Date: Fri, 25 Sep 2026 21:19:11 +0300
+Subject: power: supply: Add initial OnePlus PMIC GLINK power supply
+
+This driver is needed for OnePlus devices to get works power supply. This driver will provide fast charging (SuperVOOC), OTG, OPLUS gaugue and maybe temperature control
+---
+ drivers/power/supply/Kconfig         |    8 +
+ drivers/power/supply/Makefile        |    1 +
+ drivers/power/supply/oplus_battmgr.c | 1148 ++++++++++
+ drivers/power/supply/oplus_battmgr.h |  701 ++++++
+ drivers/power/supply/qcom_battmgr.c  |  222 +-
+ drivers/power/supply/qcom_battmgr.h  |  232 ++
+ 6 files changed, 2100 insertions(+), 212 deletions(-)
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 111111111111..222222222222 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -217,6 +217,14 @@ config BATTERY_QCOM_BATTMGR
+ 	  which is used on modern Qualcomm platforms to provide battery and
+ 	  power supply information.
+ 
++config BATTERY_OPLUS_BATTMGR
++	tristate "OnePlus PMIC GLINK battery manager support"
++	depends on BATTERY_QCOM_BATTMGR
++	help
++	  Say Y here to enable the OnePlus PMIC GLINK power supply driver,
++	  which is used on modern OnePlus platforms to provide Fast Charging (SuperVOOC or Power Delivery), OTG, battery and
++	  power supply information.
++
+ config BATTERY_OLPC
+ 	tristate "One Laptop Per Child battery"
+ 	depends on OLPC_EC
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 111111111111..222222222222 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -38,6 +38,7 @@ obj-$(CONFIG_BATTERY_LEGO_EV3)	+= lego_ev3_battery.o
+ obj-$(CONFIG_BATTERY_LENOVO_YOGA_C630) += lenovo_yoga_c630_battery.o
+ obj-$(CONFIG_BATTERY_PMU)	+= pmu_battery.o
+ obj-$(CONFIG_BATTERY_QCOM_BATTMGR)	+= qcom_battmgr.o
++obj-$(CONFIG_BATTERY_OPLUS_BATTMGR)	+= oplus_battmgr.o
+ obj-$(CONFIG_BATTERY_OLPC)	+= olpc_battery.o
+ obj-$(CONFIG_BATTERY_SAMSUNG_SDI)	+= samsung-sdi-battery.o
+ obj-$(CONFIG_BATTERY_S2MU005)	+= s2mu005-battery.o
+diff --git a/drivers/power/supply/oplus_battmgr.c b/drivers/power/supply/oplus_battmgr.c
+new file mode 100644
+index 000000000000..111111111111
+--- /dev/null
++++ b/drivers/power/supply/oplus_battmgr.c
+@@ -0,0 +1,1148 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (c) 2026, Nazar Kompanets <xlie7669@gmail.com>
++ */
++
++#include <linux/auxiliary_bus.h>
++#include <linux/devm-helpers.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/nvmem-consumer.h>
++#include <linux/of_device.h>
++#include <linux/property.h>
++#include <linux/math.h>
++#include <linux/units.h>
++
++#include "qcom_battmgr.h"
++#include "oplus_battmgr.h"
++
++static int __battery_psy_set_charge_current(struct qcom_battmgr *battmgr,
++					u32 fcc_ua)
++{
++	struct battery_chg_dev *bcdev = battmgr->bcdev;
++	int ret;
++
++	if (bcdev->restrict_chg_en) {
++		fcc_ua = min_t(u32, fcc_ua, bcdev->restrict_fcc_ua);
++		fcc_ua = min_t(u32, fcc_ua, bcdev->thermal_fcc_ua);
++	}
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request_property(battmgr, BC_BATTERY_STATUS_SET, BATT_CHG_CTRL_LIM, fcc_ua);
++	mutex_unlock(&battmgr->lock);
++
++	if (ret < 0)
++		chg_err("Failed to set FCC %u, ret=%d\n", fcc_ua, ret);
++	else
++		pr_debug("Set FCC to %u uA\n", fcc_ua);
++
++	return ret;
++}
++
++static int battery_psy_set_charge_current(struct qcom_battmgr *battmgr,
++					int val)
++{
++	struct battery_chg_dev *bcdev = battmgr->bcdev;
++	u32 fcc_ua, prev_fcc_ua;
++	int ret;
++
++	if (!bcdev->num_thermal_levels)
++		return 0;
++
++	if (bcdev->num_thermal_levels < 0) {
++		chg_err("Incorrect num_thermal_levels\n");
++		return -EINVAL;
++	}
++
++	if (val < 0 || val > bcdev->num_thermal_levels)
++		return -EINVAL;
++
++	fcc_ua = bcdev->thermal_levels[val];
++	prev_fcc_ua = bcdev->thermal_fcc_ua;
++	bcdev->thermal_fcc_ua = fcc_ua;
++
++	ret = __battery_psy_set_charge_current(battmgr, fcc_ua);
++	if (!ret)
++		bcdev->curr_thermal_level = val;
++	else
++		bcdev->thermal_fcc_ua = prev_fcc_ua;
++
++	return ret;
++}
++
++static const u8 bat_prop_map[] = {
++	[POWER_SUPPLY_PROP_STATUS] = BATT_STATUS,
++	[POWER_SUPPLY_PROP_HEALTH] = BATT_HEALTH,
++	[POWER_SUPPLY_PROP_PRESENT] = BATT_PRESENT,
++	[POWER_SUPPLY_PROP_CHARGE_TYPE] = BATT_CHG_TYPE,
++	[POWER_SUPPLY_PROP_CAPACITY] = BATT_CAPACITY,
++	[POWER_SUPPLY_PROP_VOLTAGE_OCV] = BATT_VOLT_OCV,
++	[POWER_SUPPLY_PROP_VOLTAGE_NOW] = BATT_VOLT_NOW,
++	[POWER_SUPPLY_PROP_VOLTAGE_MAX] = BATT_VOLT_MAX,
++	[POWER_SUPPLY_PROP_CURRENT_NOW] = BATT_CURR_NOW,
++	[POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT] = BATT_CHG_CTRL_LIM,
++	[POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX] = BATT_CHG_CTRL_LIM_MAX,
++	[POWER_SUPPLY_PROP_TEMP] = BATT_TEMP,
++	[POWER_SUPPLY_PROP_TECHNOLOGY] = BATT_TECHNOLOGY,
++	[POWER_SUPPLY_PROP_CHARGE_COUNTER] =  BATT_CHG_COUNTER,
++	[POWER_SUPPLY_PROP_CYCLE_COUNT] = BATT_CYCLE_COUNT,
++	[POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN] =  BATT_CHG_FULL_DESIGN,
++	[POWER_SUPPLY_PROP_CHARGE_FULL] = BATT_CHG_FULL,
++	[POWER_SUPPLY_PROP_MODEL_NAME] = BATT_MODEL_NAME,
++	[POWER_SUPPLY_PROP_TIME_TO_FULL_AVG] = BATT_TTF_AVG,
++	[POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG] = BATT_TTE_AVG,
++	[POWER_SUPPLY_PROP_POWER_NOW] = BATT_POWER_NOW,
++	[POWER_SUPPLY_PROP_POWER_AVG] = BATT_POWER_AVG,
++};
++
++static int bat_update(struct qcom_battmgr *battmgr,
++					  enum power_supply_property psp)
++{
++	unsigned int prop;
++	int ret;
++
++	if (psp >= ARRAY_SIZE(bat_prop_map))
++		return -EINVAL;
++
++	prop = bat_prop_map[psp];
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request_property(battmgr, BC_BATTERY_STATUS_GET, prop, 0);
++	mutex_unlock(&battmgr->lock);
++
++	return ret;
++}
++
++static int battery_get_property(struct power_supply *psy,
++					 enum power_supply_property psp,
++					 union power_supply_propval *val)
++{
++	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
++	enum qcom_battmgr_unit unit = battmgr->unit;
++	int ret;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++
++	ret = bat_update(battmgr, psp);
++	if (ret < 0)
++		return ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		val->intval = battmgr->status.status;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_TYPE:
++		val->intval = battmgr->info.charge_type;
++		break;
++	case POWER_SUPPLY_PROP_HEALTH:
++		val->intval = battmgr->status.health;
++		break;
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval = battmgr->info.present;
++		break;
++	case POWER_SUPPLY_PROP_TECHNOLOGY:
++		val->intval = battmgr->info.technology;
++		break;
++	case POWER_SUPPLY_PROP_CYCLE_COUNT:
++		val->intval = battmgr->info.cycle_count;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
++		val->intval = battmgr->info.voltage_max_design;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
++		val->intval = battmgr->info.voltage_max;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		val->intval = battmgr->status.voltage_now;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
++		val->intval = battmgr->status.voltage_ocv;
++		break;
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		val->intval = battmgr->status.current_now;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
++		val->intval = battmgr->bcdev->curr_thermal_level;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX:
++		val->intval = battmgr->bcdev->num_thermal_levels;
++		break;
++	case POWER_SUPPLY_PROP_POWER_NOW:
++		val->intval = battmgr->status.power_now;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++		if (unit != QCOM_BATTMGR_UNIT_mAh)
++			return -ENODATA;
++		val->intval = battmgr->info.design_capacity;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++		if (unit != QCOM_BATTMGR_UNIT_mAh)
++			return -ENODATA;
++		val->intval = battmgr->info.last_full_capacity;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_EMPTY:
++		if (unit != QCOM_BATTMGR_UNIT_mAh)
++			return -ENODATA;
++		val->intval = battmgr->info.capacity_low;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
++		if (unit != QCOM_BATTMGR_UNIT_mAh)
++			return -ENODATA;
++		val->intval = battmgr->status.capacity;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
++		val->intval = battmgr->info.charge_count;
++		break;
++	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
++		if (unit != QCOM_BATTMGR_UNIT_mWh)
++			return -ENODATA;
++		val->intval = battmgr->info.design_capacity;
++		break;
++	case POWER_SUPPLY_PROP_ENERGY_FULL:
++		if (unit != QCOM_BATTMGR_UNIT_mWh)
++			return -ENODATA;
++		val->intval = battmgr->info.last_full_capacity;
++		break;
++	case POWER_SUPPLY_PROP_ENERGY_EMPTY:
++		if (unit != QCOM_BATTMGR_UNIT_mWh)
++			return -ENODATA;
++		val->intval = battmgr->info.capacity_low;
++		break;
++	case POWER_SUPPLY_PROP_ENERGY_NOW:
++		if (unit != QCOM_BATTMGR_UNIT_mWh)
++			return -ENODATA;
++		val->intval = battmgr->status.capacity;
++		break;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		if (battmgr->status.percent == (unsigned int)-1)
++			return -ENODATA;
++		val->intval = battmgr->status.percent;
++		break;
++	case POWER_SUPPLY_PROP_TEMP:
++		val->intval = DIV_ROUND_CLOSEST((int)battmgr->status.temperature, 10);
++		break;
++	case POWER_SUPPLY_PROP_INTERNAL_RESISTANCE:
++		val->intval = battmgr->status.resistance;
++		break;
++	case POWER_SUPPLY_PROP_STATE_OF_HEALTH:
++		val->intval = battmgr->status.soh_percent;
++		break;
++	case POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG:
++		val->intval = battmgr->status.discharge_time;
++		break;
++	case POWER_SUPPLY_PROP_TIME_TO_FULL_AVG:
++		val->intval = battmgr->status.charge_time;
++		break;;
++	case POWER_SUPPLY_PROP_MANUFACTURE_YEAR:
++		val->intval = battmgr->info.year;
++		break;
++	case POWER_SUPPLY_PROP_MANUFACTURE_MONTH:
++		val->intval = battmgr->info.month;
++		break;
++	case POWER_SUPPLY_PROP_MANUFACTURE_DAY:
++		val->intval = battmgr->info.day;
++		break;
++	case POWER_SUPPLY_PROP_MODEL_NAME:
++		val->strval = battmgr->info.model_number;
++		break;
++	case POWER_SUPPLY_PROP_MANUFACTURER:
++		val->strval = battmgr->info.oem_info;
++		break;
++	case POWER_SUPPLY_PROP_SERIAL_NUMBER:
++		val->strval = battmgr->info.serial_number;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int battery_set_prop(struct power_supply *psy,
++		enum power_supply_property psp,
++		const union power_supply_propval *pval)
++{
++	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
++		return battery_psy_set_charge_current(battmgr, pval->intval);
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int battery_prop_is_writeable(struct power_supply *psy,
++		enum power_supply_property prop)
++{
++	switch (prop) {
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
++		return 1;
++	default:
++		break;
++	}
++
++	return 0;
++}
++
++static enum power_supply_property battery_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_CHARGE_TYPE,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_VOLTAGE_OCV,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_VOLTAGE_MAX,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX,
++	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_CHARGE_COUNTER,
++	POWER_SUPPLY_PROP_CYCLE_COUNT,
++	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++	POWER_SUPPLY_PROP_CHARGE_FULL,
++	POWER_SUPPLY_PROP_MODEL_NAME,
++	POWER_SUPPLY_PROP_TIME_TO_FULL_AVG,
++	POWER_SUPPLY_PROP_TIME_TO_FULL_NOW,
++	POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG,
++	POWER_SUPPLY_PROP_POWER_NOW,
++	POWER_SUPPLY_PROP_POWER_AVG,
++	POWER_SUPPLY_PROP_CHARGE_NOW,
++	POWER_SUPPLY_PROP_VOLTAGE_MIN,
++	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
++};
++
++static const struct power_supply_desc battery_psy_desc = {
++	.name = "battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = battery_props,
++	.num_properties = ARRAY_SIZE(battery_props),
++	.get_property = battery_get_property,
++	.set_property		= battery_set_prop,
++	.property_is_writeable	= battery_prop_is_writeable,
++};
++
++static const u8 usb_prop_map[USB_PROP_MAX] = {
++	[POWER_SUPPLY_PROP_ONLINE] = USB_ONLINE,
++	[POWER_SUPPLY_PROP_VOLTAGE_NOW] = USB_VOLT_NOW,
++	[POWER_SUPPLY_PROP_VOLTAGE_MAX] = USB_VOLT_MAX,
++	[POWER_SUPPLY_PROP_CURRENT_NOW] = USB_CURR_NOW,
++	[POWER_SUPPLY_PROP_CURRENT_MAX] = USB_CURR_MAX,
++	[POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT] = USB_INPUT_CURR_LIMIT,
++	[POWER_SUPPLY_PROP_USB_TYPE] = USB_ADAP_TYPE,
++	[POWER_SUPPLY_PROP_TEMP] = USB_TEMP,
++};
++
++static const u8 sm8450_wls_prop_map[] = {
++	[POWER_SUPPLY_PROP_ONLINE] = WLS_ONLINE,
++	[POWER_SUPPLY_PROP_VOLTAGE_NOW] = WLS_VOLT_NOW,
++	[POWER_SUPPLY_PROP_VOLTAGE_MAX] = WLS_VOLT_MAX,
++	[POWER_SUPPLY_PROP_CURRENT_NOW] = WLS_CURR_NOW,
++	[POWER_SUPPLY_PROP_CURRENT_MAX] = WLS_CURR_MAX,
++};
++
++static const u8 adsp_wls_prop_map[] = {
++	[POWER_SUPPLY_PROP_ONLINE] = WLS_ONLINE,
++	[POWER_SUPPLY_PROP_VOLTAGE_NOW] = WLS_VOLT_NOW,
++	[POWER_SUPPLY_PROP_VOLTAGE_MAX] = WLS_VOLT_MAX,
++	[POWER_SUPPLY_PROP_CURRENT_NOW] = WLS_CURR_NOW,
++	[POWER_SUPPLY_PROP_CURRENT_MAX] = WLS_CURR_MAX,
++	[POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT] = WLS_INPUT_CURR_LIMIT,
++	[POWER_SUPPLY_PROP_TEMP] = WLS_CONN_TEMP,
++};
++
++
++static int oplus_battmgr_usb_update(struct qcom_battmgr *battmgr,
++					  enum power_supply_property psp)
++{
++	unsigned int prop;
++	int ret;
++
++	if (psp >= ARRAY_SIZE(usb_prop_map))
++		return -EINVAL;
++
++	prop = usb_prop_map[psp];
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request_property(battmgr, BC_BATTERY_STATUS_GET, prop, 0);
++	mutex_unlock(&battmgr->lock);
++
++	return ret;
++}
++
++static int usb_get_property(struct power_supply *psy,
++					 enum power_supply_property psp,
++					 union power_supply_propval *val)
++{
++	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
++	int ret;
++
++	if (battmgr->bcdev->variant == OPLUS_BATTMGR_SM8750)
++		return 0;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++
++	ret = oplus_battmgr_usb_update(battmgr, psp);
++	if (ret)
++		return ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		val->intval = battmgr->usb.online;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		val->intval = battmgr->usb.voltage_now;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
++		val->intval = battmgr->usb.voltage_max;
++		break;
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		val->intval = battmgr->usb.current_now;
++		break;
++	case POWER_SUPPLY_PROP_CURRENT_MAX:
++		val->intval = battmgr->usb.current_max;
++		break;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		val->intval = battmgr->usb.current_limit;
++		break;
++	case POWER_SUPPLY_PROP_USB_TYPE:
++		val->intval = battmgr->usb.usb_type;
++		break;
++	case POWER_SUPPLY_PROP_TEMP:
++		val->intval = DIV_ROUND_CLOSEST((int)battmgr->usb.temp, 10);
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static const enum power_supply_property usb_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_VOLTAGE_MAX,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_CURRENT_MAX,
++	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++	POWER_SUPPLY_PROP_USB_TYPE,
++	POWER_SUPPLY_PROP_TEMP,
++};
++
++static const struct power_supply_desc usb_psy_desc = {
++	.name = "oplus-battmgr-usb",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.properties = usb_props,
++	.num_properties = ARRAY_SIZE(usb_props),
++	.get_property = usb_get_property,
++	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
++		     BIT(POWER_SUPPLY_USB_TYPE_SDP)     |
++		     BIT(POWER_SUPPLY_USB_TYPE_DCP)     |
++		     BIT(POWER_SUPPLY_USB_TYPE_CDP)     |
++		     BIT(POWER_SUPPLY_USB_TYPE_ACA)     |
++		     BIT(POWER_SUPPLY_USB_TYPE_C)       |
++		     BIT(POWER_SUPPLY_USB_TYPE_PD)      |
++		     BIT(POWER_SUPPLY_USB_TYPE_PD_DRP)  |
++		     BIT(POWER_SUPPLY_USB_TYPE_PD_PPS)  |
++		     BIT(POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID),
++};
++
++static int oplus_battmgr_wls_sm8450_update(struct qcom_battmgr *battmgr,
++					  enum power_supply_property psp)
++{
++	unsigned int prop;
++	int ret;
++
++
++	if (psp >= ARRAY_SIZE(sm8450_wls_prop_map))
++		return -EINVAL;
++
++	prop = sm8450_wls_prop_map[psp];
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request_property(battmgr, BC_WLS_STATUS_GET, prop, 0);
++	mutex_unlock(&battmgr->lock);
++
++	return ret;
++}
++
++static int oplus_battmgr_wls_adsp_update(struct qcom_battmgr *battmgr,
++					  enum power_supply_property psp)
++{
++	unsigned int prop;
++	int ret;
++
++
++	if (psp >= ARRAY_SIZE(adsp_wls_prop_map))
++		return -EINVAL;
++
++	prop = adsp_wls_prop_map[psp];
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request_property(battmgr, BC_WLS_STATUS_GET, prop, 0);
++	mutex_unlock(&battmgr->lock);
++
++	return ret;
++}
++
++static int wls_get_property(struct power_supply *psy,
++					 enum power_supply_property psp,
++					 union power_supply_propval *val)
++{
++	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
++	int ret;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++
++
++	if (battmgr->bcdev->variant == OPLUS_BATTMGR_SM8450)
++		ret = oplus_battmgr_wls_sm8450_update(battmgr, psp);
++	else
++		ret = oplus_battmgr_wls_adsp_update(battmgr, psp);
++	if (ret < 0)
++		return ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		val->intval = battmgr->wireless.online;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		val->intval = battmgr->wireless.voltage_now;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
++		val->intval = battmgr->wireless.voltage_max;
++		break;
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		val->intval = battmgr->wireless.current_now;
++		break;
++	case POWER_SUPPLY_PROP_CURRENT_MAX:
++		val->intval = battmgr->wireless.current_max;
++		break;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		val->intval = battmgr->wireless.current_limit;
++		break;
++	case POWER_SUPPLY_PROP_TEMP:
++		val->intval = battmgr->wireless.temp;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static const enum power_supply_property sm8450_wls_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_VOLTAGE_MAX,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_CURRENT_MAX,
++	POWER_SUPPLY_PROP_PRESENT,
++};
++
++static const struct power_supply_desc sm8450_wls_psy_desc = {
++	.name = "wireless",
++	.type = POWER_SUPPLY_TYPE_WIRELESS,
++	.properties = sm8450_wls_props,
++	.num_properties = ARRAY_SIZE(sm8450_wls_props),
++	.get_property = wls_get_property,
++};
++
++static const enum power_supply_property adsp_wls_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_VOLTAGE_MAX,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_CURRENT_MAX,
++	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_PRESENT,
++};
++
++static const struct power_supply_desc adsp_wls_psy_desc = {
++	.name = "wireless",
++	.type = POWER_SUPPLY_TYPE_WIRELESS,
++	.properties = adsp_wls_props,
++	.num_properties = ARRAY_SIZE(adsp_wls_props),
++	.get_property = wls_get_property,
++};
++
++static void oplus_battmgr_notification(struct qcom_battmgr *battmgr,
++				      const struct qcom_battmgr_message *msg,
++				      int len)
++{
++	struct battery_chg_dev *bcdev = battmgr->bcdev;
++	size_t payload_len = len - sizeof(struct pmic_glink_hdr);
++	unsigned int notification;
++
++	if (payload_len != sizeof(msg->notification)) {
++		dev_warn(battmgr->dev, "ignoring notification with invalid length\n");
++		return;
++	}
++
++	notification = le32_to_cpu(msg->notification);
++	notification &= 0xff;
++	switch (notification) {
++	case BC_BATTERY_STATUS_GET:
++	case BC_GENERIC_NOTIFY:
++		power_supply_changed(battmgr->bat_psy);
++		pm_wakeup_dev_event(battmgr->dev, 50, true);
++		break;
++	case BC_USB_STATUS_GET:
++		power_supply_changed(battmgr->usb_psy);
++		pm_wakeup_dev_event(battmgr->dev, 50, true);
++		// schedule_work(&bcdev->usb_type_work);
++		break;
++	case BC_WLS_STATUS_GET:
++		power_supply_changed(battmgr->wls_psy);
++		pm_wakeup_dev_event(battmgr->dev, 50, true);
++		break;
++	case BC_PD_SVOOC:
++		bcdev->pd_svooc = true;
++		// if (battmgr->bcdev->variant == OPLUS_BATTMGR_SM8650 || battmgr->bcdev->variant == OPLUS_BATTMGR_SM8750)
++		// 	oplus_chg_ic_virq_trigger(bcdev->buck_ic, OPLUS_IC_VIRQ_SVID);
++		chg_info("pd_svooc = %d\n", bcdev->pd_svooc);
++		break;
++	case BC_ABNORMAL_PD_SVOOC_ADAPTER:
++		printk(KERN_ERR "!!!:%s, is_abnormal_adapter\n", __func__);
++		// g_oplus_chip->is_abnormal_adapter = true;
++		break;
++	case BC_VOOC_STATUS_GET:
++		// schedule_delayed_work(&bcdev->adsp_voocphy_status_work, 0);
++		break;
++	case BC_OTG_ENABLE:
++		chg_info("enable otg\n");
++		power_supply_changed(battmgr->usb_psy);
++		pm_wakeup_dev_event(battmgr->dev, 50, true);
++		bcdev->otg_online = true;
++		bcdev->pd_svooc = false;
++/*
++		if (battmgr->bcdev->variant == OPLUS_BATTMGR_SM8650 || battmgr->bcdev->variant == OPLUS_BATTMGR_SM8750) {
++			ret = oplus_chg_ic_virq_trigger(bcdev->buck_ic, OPLUS_IC_VIRQ_OTG_ENABLE);
++			if (ret != -EAGAIN && is_usb_psy_available(bcdev))
++				power_supply_changed(battmgr->usb_psy);
++			else
++				schedule_work(&bcdev->wired_otg_enable_work);
++		} else
++			schedule_delayed_work(&bcdev->otg_vbus_enable_work, 0);*/
++		break;
++	case BC_OTG_DISABLE:
++		chg_info("disable otg\n");
++		power_supply_changed(battmgr->usb_psy);
++		pm_wakeup_dev_event(battmgr->dev, 50, true);
++		bcdev->otg_online = false;
++
++		// if (battmgr->bcdev->variant == OPLUS_BATTMGR_SM8650 || battmgr->bcdev->variant == OPLUS_BATTMGR_SM8750) {
++		// 	oplus_chg_ic_virq_trigger(bcdev->buck_ic, OPLUS_IC_VIRQ_OTG_ENABLE);
++		// 	schedule_delayed_work(&bcdev->cid_status_change_work, msecs_to_jiffies(800));
++		// 	if (is_usb_psy_available(bcdev))
++		// 		power_supply_changed(battmgr->usb_psy);
++		// 	bcdev->reverse_enable = false;
++		// 	oplus_chg_ic_virq_trigger(bcdev->reverse_chg_ic_dev, OPLUS_IC_VIRQ_REVERSE_ENABLE);
++		// } else
++		// 	schedule_delayed_work(&bcdev->otg_vbus_enable_work, 0);
++		break;
++	case BC_ADSP_NOTIFY_TRACK:
++		pr_info("!!!!!adsp track notify\n");
++		// schedule_delayed_work(&bcdev->adsp_track_notify_work, 0);
++		break;
++	case BC_VOOC_VBUS_ADC_ENABLE:
++		chg_info("BC_VOOC_VBUS_ADC_ENABLE\n");
++		bcdev->voocphy_err_check = true;
++		// cancel_delayed_work_sync(&bcdev->voocphy_err_work);
++		// schedule_delayed_work(&bcdev->voocphy_err_work, msecs_to_jiffies(8500));
++		// if (bcdev->is_external_chg) {
++		// 	/* excute in glink loop for real time */
++		// 	oplus_chg_disable_charger(true, FASTCHG_VOTER);
++		// 	oplus_chg_suspend_charger(true, FASTCHG_VOTER);
++		// } else {
++		// 	/* excute in work to avoid glink dead loop */
++		// 	schedule_delayed_work(&bcdev->vbus_adc_enable_work, 0);
++		// }
++		break;
++	case BC_CID_DETECT:
++		chg_info("cid detect\n");
++		// schedule_delayed_work(&bcdev->cid_status_change_work, 0);
++		// if (battmgr->bcdev->variant == OPLUS_BATTMGR_SM8650 || battmgr->bcdev->variant == OPLUS_BATTMGR_SM8750)
++		// 	oplus_chg_ic_virq_trigger(bcdev->buck_ic, OPLUS_IC_VIRQ_CC_DETECT);
++		break;
++	case BC_QC_DETECT:
++		bcdev->hvdcp_detect_ok = true;
++		break;
++	case BC_TYPEC_STATE_CHANGE:
++		// if (battmgr->bcdev->variant == OPLUS_BATTMGR_SM8650 || battmgr->bcdev->variant == OPLUS_BATTMGR_SM8750) {
++		// 	oplus_chg_ic_virq_trigger(bcdev->buck_ic, OPLUS_IC_VIRQ_CC_CHANGED);
++		// 	oplus_chg_ic_virq_trigger(bcdev->buck_ic, OPLUS_IC_VIRQ_TYPEC_STATE);
++		// } else
++		// 	schedule_delayed_work(&bcdev->typec_state_change_work, 0);
++		break;
++	case BC_POWER_ROLE_STATUS:
++		chg_info("BC_POWER_ROLE_STATUS\n");
++		// oplus_chg_ic_virq_trigger(bcdev->buck_ic, OPLUS_IC_VIRQ_POWER_ROLE_STATUS);
++		break;
++	case BC_PLUGIN_IRQ:
++		chg_info("BC_PLUGIN_IRQ\n");
++		// schedule_delayed_work(&bcdev->plugin_irq_work, 0);
++		break;
++	case BC_APSD_DONE:
++		// if (battmgr->bcdev->variant == OPLUS_BATTMGR_SM8650 || battmgr->bcdev->variant == OPLUS_BATTMGR_SM8750)
++		// 	bcdev->bc12_completed = true;
++		// else
++		// 	schedule_delayed_work(&bcdev->apsd_done_work, 0);
++		chg_info("BC_APSD_DONE\n");
++		break;
++	case BC_CHG_STATUS_GET:
++		chg_info("BC_CHG_STATUS_GET");
++		// schedule_delayed_work(&bcdev->chg_status_send_work, 0);
++		break;
++	case BC_ADSP_NOTIFY_AP_SUSPEND_CHG:
++		printk(KERN_ERR "!!!!!oplus_apsd_notify_ap_suspend_chg\n");
++		// oplus_chg_set_adsp_notify_ap_suspend();
++		break;
++	case BC_PD_SOFT_RESET:
++		printk(KERN_ERR "!!!!!PD hard reset happend\n");
++		break;
++	case BC_CHG_STATUS_SET:
++		chg_info("BC_CHG_STATUS_SET");
++		// schedule_delayed_work(&bcdev->unsuspend_usb_work, 0);
++		break;
++	case BC_ADSP_NOTIFY_AP_CP_BYPASS_INIT:
++		printk(KERN_ERR "!!!!!BC_ADSP_NOTIFY_AP_CP_BYPASS_INIT\n");
++		// if (g_oplus_chip && (oplus_pps_get_support_type() == PPS_SUPPORT_2CP ||
++		// 	oplus_pps_get_support_type() == PPS_SUPPORT_3CP))
++		// 	oplus_pps_cp_mode_init(PPS_BYPASS_MODE);
++		break;
++	case BC_ADSP_NOTIFY_AP_CP_MOS_ENABLE:
++		printk(KERN_ERR "!!!!!BC_ADSP_NOTIFY_AP_CP_MOS_ENABLE\n");
++		// if (g_oplus_chip && (oplus_pps_get_support_type() == PPS_SUPPORT_2CP ||
++		// 	oplus_pps_get_support_type() == PPS_SUPPORT_3CP)) {
++		// 	oplus_pps_set_svooc_mos_enable(true);
++		// }
++		break;
++	case BC_ADSP_NOTIFY_AP_CP_MOS_DISABLE:
++		printk(KERN_ERR "!!!!!BC_ADSP_NOTIFY_AP_CP_MOS_DISABLE\n");
++		// if (g_oplus_chip && (oplus_pps_get_support_type() == PPS_SUPPORT_2CP ||
++		// 	oplus_pps_get_support_type() == PPS_SUPPORT_3CP)) {
++		// 	oplus_pps_set_pps_mos_enable(false);
++		// }
++		break;
++	case BC_PPS_OPLUS:
++		printk(KERN_ERR "!!!!!BC_PPS_OPLUS\n");
++		// oplus_chg_wake_update_work();
++		break;
++	case BC_UFCS_TEST_MODE_TRUE:
++		bcdev->ufcs_test_mode = true;
++		chg_info("ufcs test mode change = %d\n", bcdev->ufcs_test_mode);
++		break;
++	case BC_UFCS_TEST_MODE_FALSE:
++		bcdev->ufcs_test_mode = false;
++		chg_info("ufcs test mode change = %d\n", bcdev->ufcs_test_mode);
++		break;
++	case BC_UFCS_POWER_READY:
++		bcdev->ufcs_power_ready = true;
++		chg_info("ufcs power ready = %d\n", bcdev->ufcs_power_ready);
++		break;
++	case BC_UFCS_HANDSHAKE_OK:
++		bcdev->ufcs_handshake_ok = true;
++		chg_info("ufcs handshake ok = %d\n", bcdev->ufcs_handshake_ok);
++		break;
++	case BC_VOOC_GAN_MOS_ERROR:
++		// voocphy_push_gan_mos_err(bcdev->buck_ic);
++		chg_err("gan_mos_err\n");
++		break;
++	case BC_UFCS_DISABLE_MOS:
++		// if (oplus_cpa_get_protocol_allow(bcdev) != CHG_PROTOCOL_VOOC) {
++		// 	chg_info("ufcs exit and disabe mos");
++		// 	plat_ufcs_send_state(PLAT_UFCS_NOTIFY_EXIT, NULL);
++		// }
++		// schedule_delayed_work(&bcdev->publish_close_cp_item_work, 0);
++		break;
++	case BC_UFCS_PDO_READY:
++		bcdev->ufcs_pdo_ready = true;
++		chg_info("ufcs pdo ready = %d\n", bcdev->ufcs_pdo_ready);
++		break;
++	case BC_UFCS_VERIFY_AUTH_READY:
++		bcdev->ufcs_verify_auth_ready = true;
++		break;
++	case BC_UFCS_PWR_INFO_READY:
++		bcdev->ufcs_power_info_ready = true;
++		chg_info("ufcs power info ready = %d\n", bcdev->ufcs_power_info_ready);
++		break;
++	case BC_UFCS_VDM_EMARK_READY:
++		bcdev->ufcs_vdm_emark_ready = true;
++		chg_info("ufcs vnd emark ready = %d\n", bcdev->ufcs_vdm_emark_ready);
++		break;
++	case BC_BATTERY_RESET_START:
++		// if (oplus_chg_get_voocphy_support(bcdev) == ADSP_VOOCPHY &&
++		//     oplus_get_ufcs_charging(bcdev) && !bcdev->adspfg_i2c_reset_processing) {
++		// 	bcdev->adspfg_i2c_reset_processing = true;
++		// 	bcdev->adspfg_i2c_reset_notify_done = false;
++		// 	schedule_delayed_work(&bcdev->check_adspfg_status, 0);
++		// }
++		break;
++	case PD_SOURCECAP_DONE:
++		chg_info("PD_SOURCECAP_DONE\n");
++		// if (battmgr->bcdev->variant == OPLUS_BATTMGR_SM8650 || battmgr->bcdev->variant == OPLUS_BATTMGR_SM8750) {
++		// 	if (oplus_chg_get_common_charge_icl_support_flags())
++		// 		schedule_delayed_work(&bcdev->sourcecap_done_work, 0);
++		// } else
++		// 	schedule_delayed_work(&bcdev->pd_set_aicl_work, 0);
++		break;
++	case REQUEST_QOS:
++		chg_info("REQUEST_QOS\n");
++		// cancel_delayed_work(&bcdev->release_qos_work);
++		// schedule_delayed_work(&bcdev->request_qos_work, 0);
++		break;
++	case RELEASE_QOS:
++		chg_info("RELEASE_QOS\n");
++		// cancel_delayed_work(&bcdev->request_qos_work);
++		// schedule_delayed_work(&bcdev->release_qos_work, 0);
++		break;
++	case HMAC_UPDATE:
++		// oplus_chg_ic_virq_trigger(bcdev->gauge_ic, OPLUS_IC_VIRQ_HMAC_UPDATE);
++		break;
++	case GAUGE_INITED:
++		chg_info("GAUGE_INITED notify\n");
++		// cancel_delayed_work(&bcdev->gauge_register_work);
++		// schedule_delayed_work(&bcdev->gauge_register_work, 0);
++		break;
++	case UFCS_EXIT_MODE_NOTIFY:
++		chg_info("ufcs reset notify\n");
++		// schedule_delayed_work(&bcdev->ufcs_reset_work, msecs_to_jiffies(500));
++		break;
++	default:
++		dev_err(battmgr->dev, "unknown notification: %#x\n", notification);
++		break;
++	}
++}
++
++static void battmgr_callback(struct qcom_battmgr *battmgr,
++					 const struct qcom_battmgr_message *resp,
++					 size_t len)
++{
++	unsigned int property;
++	unsigned int opcode = le32_to_cpu(resp->hdr.opcode);
++	size_t payload_len = len - sizeof(struct pmic_glink_hdr);
++	unsigned int val;
++
++	if (payload_len < sizeof(__le32)) {
++		dev_warn(battmgr->dev, "invalid payload length for %#x: %zd\n",
++			 opcode, len);
++		return;
++	}
++
++	switch (opcode) {
++	case BC_BATTERY_STATUS_GET:
++		property = le32_to_cpu(resp->intval.property);
++		if (property == BATT_MODEL_NAME) {
++			if (payload_len != sizeof(resp->strval)) {
++				dev_warn(battmgr->dev,
++					 "invalid payload length for BATT_MODEL_NAME request: %zd\n",
++					 payload_len);
++				battmgr->error = -ENODATA;
++				return;
++			}
++		} else {
++			if (payload_len != sizeof(resp->intval)) {
++				dev_warn(battmgr->dev,
++					 "invalid payload length for %#x request: %zd\n",
++					 property, payload_len);
++				battmgr->error = -ENODATA;
++				return;
++			}
++
++			battmgr->error = le32_to_cpu(resp->intval.result);
++			if (battmgr->error)
++				goto out_complete;
++		}
++
++		switch (property) {
++		case BATT_STATUS:
++			battmgr->status.status = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_HEALTH:
++			battmgr->status.health = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_PRESENT:
++			battmgr->info.present = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_CHG_TYPE:
++			battmgr->info.charge_type = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_CAPACITY:
++			battmgr->status.percent = le32_to_cpu(resp->intval.value) / 100;
++			break;
++		case BATT_SOH:
++			battmgr->status.soh_percent = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_VOLT_OCV:
++			battmgr->status.voltage_ocv = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_VOLT_NOW:
++			battmgr->status.voltage_now = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_VOLT_MAX:
++			battmgr->info.voltage_max = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_CURR_NOW:
++			battmgr->status.current_now = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_TEMP:
++			val = le32_to_cpu(resp->intval.value);
++			battmgr->status.temperature = DIV_ROUND_CLOSEST(val, 10);
++			break;
++		case BATT_TECHNOLOGY:
++			battmgr->info.technology = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_CHG_COUNTER:
++			battmgr->info.charge_count = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_CYCLE_COUNT:
++			battmgr->info.cycle_count = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_CHG_FULL_DESIGN:
++			battmgr->info.design_capacity = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_CHG_FULL:
++			battmgr->info.last_full_capacity = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_MODEL_NAME:
++			strscpy(battmgr->info.model_number, resp->strval.model, BATTMGR_STRING_LEN);
++			break;
++		case BATT_TTF_AVG:
++			battmgr->status.charge_time = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_TTE_AVG:
++			battmgr->status.discharge_time = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_RESISTANCE:
++			battmgr->status.resistance = le32_to_cpu(resp->intval.value);
++			break;
++		case BATT_POWER_NOW:
++			battmgr->status.power_now = le32_to_cpu(resp->intval.value);
++			break;
++		default:
++			dev_warn(battmgr->dev, "unknown property %#x\n", property);
++			break;
++		}
++		break;
++	case BC_USB_STATUS_GET:
++		property = le32_to_cpu(resp->intval.property);
++		if (payload_len != sizeof(resp->intval)) {
++			dev_warn(battmgr->dev,
++				 "invalid payload length for %#x request: %zd\n",
++				 property, payload_len);
++			battmgr->error = -ENODATA;
++			return;
++		}
++
++		battmgr->error = le32_to_cpu(resp->intval.result);
++		if (battmgr->error)
++			goto out_complete;
++
++		switch (property) {
++		case USB_ONLINE:
++			battmgr->usb.online = le32_to_cpu(resp->intval.value);
++			break;
++		case USB_VOLT_NOW:
++			battmgr->usb.voltage_now = le32_to_cpu(resp->intval.value);
++			break;
++		case USB_VOLT_MAX:
++			battmgr->usb.voltage_max = le32_to_cpu(resp->intval.value);
++			break;
++		case USB_CURR_NOW:
++			battmgr->usb.current_now = le32_to_cpu(resp->intval.value);
++			break;
++		case USB_CURR_MAX:
++			battmgr->usb.current_max = le32_to_cpu(resp->intval.value);
++			break;
++		case USB_INPUT_CURR_LIMIT:
++			battmgr->usb.current_limit = le32_to_cpu(resp->intval.value);
++			break;
++		case USB_TYPE:
++			battmgr->usb.usb_type = le32_to_cpu(resp->intval.value);
++			break;
++		default:
++			dev_warn(battmgr->dev, "unknown property %#x\n", property);
++			break;
++		}
++		break;
++	case BC_WLS_STATUS_GET:
++		property = le32_to_cpu(resp->intval.property);
++		if (payload_len != sizeof(resp->intval)) {
++			dev_warn(battmgr->dev,
++				 "invalid payload length for %#x request: %zd\n",
++				 property, payload_len);
++			battmgr->error = -ENODATA;
++			return;
++		}
++
++		battmgr->error = le32_to_cpu(resp->intval.result);
++		if (battmgr->error)
++			goto out_complete;
++
++		switch (property) {
++		case WLS_ONLINE:
++			battmgr->wireless.online = le32_to_cpu(resp->intval.value);
++			break;
++		case WLS_VOLT_NOW:
++			battmgr->wireless.voltage_now = le32_to_cpu(resp->intval.value);
++			break;
++		case WLS_VOLT_MAX:
++			battmgr->wireless.voltage_max = le32_to_cpu(resp->intval.value);
++			break;
++		case WLS_CURR_NOW:
++			battmgr->wireless.current_now = le32_to_cpu(resp->intval.value);
++			break;
++		case WLS_CURR_MAX:
++			battmgr->wireless.current_max = le32_to_cpu(resp->intval.value);
++			break;
++		default:
++			dev_warn(battmgr->dev, "unknown property %#x\n", property);
++			break;
++		}
++		break;
++	case BC_SET_NOTIFY_REQ:
++		battmgr->error = 0;
++		break;
++	default:
++		dev_warn(battmgr->dev, "unknown message %#x\n", opcode);
++		break;
++	}
++
++out_complete:
++	complete(&battmgr->ack);
++}
++
++static void oplus_battmgr_callback(const void *data, size_t len, void *priv)
++{
++	const struct pmic_glink_hdr *hdr = data;
++	struct qcom_battmgr *battmgr = priv;
++	unsigned int opcode = le32_to_cpu(hdr->opcode);
++
++	if (opcode == BC_NOTIFY_IND)
++		oplus_battmgr_notification(battmgr, data, len);
++	else
++		battmgr_callback(battmgr, data, len);
++}
++
++static const struct of_device_id oplus_battmgr_of_variants[] = {
++	{ .compatible = "oplus,kaanapali-pmic-glink", .data = (void *)OPLUS_BATTMGR_SM8750 },
++	{ .compatible = "oplus,sm8750-pmic-glink", .data = (void *)OPLUS_BATTMGR_SM8750 },
++	{ .compatible = "oplus,sm8550-pmic-glink", .data = (void *)OPLUS_BATTMGR_SM8550 },
++	{ .compatible = "oplus,sm8450-pmic-glink", .data = (void *)OPLUS_BATTMGR_SM8450 },
++	/* Unmatched devices falls back to OPLUS_BATTMGR_SM8650 */
++	{}
++};
++
++static char *oplus_battmgr_battery[] = { "battery" };
++
++static int oplus_battmgr_probe(struct auxiliary_device *adev,
++			      const struct auxiliary_device_id *id)
++{
++	const struct power_supply_desc *psy_desc;
++	struct power_supply_config psy_cfg_supply = {};
++	struct power_supply_config psy_cfg = {};
++	const struct of_device_id *match;
++	struct qcom_battmgr *battmgr;
++	struct battery_chg_dev *bcdev;
++	struct device *dev = &adev->dev;
++	int ret;
++
++	battmgr = devm_kzalloc(dev, sizeof(*battmgr), GFP_KERNEL);
++	if (!battmgr)
++		return -ENOMEM;
++
++	battmgr->dev = dev;
++
++	bcdev = devm_kzalloc(dev, sizeof(*bcdev), GFP_KERNEL);
++	if (!bcdev)
++		return -ENOMEM;
++
++	battmgr->bcdev = bcdev;
++
++	psy_cfg.drv_data = battmgr;
++	psy_cfg.fwnode = dev_fwnode(&adev->dev);
++
++	psy_cfg_supply.drv_data = battmgr;
++	psy_cfg_supply.fwnode = dev_fwnode(&adev->dev);
++	psy_cfg_supply.supplied_to = oplus_battmgr_battery;
++	psy_cfg_supply.num_supplicants = 1;
++
++	mutex_init(&battmgr->lock);
++	init_completion(&battmgr->ack);
++
++	match = of_match_device(oplus_battmgr_of_variants, dev->parent);
++	if (match)
++		bcdev->variant = (unsigned long)match->data;
++	else
++		bcdev->variant = OPLUS_BATTMGR_SM8650;
++
++	// ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
++	// if (ret < 0)
++	// 	return dev_err_probe(dev, ret,
++	// 			     "failed to init battery charge control thresholds\n");
++
++	battmgr->bat_psy = devm_power_supply_register(dev, &battery_psy_desc, &psy_cfg);
++	if (IS_ERR(battmgr->bat_psy))
++		return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
++				     "failed to register battery power supply\n");
++
++	battmgr->usb_psy = devm_power_supply_register(dev, &usb_psy_desc, &psy_cfg_supply);
++	if (IS_ERR(battmgr->usb_psy))
++		return dev_err_probe(dev, PTR_ERR(battmgr->usb_psy),
++				     "failed to register USB power supply\n");
++
++	if (battmgr->bcdev->variant == OPLUS_BATTMGR_SM8450)
++		psy_desc = &sm8450_wls_psy_desc;
++	else
++		psy_desc = &adsp_wls_psy_desc;
++
++	battmgr->wls_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg_supply);
++	if (IS_ERR(battmgr->wls_psy))
++		return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
++				     "failed to register wireless charing power supply\n");
++
++	ret = devm_work_autocancel(dev, &battmgr->enable_work,
++				   qcom_battmgr_enable_worker);
++	if (ret)
++		return ret;
++
++	battmgr->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_BATTMGR,
++						       oplus_battmgr_callback,
++						       qcom_battmgr_pdr_notify,
++						       battmgr);
++	if (IS_ERR(battmgr->client))
++		return PTR_ERR(battmgr->client);
++
++	pmic_glink_client_register(battmgr->client);
++
++	return 0;
++}
++
++static const struct auxiliary_device_id oplus_battmgr_id_table[] = {
++	{ .name = "pmic_glink.oplus-power-supply", },
++	{},
++};
++MODULE_DEVICE_TABLE(auxiliary, oplus_battmgr_id_table);
++
++static struct auxiliary_driver oplus_battmgr_driver = {
++	.name = "oplus_pmic_glink_power_supply",
++	.probe = oplus_battmgr_probe,
++	.id_table = oplus_battmgr_id_table,
++};
++
++module_auxiliary_driver(oplus_battmgr_driver);
++
++MODULE_DESCRIPTION("OnePlus PMIC GLINK battery manager driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/power/supply/oplus_battmgr.h b/drivers/power/supply/oplus_battmgr.h
+new file mode 100644
+index 000000000000..111111111111
+--- /dev/null
++++ b/drivers/power/supply/oplus_battmgr.h
+@@ -0,0 +1,701 @@
++#ifndef _OPLUS_CHARGER_H_
++#define _OPLUS_CHARGER_H_
++
++#define OEM_OPCODE_READ_BUFFER    0x10000
++#define BCC_OPCODE_READ_BUFFER    0x10003
++#define PPS_OPCODE_READ_BUFFER    0x10004
++#define AP_OPCODE_UFCS_BUFFER     0x10005
++#define AP_OPCODE_READ_BUFFER     0x10006
++#define AP_OPCODE_WRITE_BUFFER    0x10008
++#define OPLUS_OPCODE_GET_SINK_MSG 0x10009
++#define OEM_READ_WAIT_TIME_MS    500
++#define MAX_OEM_PROPERTY_DATA_SIZE 128
++#define AP_READ_WAIT_TIME_MS      1000
++#define MAX_AP_PROPERTY_DATA_SIZE 512
++#define AP_UFCS_WAIT_TIME_MS      500
++#define MAX_UFCS_CAPS_ITEM        16
++#define MAX_REVERSE_CHG_MSG_ITEM  16
++
++#define OPLUS_OPCODE_SET_REQ                       0X0300
++#define OPLUS_OPCODE_GET_REQ                       0X0301
++
++#define chg_info(fmt, ...)                                                     \
++	printk(KERN_INFO "[OPLUS_CHG][%s]" fmt, __func__, ##__VA_ARGS__)
++
++#define chg_debug(fmt, ...)                                                    \
++	printk(KERN_NOTICE "[OPLUS_CHG][%s]" fmt, __func__, ##__VA_ARGS__)
++
++#define chg_err(fmt, ...)                                                      \
++	printk(KERN_ERR "[OPLUS_CHG][%s]" fmt, __func__, ##__VA_ARGS__)
++
++enum oplus_battmgr_variant {
++	OPLUS_BATTMGR_SM8450,
++	OPLUS_BATTMGR_SM8550,
++	OPLUS_BATTMGR_SM8650,
++	OPLUS_BATTMGR_SM8750,
++};
++
++enum oplus_opcodes {
++	/* opcode for battery charger */
++	BC_SET_NOTIFY_REQ 	= 0x4,
++	BC_NOTIFY_IND	  	= 0x7,
++	BC_BATTERY_STATUS_GET 	= 0x30,
++	BC_BATTERY_STATUS_SET,
++	BC_USB_STATUS_GET,
++	BC_USB_STATUS_SET,
++	BC_WLS_STATUS_GET,
++	BC_WLS_STATUS_SET,
++	BC_SHIP_MODE_REQ_SET,
++	BC_WLS_FW_CHECK_UPDATE 	= 0x40,
++	BC_WLS_FW_PUSH_BUF_REQ,
++	BC_WLS_FW_UPDATE_STATUS_RESP,
++	BC_WLS_FW_PUSH_BUF_RESP,
++	BC_WLS_FW_GET_VERSION,
++	BC_SHUTDOWN_NOTIFY	= 0x47,
++	BC_GENERIC_NOTIFY 	= 0x80,
++};
++
++enum oplus_notifications {
++	BC_VOOC_STATUS_GET	= 0x48,
++	BC_VOOC_STATUS_SET,
++	BC_OTG_ENABLE	= 0x50,
++	BC_OTG_DISABLE,
++	BC_VOOC_VBUS_ADC_ENABLE,
++	BC_CID_DETECT,
++	BC_QC_DETECT,
++	BC_TYPEC_STATE_CHANGE,
++	BC_PD_SVOOC,
++	BC_PLUGIN_IRQ,
++	BC_APSD_DONE,
++	BC_CHG_STATUS_GET,
++	BC_PD_SOFT_RESET,
++	BC_CHG_STATUS_SET = 0x60,
++	BC_ADSP_NOTIFY_AP_SUSPEND_CHG,
++	BC_ADSP_NOTIFY_AP_CP_BYPASS_INIT,
++	BC_ADSP_NOTIFY_AP_CP_MOS_ENABLE,
++	BC_ADSP_NOTIFY_AP_CP_MOS_DISABLE,
++	BC_PPS_OPLUS,
++	BC_ADSP_NOTIFY_TRACK,
++	BC_ABNORMAL_PD_SVOOC_ADAPTER,
++	BC_UFCS_TEST_MODE_TRUE,
++	BC_UFCS_TEST_MODE_FALSE,
++	BC_UFCS_POWER_READY,
++	BC_UFCS_HANDSHAKE_OK,
++	BC_VOOC_GAN_MOS_ERROR,
++	BC_UFCS_DISABLE_MOS,
++	BC_UFCS_PDO_READY,
++	BC_UFCS_VERIFY_AUTH_READY,
++	BC_UFCS_VDM_EMARK_READY,
++	BC_UFCS_PWR_INFO_READY,
++	BC_BATTERY_RESET_START,
++	PD_SOURCECAP_DONE,
++	REQUEST_QOS,
++	RELEASE_QOS,
++	HMAC_UPDATE,
++	BC_POWER_ROLE_STATUS,
++	UFCS_EXIT_MODE_NOTIFY,
++	PD_CONNECT_HARD_RESET,
++	GAUGE_INITED = 0X90,
++};
++
++enum {
++	OPLUS_PROPERTY_SET_ICL = 0,
++	OPLUS_PROPERTY_SET_FCC,
++	OPLUS_PROPERTY_CHARGING_ENABLE,
++	OPLUS_PROPERTY_SET_VSYS_MIN,
++	OPLUS_PROPERTY_SET_SMB_FIXED_FREQUENCY,
++	OPLUS_USB_INPUT_CURRENT_LIMIT,
++	OPLUS_USB_ONLINE,
++	OPLUS_USB_TYPE,
++	OPLUS_USB_SUBTYPE, /*usb subtype, 0-unkonw, 1-vooc, 2-svooc, 3-pd, 4-qc*/
++	OPLUS_USB_VBUS_COLLAPSE_STATUS, /*vbus collapse status, 0-ok, 1-collapse*/
++	OPLUS_USB_VOOC_STATUS, /**<notify vooc status>*/
++	OPLUS_USB_VOOCPHY_ENABLE, /**<ap enable voocphy>*/
++	OPLUS_USB_OTG_AP_ENABLE, /*<ap enable otg>*/
++	OPLUS_USB_OTG_SWITCH,	/*<otg switch>*/
++	OPLUS_USB_RELEASE_FIXED_FREQUENCE,	/*<sm1399 release fixed frequence>*/
++	OPLUS_USB_TYPEC_CC_ORIENTATION, /*<typec_cc_orientation>*/
++	OPLUS_USB_CID_STATUS, /*<cid status>*/
++	OPLUS_USB_TYPEC_MODE, /*<typec_mode>*/
++	OPLUS_USB_TYPEC_SINKONLY, /*<typec_mode_sinkonly>*/
++	OPLUS_USB_OTG_VBUS_REGULATOR_ENABLE, /*<otg vbus>*/
++	OPLUS_USB_VOOC_CHG_PARAM_INFO, /*<chg param info>*/
++	OPLUS_USB_VOOC_FAST_CHG_TYPE,
++	OPLUS_USB_DEBUG_REG,
++	OPLUS_USB_VOOCPHY_RESET_AGAIN,
++	OPLUS_USB_SUSPEND_PMIC,
++	OPLUS_USB_OEM_MISC_CTL,
++	OPLUS_USB_CCDETECT_HAPPENED,
++	OPLUS_USB_GET_PPS_TYPE,
++	OPLUS_USB_GET_PPS_STATUS,
++	OPLUS_USB_SET_PPS_VOLT,
++	OPLUS_USB_SET_PPS_CURR,
++	OPLUS_USB_GET_PPS_MAX_CURR,
++	OPLUS_USB_PPS_READ_VBAT0_VOLT,
++	OPLUS_USB_PPS_CHECK_BTB_TEMP,
++	OPLUS_USB_PPS_MOS_CTRL,
++	OPLUS_USB_PPS_CP_MODE_INIT,
++	OPLUS_USB_PPS_CHECK_AUTHENTICATE,
++	OPLUS_USB_PPS_GET_AUTHENTICATE,
++	OPLUS_USB_PPS_GET_CP_VBUS,
++	OPLUS_USB_PPS_GET_CP_MASTER_IBUS,
++	OPLUS_USB_PPS_GET_CP_SLAVE_IBUS,
++	OPLUS_USB_PPS_MOS_SLAVE_CTRL,
++	OPLUS_USB_PPS_GET_R_COOL_DOWN,
++	OPLUS_USB_PPS_GET_DISCONNECT_STATUS,
++	OPLUS_USB_PPS_VOOCPHY_ENABLE,
++	OPLUS_USB_IN_STATUS,
++	OPLUS_USB_GET_BATT_CURR,
++	OPLUS_USB_PPS_FORCE_SVOOC,
++	OPLUS_USB_SET_OVP_CFG,
++	OPLUS_USB_SET_UFCS,
++	OPLUS_USB_SET_UFCS_VOLT,
++	OPLUS_USB_SET_UFCS_CURRENT,
++	OPLUS_USB_GET_UFCS_STATUS,
++	OPLUS_USB_GET_UFCS_DEV_INFO_L,
++	OPLUS_USB_GET_UFCS_DEV_INFO_H,
++	OPLUS_USB_SET_UFCS_WD_TIME,
++	OPLUS_USB_SET_UFCS_EXIT,
++	OPLUS_USB_GET_UFCS_SRC_INFO_L,
++	OPLUS_USB_GET_UFCS_SRC_INFO_H,
++	OPLUS_USB_OTG_BOOST_CURRENT,
++	OPLUS_USB_SNS_STATUS,
++	OPLUS_USB_SET_UFCS_SM_PERIOD,
++	OPLUS_USB_SET_RERUN_AICL,
++	OPLUS_USB_SET_AICL_VOL,
++	OPLUS_USB_GET_AICL_VOL,
++	OPLUS_USB_SET_PLC_STATUS,
++	OPLUS_CHARGE_CONTROL_LIMIT,
++	OPLUS_BATTERY_TEMP,
++	OPLUS_CAPACITY,
++	OPLUS_CHARGER_COUNTER,
++	OPLUS_CHG_EN,
++	OPLUS_SET_PDO,
++	OPLUS_SET_QC,
++	OPLUS_SET_SHIP_MODE,
++	OPLUS_SET_COOL_DOWN,
++	OPLUS_SET_MATCH_TEMP,
++	OPLUS_BATTERY_AUTH,
++	OPLUS_RTC_SOC,
++	OPLUS_UEFI_INPUT_CURRENT,
++	OPLUS_UEFI_PRE_CHG_CURRENT,
++	OPLUS_UEFI_CHG_EN,
++	OPLUS_UEFI_LOAD_ADSP,
++	OPLUS_UEFI_SET_VSYSTEM_MIN,
++	OPLUS_SEND_CHG_STATUS,
++	OPLUS_BATT_GAGUE_INIT,
++	OPLUS_UPDATE_SOC_SMOOTH_PARAM,
++	OPLUS_BATTERY_HMAC,
++	OPLUS_SET_BCC_CURRENT,
++	OPLUS_ZY0603_CHECK_RC_SFR,
++	OPLUS_ZY0603_SOFT_RESET,
++	OPLUS_AFI_UPDATE_DONE,
++	OPLUS_UI_SOC,
++	OPLUS_AP_FASTCHG_ALLOW,
++	OPLUS_SET_VOOC_CURVE_NUM,
++	OPLUS_SET_BAT_FULL_CURRENT,
++	OPLUS_DEEP_DISCHG_COUNT,
++	OPLUS_DEEP_TERM_VOLT,
++	OPLUS_SET_FIRST_USAGE_DATE,
++	OPLUS_SET_UI_CYCLE_COUNT,
++	OPLUS_SET_UI_SOH,
++	OPLUS_SET_USED_FLAG,
++	OPLUS_LAST_CC,
++	OPLUS_GET_UFCS_RUNNING_STATE,
++	OPLUS_VOLTAGE_MIN,
++	OPLUS_VOLTAGE_MAX, /**< Vfloat in uV >*/
++	OPLUS_SET_CHG_PATH,
++	OPLUS_GET_CHG_PATH_STATUS,
++	OPLUS_GET_CAR_C,
++	OPLUS_SET_CAR_C_CLEAR,
++	OPLUS_GET_VCT,
++	OPLUS_SET_VCT,
++	OPLUS_SET_FULL,
++	OPLUS_SET_CUV_STATE,
++	OPLUS_GET_CUV_STATE,
++	OPLUS_DC_BOOST_EN,
++	OPLUS_DC_INPUT_CURRENT_LIMIT,
++	OPLUS_DC_CHARGE_ENABLE,
++	OPLUS_DC_BOOST_VOLTAGE,
++	OPLUS_DC_AICL_ENABLE,
++	OPLUS_DC_AICL_RERUN,
++	OPLUS_DC_BOOST_CURRENT,
++	OPLUS_GET_PD_SVOOC,
++	OPLUS_SET_UART_LOG_ENABLE,
++	OPLUS_SET_PD_ENABLE,
++	OPLUS_GET_SOC_CENTI,
++	OPLUS_SET_TRUE_FCC,
++	OPLUS_USB_GET_POWER_ROLE,
++	OPLUS_SET_COMMON_CHG,
++	OPLUS_CHECK_FG,
++	OPLUS_PROPERTY_MAX,
++} oplus_property_type_e;
++
++#define MAX_STR_LEN			128
++#define BC_WAIT_TIME_MS			2500/* sjc 1K->2K */
++#define WLS_FW_PREPARE_TIME_MS		300
++#define WLS_FW_WAIT_TIME_MS		500
++#define WLS_FW_BUF_SIZE			128
++#define DEFAULT_RESTRICT_FCC_UA		1000000
++
++struct oem_read_buffer_req_msg {
++	struct pmic_glink_hdr hdr;
++	u32 data_size;
++};
++
++struct oem_read_buffer_resp_msg {
++	struct pmic_glink_hdr hdr;
++	u32 data_buffer[MAX_OEM_PROPERTY_DATA_SIZE];
++	u32 data_size;
++};
++
++struct oplus_ap_read_ufcs_req_msg {
++	struct pmic_glink_hdr hdr;
++	u32 data_size;
++	u32 msg_id;
++};
++
++struct oplus_ap_read_ufcs_resp_msg {
++	struct pmic_glink_hdr hdr;
++	u64 data_buffer[MAX_UFCS_CAPS_ITEM];
++	u32 data_size;
++	u32 msg_id;
++};
++
++struct oplus_ap_read_req_msg {
++	struct pmic_glink_hdr hdr;
++	u32 message_id;
++	u32 value;
++};
++
++struct oplus_ap_read_buffer_resp_msg {
++	struct pmic_glink_hdr hdr;
++	u32 message_id;
++	u8 data_buffer[MAX_AP_PROPERTY_DATA_SIZE];
++	u32 data_size;
++};
++
++struct battery_chg_dev {
++	enum oplus_battmgr_variant variant;
++
++	u32 thermal_fcc_ua;
++	u32 restrict_fcc_ua;
++	u32 last_fcc_ua;
++	u32 usb_icl_ua;
++
++	bool restrict_chg_en;
++
++	u32 *thermal_levels;
++	const char *wls_fw_name;
++	int curr_thermal_level;
++	int num_thermal_levels;
++	atomic_t state;
++
++	struct delayed_work voocphy_err_work;
++	bool otg_prohibited;
++	bool otg_online;
++	bool is_chargepd_ready;
++	bool pd_svooc;
++
++	bool voocphy_err_check;
++
++
++	unsigned long long hvdcp_detect_time;
++	unsigned long long hvdcp_detach_time;
++	bool hvdcp_detect_ok;
++	bool hvdcp_disable;
++	bool bc12_completed;
++	bool ufcs_test_mode;
++	bool ufcs_power_ready;
++	bool ufcs_handshake_ok;
++	bool ufcs_pdo_ready;
++	bool ufcs_key_to_adsp_done;
++	bool ufcs_verify_auth_ready;
++	bool ufcs_power_info_ready;
++	bool ufcs_vdm_emark_ready;
++	bool ufcs_exiting;
++
++};
++
++struct oplus_chip {
++	bool check_pd_svooc_complete;
++	int pd_curr_max;
++	int pd_svooc;
++	int pd_chging;
++	int pd_volt;
++	int pps_to_pd_chging;
++
++	int charger_type;
++
++	bool is_abnormal_adapter;
++
++	int voocphy_support;
++};
++
++struct vooc_chip {
++	int pcb_version;
++	bool allow_reading;
++	bool fastchg_started;
++	bool fastchg_ing;
++	bool fastchg_allow;
++	bool fastchg_to_normal;
++	bool fastchg_to_warm;
++	bool fastchg_to_warm_full;
++	bool fastchg_low_temp_full;
++	bool btb_temp_over;
++	bool fastchg_dummy_started;
++	bool need_to_up;
++	bool have_updated;
++	bool mcu_update_ing;
++	bool mcu_update_ing_fix;
++	bool mcu_boot_by_gpio;
++	const unsigned char *firmware_data;
++	unsigned int fw_data_count;
++	int fw_mcu_version;
++	int fw_data_version;
++	int adapter_update_real;
++	int adapter_update_report;
++	int dpdm_switch_mode;
++	bool support_vooc_by_normal_charger_path;
++};
++
++struct voocphy_manager {
++	bool voocphy_dual_cp_support;
++	bool voocphy_bidirect_cp_support;
++	bool external_gauge_support;
++	bool version_judge_support;
++	bool impedance_calculation_newmethod;
++	bool record_fastchg_end_soc;
++
++	int batt_temp_plugin; //batt_temp at plugin
++	int batt_soc_plugin; //batt_soc at plugin
++	bool adapter_rand_start; //adapter checksum need start;
++	bool adapter_check_ok;
++	bool fastchg_allow;
++	bool start_vaild_frame;
++	bool ask_bat_model_finished;
++	bool reply_bat_model_end;
++	bool ask_vol_again;
++	bool ignore_first_frame;
++	bool ask_vooc3_detect;
++	bool force_2a;
++	bool force_2a_flag;
++	bool force_3a;
++	bool force_3a_flag;
++	bool btb_temp_over;
++	bool btb_err_first;
++	bool vbatt_ovp_status;
++	bool usb_bad_connect;
++	bool fastchg_ing;
++	bool fastchg_dummy_start;
++	bool fastchg_start;
++	bool fastchg_to_normal;
++	bool fastchg_to_warm;
++	bool adspvoocphy_fastchg_start;
++	bool fastchg_to_warm_full;
++	int fast_chg_type;
++	int last_fast_chg_type;
++	bool fastchg_err_commu;
++	bool fastchg_reactive;
++	bool fastchg_real_allow;
++	bool fastchg_commu_stop;
++	bool fastchg_check_stop;
++	bool fastchg_monitor_stop;
++	bool fastchg_commu_ing;
++	bool vooc_move_head;
++	bool copycat_vooc_adapter;
++	bool user_exit_fastchg;
++	unsigned char fastchg_stage;
++	bool fastchg_need_reset;
++	bool fastchg_recovering;
++	unsigned int fastchg_recover_cnt;
++
++	int vooc_vbus_status;
++	int vbus_vbatt;
++	int adapter_type;
++	unsigned int fastchg_notify_status;
++};
++
++
++enum oplus_ap_message_id {
++	AP_MESSAGE_ACK,
++	AP_MESSAGE_GET_GAUGE_REG_INFO,
++	AP_MESSAGE_GET_GAUGE_CALIB_TIME,
++	AP_MESSAGE_GET_GAUGE_BATTINFO,
++	AP_MESSAGE_GET_LPD_INFO,
++	AP_MESSAGE_GET_GAUGE_LIFETIME_STATUS,
++	AP_MESSAGE_GET_GAUGE_LIFETIME_INFO,
++	AP_MESSAGE_GET_GAUGE_R_INFO,
++	AP_MESSAGE_GET_GAUGE_THREE_LEVEL_TERM_VOLT,
++	AP_MESSAGE_MAX_SIZE = 32,
++};
++
++struct oplus_ap_write_req_msg {
++	struct pmic_glink_hdr hdr;
++	u32 message_id;
++	u8 data_buffer[MAX_AP_PROPERTY_DATA_SIZE];
++	u32 data_size;
++};
++
++struct oplus_ap_write_buffer_resp_msg {
++	struct pmic_glink_hdr hdr;
++	u32 message_id;
++	int ret;
++};
++
++enum oplus_ap_write_message_id {
++	AP_MESSAGE_WRITE_CALIB_TIME,
++	AP_MESSAGE_WRITE_THREE_LEVEL_TERM_VOLT,
++};
++
++enum lcm_en_status {
++	LCM_EN_DEAFULT = 1,
++	LCM_EN_ENABLE,
++	LCM_EN_DISABLE,
++};
++
++enum psy_type {
++	PSY_TYPE_BATTERY,
++	PSY_TYPE_USB,
++	PSY_TYPE_WLS,
++	PSY_TYPE_MAX,
++};
++
++enum ship_mode_type {
++	SHIP_MODE_PMIC,
++	SHIP_MODE_PACK_SIDE,
++};
++
++typedef enum {
++	DOUBLE_SERIES_WOUND_CELLS = 0,
++	SINGLE_CELL,
++	DOUBLE_PARALLEL_WOUND_CELLS,
++} SCC_CELL_TYPE;
++
++typedef enum {
++	TI_GAUGE = 0,
++	SW_GAUGE,
++	UNKNOWN_GAUGE_TYPE,
++} SCC_GAUGE_TYPE;
++
++enum oplus_power_supply_usb_type {
++	POWER_SUPPLY_USB_TYPE_PD_SDP = 17,		/* USB With PD Port*/
++};
++
++/* property ids */
++enum battery_property_id {
++	BATT_STATUS,
++	BATT_HEALTH,
++	BATT_PRESENT,
++	BATT_CHG_TYPE,
++	BATT_CAPACITY,
++	BATT_SOH,
++	BATT_VOLT_OCV,
++	BATT_VOLT_NOW,
++	BATT_VOLT_MAX,
++	BATT_CURR_NOW,
++	BATT_CHG_CTRL_LIM,
++	BATT_CHG_CTRL_LIM_MAX,
++	BATT_TEMP,
++	BATT_TECHNOLOGY,
++	BATT_CHG_COUNTER,
++	BATT_CYCLE_COUNT,
++	BATT_CHG_FULL_DESIGN,
++	BATT_CHG_FULL,
++	BATT_MODEL_NAME,
++	BATT_TTF_AVG,
++	BATT_TTE_AVG,
++	BATT_RESISTANCE,
++	BATT_POWER_NOW,
++	BATT_POWER_AVG,
++	BATT_CHG_EN,/* sjc add */
++	BATT_SET_PDO,/* sjc add */
++	BATT_SET_QC,/* sjc add */
++	BATT_SET_SHIP_MODE,/*sjc add*/
++	BATT_SET_COOL_DOWN,/*lzj add*/
++	BATT_SET_MATCH_TEMP,/*lzj add*/
++	BATT_BATTERY_AUTH,/*lzj add*/
++	BATT_RTC_SOC,/*lzj add*/
++	BATT_UEFI_INPUT_CURRENT,
++	BATT_UEFI_PRE_CHG_CURRENT,
++	BATT_UEFI_UEFI_CHG_EN,
++	BATT_UEFI_LOAD_ADSP,
++	BATT_UEFI_SET_VSYSTEM_MIN,
++	BATT_SEND_CHG_STATUS,
++	BATT_ADSP_GAUGE_INIT,
++	BATT_UPDATE_SOC_SMOOTH_PARAM,
++	BATT_BATTERY_HMAC,
++	BATT_SET_BCC_CURRENT,
++	BATT_ZY0603_CHECK_RC_SFR,
++	BATT_ZY0603_SOFT_RESET,
++	BATT_AFI_UPDATE_DONE,
++	BATT_UI_SOC,
++	BATT_AP_FASTCHG_ALLOW,
++	BATT_SET_VOOC_CURVE_NUM,
++	BATT_BAT_FULL_CURR_SET,
++	BATT_DEEP_DISCHG_COUNT,
++	BATT_DEEP_TERM_VOLT,
++	BATT_SET_FIRST_USAGE_DATE,
++	BATT_SET_UI_CYCLE_COUNT,
++	BATT_SET_UI_SOH,
++	BATT_SET_USED_FLAG,
++	BATT_DEEP_DISCHG_LAST_CC,
++	BATT_GET_UFCS_RUNNING_STATE,
++	BATT_VOLT_MIN,
++	BATT_SET_CHG_PATH,
++	BATT_GET_CHG_PATH_STATUS,
++	BATT_GET_CAR_C,
++	BATT_SET_CAR_C_CLEAR,
++	BATT_GET_VCT,
++	BATT_SET_VCT,
++	BATT_SET_BATT_FULL,
++	BATT_SET_CUV_STATE,
++	BATT_GET_CUV_STATE,
++	BATT_ITERM_CHECK_STAT,
++	BATT_ITERM_TIMEOUT,
++	BATT_SET_TRUE_FCC,
++	BATT_PROP_MAX,
++};
++
++enum usb_property_id {
++	USB_ONLINE,
++	USB_VOLT_NOW,
++	USB_VOLT_MAX,
++	USB_CURR_NOW,
++	USB_CURR_MAX,
++	USB_INPUT_CURR_LIMIT,
++	USB_TYPE,
++	USB_ADAP_TYPE,
++	USB_MOISTURE_DET_EN,
++	USB_MOISTURE_DET_STS,
++	USB_TEMP,
++	USB_REAL_TYPE,
++	USB_TYPEC_COMPLIANT,
++	USB_ADAP_SUBTYPE,
++	USB_VBUS_COLLAPSE_STATUS,
++	USB_VOOCPHY_STATUS,
++	USB_VOOCPHY_ENABLE,
++	USB_OTG_AP_ENABLE,
++	USB_OTG_SWITCH,
++	USB_POWER_SUPPLY_RELEASE_FIXED_FREQUENCE,
++	USB_TYPEC_CC_ORIENTATION,
++	USB_CID_STATUS,
++	USB_TYPEC_MODE,
++	USB_TYPEC_SINKONLY,
++	USB_OTG_VBUS_REGULATOR_ENABLE,
++	USB_VOOC_CHG_PARAM_INFO,
++	USB_VOOC_FAST_CHG_TYPE,
++	USB_DEBUG_REG,
++	USB_VOOCPHY_RESET_AGAIN,
++	USB_SUSPEND_PMIC,
++	USB_OEM_MISC_CTL,
++	USB_CCDETECT_HAPPENED,
++	USB_GET_PPS_TYPE,
++	USB_GET_PPS_STATUS,
++	USB_SET_PPS_VOLT,
++	USB_SET_PPS_CURR,
++	USB_GET_PPS_MAX_CURR,
++	USB_PPS_READ_VBAT0_VOLT,
++	USB_PPS_CHECK_BTB_TEMP,
++	USB_PPS_MOS_CTRL,
++	USB_PPS_CP_MODE_INIT,
++	USB_PPS_CHECK_AUTHENTICATE,
++	USB_PPS_GET_AUTHENTICATE,
++	USB_PPS_GET_CP_VBUS,
++	USB_PPS_GET_CP_MASTER_IBUS,
++	USB_PPS_GET_CP_SLAVE_IBUS,
++	USB_PPS_MOS_SLAVE_CTRL,
++	USB_PPS_GET_R_COOL_DOWN,
++	USB_PPS_GET_DISCONNECT_STATUS,
++	USB_PPS_VOOCPHY_ENABLE,
++	USB_IN_STATUS,
++	USB_GET_BATT_CURR,
++	USB_PPS_FORCE_SVOOC,
++	USB_SET_OVP_CFG,
++	USB_SET_UFCS_START,
++	USB_SET_UFCS_VOLT,
++	USB_SET_UFCS_CURRENT,
++	USB_GET_UFCS_STATUS,
++	USB_GET_DEV_INFO_L,
++	USB_GET_DEV_INFO_H,
++	USB_SET_WD_TIME,
++	USB_SET_EXIT,
++	USB_GET_SRC_INFO_L,
++	USB_GET_SRC_INFO_H,
++	USB_OTG_BOOST_CURRENT,
++	USB_SNS_STATUS,
++	USB_SET_UFCS_SM_PERIOD,
++	USB_SET_RERUN_AICL,
++	USB_SET_AICL_VOL,
++	USB_GET_AICL_VOL,
++	USB_SET_PLC_STATUS,
++	USB_GET_POWER_ROLE,
++	USB_REVERSE_CHG_SET_VOLT,
++	USB_REVERSE_CHG_SET_CURRENT,
++	USB_RVS_HIGH_MODE_EN,
++	USB_PROP_MAX,
++};
++
++enum wireless_property_id {
++	WLS_ONLINE,
++	WLS_VOLT_NOW,
++	WLS_VOLT_MAX,
++	WLS_CURR_NOW,
++	WLS_CURR_MAX,
++	WLS_TYPE,
++	WLS_BOOST_EN,
++	WLS_HBOOST_VMAX,
++	WLS_INPUT_CURR_LIMIT,
++	WLS_ADAP_TYPE,
++	WLS_CONN_TEMP,
++	WLS_BOOST_VOLT = 12,
++	WLS_BOOST_AICL_ENABLE,
++	WLS_BOOST_AICL_RERUN,
++	WLS_BOOST_CURRENT,
++	WLS_PROP_MAX,
++};
++
++typedef enum {
++	NO_VOOCPHY = 0,
++	ADSP_VOOCPHY,
++	AP_SINGLE_CP_VOOCPHY,
++	AP_DUAL_CP_VOOCPHY,
++	INVALID_VOOCPHY,
++} OPLUS_VOOCPHY_TYPE;
++
++typedef enum {
++	NO_VOOC = 0,
++	VOOC,
++	DUAL_BATT_50W,
++	DUAL_BATT_65W,
++	SINGLE_BATT_50W,
++	VOOCPHY_33W = 5,
++	VOOCPHY_60W,
++	DUAL_BATT_80W,
++	DUAL_BATT_100W = 8,
++	DUAL_BATT_150W,
++	POWER_BANK_66W = 12,
++	POWER_BANK_67W = 13,
++	POWER_BANK_120W = 14,
++	POWER_BANK_44W = 15,
++	DUAL_BATT_240W = 16,
++	POWER_BANK_200W = 17,
++	POWER_BANK_88W = 18,
++	POWER_BANK_55W = 19,
++	POWER_BANK_125W = 20,
++	POWER_BANK_45W = 21,
++	INVALID_VOOC_PROJECT,
++} OPLUS_VOOC_PROJECT_TYPE;
++
++enum {
++	FASTCHG_CHARGER_TYPE_UNKOWN,
++	PORTABLE_PIKAQIU_1 = 0x31,
++	PORTABLE_PIKAQIU_2 = 0x32,
++	PORTABLE_50W = 0x33,
++	PORTABLE_20W_1 = 0X34,
++	PORTABLE_20W_2 = 0x35,
++	PORTABLE_20W_3 = 0x36,
++};
++
++
++#endif /* _OPLUS_CHARGER_H_ */
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 111111111111..222222222222 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -10,22 +10,11 @@
+ #include <linux/mutex.h>
+ #include <linux/nvmem-consumer.h>
+ #include <linux/of_device.h>
+-#include <linux/power_supply.h>
+ #include <linux/property.h>
+-#include <linux/soc/qcom/pdr.h>
+-#include <linux/soc/qcom/pmic_glink.h>
+ #include <linux/math.h>
+ #include <linux/units.h>
+ 
+-#define BATTMGR_CHEMISTRY_LEN	4
+-#define BATTMGR_STRING_LEN	128
+-
+-enum qcom_battmgr_variant {
+-	QCOM_BATTMGR_SC8280XP,
+-	QCOM_BATTMGR_SM8350,
+-	QCOM_BATTMGR_SM8550,
+-	QCOM_BATTMGR_X1E80100,
+-};
++#include "qcom_battmgr.h"
+ 
+ #define BATTMGR_BAT_STATUS		0x1
+ 
+@@ -146,202 +135,11 @@ struct qcom_battmgr_charge_ctrl_request {
+ 	__le32 delta_soc;
+ };
+ 
+-struct qcom_battmgr_message {
+-	struct pmic_glink_hdr hdr;
+-	union {
+-		struct {
+-			__le32 property;
+-			__le32 value;
+-			__le32 result;
+-		} intval;
+-		struct {
+-			__le32 property;
+-			char model[BATTMGR_STRING_LEN];
+-		} strval;
+-		struct {
+-			/*
+-			 * 0: mWh
+-			 * 1: mAh
+-			 */
+-			__le32 power_unit;
+-			__le32 design_capacity;
+-			__le32 last_full_capacity;
+-			/*
+-			 * 0 nonrechargable
+-			 * 1 rechargable
+-			 */
+-			__le32 battery_tech;
+-			__le32 design_voltage; /* mV */
+-			__le32 capacity_low;
+-			__le32 capacity_warning;
+-			__le32 cycle_count;
+-			/* thousandth of percent */
+-			__le32 accuracy;
+-			__le32 max_sample_time_ms;
+-			__le32 min_sample_time_ms;
+-			__le32 max_average_interval_ms;
+-			__le32 min_average_interval_ms;
+-			/* granularity between low and warning */
+-			__le32 capacity_granularity1;
+-			/* granularity between warning and full */
+-			__le32 capacity_granularity2;
+-			/*
+-			 * 0: no
+-			 * 1: cold
+-			 * 2: hot
+-			 */
+-			__le32 swappable;
+-			__le32 capabilities;
+-			char model_number[BATTMGR_STRING_LEN];
+-			char serial_number[BATTMGR_STRING_LEN];
+-			char battery_type[BATTMGR_STRING_LEN];
+-			char oem_info[BATTMGR_STRING_LEN];
+-			char battery_chemistry[BATTMGR_CHEMISTRY_LEN];
+-			char uid[BATTMGR_STRING_LEN];
+-			__le32 critical_bias;
+-			u8 day;
+-			u8 month;
+-			__le16 year;
+-			__le32 battery_id;
+-		} info;
+-		struct {
+-			/*
+-			 * BIT(0) discharging
+-			 * BIT(1) charging
+-			 * BIT(2) critical low
+-			 */
+-			__le32 battery_state;
+-			/* mWh or mAh, based on info->power_unit */
+-			__le32 capacity;
+-			__le32 rate;
+-			/* mv */
+-			__le32 battery_voltage;
+-			/*
+-			 * BIT(0) power online
+-			 * BIT(1) discharging
+-			 * BIT(2) charging
+-			 * BIT(3) battery critical
+-			 */
+-			__le32 power_state;
+-			/*
+-			 * 1: AC
+-			 * 2: USB
+-			 * 3: Wireless
+-			 */
+-			__le32 charging_source;
+-			__le32 temperature;
+-		} status;
+-		__le32 time;
+-		__le32 notification;
+-	};
+-};
+-
+ #define BATTMGR_CHARGING_SOURCE_AC	1
+ #define BATTMGR_CHARGING_SOURCE_USB	2
+ #define BATTMGR_CHARGING_SOURCE_WIRELESS 3
+ 
+-enum qcom_battmgr_unit {
+-	QCOM_BATTMGR_UNIT_mWh = 0,
+-	QCOM_BATTMGR_UNIT_mAh = 1
+-};
+-
+-struct qcom_battmgr_info {
+-	bool valid;
+-
+-	bool present;
+-	unsigned int charge_type;
+-	unsigned int design_capacity;
+-	unsigned int last_full_capacity;
+-	unsigned int voltage_max_design;
+-	unsigned int voltage_max;
+-	unsigned int capacity_low;
+-	unsigned int capacity_warning;
+-	unsigned int cycle_count;
+-	unsigned int charge_count;
+-	unsigned int charge_ctrl_start;
+-	unsigned int charge_ctrl_end;
+-	char model_number[BATTMGR_STRING_LEN];
+-	char serial_number[BATTMGR_STRING_LEN];
+-	char oem_info[BATTMGR_STRING_LEN];
+-	unsigned char technology;
+-	unsigned char day;
+-	unsigned char month;
+-	unsigned short year;
+-};
+-
+-struct qcom_battmgr_status {
+-	unsigned int status;
+-	unsigned int health;
+-	unsigned int capacity;
+-	unsigned int percent;
+-	int current_now;
+-	int power_now;
+-	unsigned int voltage_now;
+-	unsigned int voltage_ocv;
+-	unsigned int temperature;
+-	unsigned int resistance;
+-	unsigned int soh_percent;
+-
+-	unsigned int discharge_time;
+-	unsigned int charge_time;
+-};
+-
+-struct qcom_battmgr_ac {
+-	bool online;
+-};
+-
+-struct qcom_battmgr_usb {
+-	bool online;
+-	unsigned int voltage_now;
+-	unsigned int voltage_max;
+-	unsigned int current_now;
+-	unsigned int current_max;
+-	unsigned int current_limit;
+-	unsigned int usb_type;
+-};
+-
+-struct qcom_battmgr_wireless {
+-	bool online;
+-	unsigned int voltage_now;
+-	unsigned int voltage_max;
+-	unsigned int current_now;
+-	unsigned int current_max;
+-};
+-
+-struct qcom_battmgr {
+-	struct device *dev;
+-	struct pmic_glink_client *client;
+-
+-	enum qcom_battmgr_variant variant;
+-
+-	struct power_supply *ac_psy;
+-	struct power_supply *bat_psy;
+-	struct power_supply *usb_psy;
+-	struct power_supply *wls_psy;
+-
+-	enum qcom_battmgr_unit unit;
+-
+-	int error;
+-	struct completion ack;
+-
+-	bool service_up;
+-
+-	struct qcom_battmgr_info info;
+-	struct qcom_battmgr_status status;
+-	struct qcom_battmgr_ac ac;
+-	struct qcom_battmgr_usb usb;
+-	struct qcom_battmgr_wireless wireless;
+-
+-	struct work_struct enable_work;
+-
+-	/*
+-	 * @lock is used to prevent concurrent power supply requests to the
+-	 * firmware, as it then stops responding.
+-	 */
+-	struct mutex lock;
+-};
+-
+-static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t len)
++int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t len)
+ {
+ 	unsigned long left;
+ 	int ret;
+@@ -361,7 +159,7 @@ static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t
+ 	return battmgr->error;
+ }
+ 
+-static int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcode,
++int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcode,
+ 					 int property, u32 value)
+ {
+ 	struct qcom_battmgr_property_request request = {
+@@ -376,7 +174,7 @@ static int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcod
+ 	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+ }
+ 
+-static int qcom_battmgr_update_status(struct qcom_battmgr *battmgr)
++int qcom_battmgr_update_status(struct qcom_battmgr *battmgr)
+ {
+ 	struct qcom_battmgr_update_request request = {
+ 		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
+@@ -388,7 +186,7 @@ static int qcom_battmgr_update_status(struct qcom_battmgr *battmgr)
+ 	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+ }
+ 
+-static int qcom_battmgr_update_info(struct qcom_battmgr *battmgr)
++int qcom_battmgr_update_info(struct qcom_battmgr *battmgr)
+ {
+ 	struct qcom_battmgr_update_request request = {
+ 		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
+@@ -400,7 +198,7 @@ static int qcom_battmgr_update_info(struct qcom_battmgr *battmgr)
+ 	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+ }
+ 
+-static int qcom_battmgr_update_charge_time(struct qcom_battmgr *battmgr)
++int qcom_battmgr_update_charge_time(struct qcom_battmgr *battmgr)
+ {
+ 	struct qcom_battmgr_charge_time_request request = {
+ 		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
+@@ -413,7 +211,7 @@ static int qcom_battmgr_update_charge_time(struct qcom_battmgr *battmgr)
+ 	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+ }
+ 
+-static int qcom_battmgr_update_discharge_time(struct qcom_battmgr *battmgr)
++int qcom_battmgr_update_discharge_time(struct qcom_battmgr *battmgr)
+ {
+ 	struct qcom_battmgr_discharge_time_request request = {
+ 		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
+@@ -659,7 +457,7 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 	return 0;
+ }
+ 
+-static int qcom_battmgr_set_charge_control(struct qcom_battmgr *battmgr,
++int qcom_battmgr_set_charge_control(struct qcom_battmgr *battmgr,
+ 					   u32 target_soc, u32 delta_soc)
+ {
+ 	struct qcom_battmgr_charge_ctrl_request request = {
+@@ -1611,7 +1409,7 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
+ 		qcom_battmgr_sm8350_callback(battmgr, data, len);
+ }
+ 
+-static void qcom_battmgr_enable_worker(struct work_struct *work)
++void qcom_battmgr_enable_worker(struct work_struct *work)
+ {
+ 	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr, enable_work);
+ 	struct qcom_battmgr_enable_request req = {
+@@ -1626,7 +1424,7 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
+ 		dev_err(battmgr->dev, "failed to request power notifications\n");
+ }
+ 
+-static void qcom_battmgr_pdr_notify(void *priv, int state)
++void qcom_battmgr_pdr_notify(void *priv, int state)
+ {
+ 	struct qcom_battmgr *battmgr = priv;
+ 
+diff --git a/drivers/power/supply/qcom_battmgr.h b/drivers/power/supply/qcom_battmgr.h
+new file mode 100644
+index 000000000000..111111111111
+--- /dev/null
++++ b/drivers/power/supply/qcom_battmgr.h
+@@ -0,0 +1,232 @@
++#ifndef _QCOM_BATTMGR_H_
++#define _QCOM_BATTMGR_H_
++
++#include <linux/power_supply.h>
++#include <linux/soc/qcom/pdr.h>
++#include <linux/soc/qcom/pmic_glink.h>
++
++
++#define BATTMGR_CHEMISTRY_LEN	4
++#define BATTMGR_STRING_LEN	128
++
++enum qcom_battmgr_variant {
++	QCOM_BATTMGR_SC8280XP,
++	QCOM_BATTMGR_SM8350,
++	QCOM_BATTMGR_SM8550,
++	QCOM_BATTMGR_X1E80100,
++};
++
++enum qcom_battmgr_unit {
++	QCOM_BATTMGR_UNIT_mWh = 0,
++	QCOM_BATTMGR_UNIT_mAh = 1
++};
++
++struct qcom_battmgr_message {
++	struct pmic_glink_hdr hdr;
++	union {
++		struct {
++			__le32 property;
++			__le32 value;
++			__le32 result;
++		} intval;
++		struct {
++			__le32 property;
++			char model[BATTMGR_STRING_LEN];
++		} strval;
++		struct {
++			/*
++			 * 0: mWh
++			 * 1: mAh
++			 */
++			__le32 power_unit;
++			__le32 design_capacity;
++			__le32 last_full_capacity;
++			/*
++			 * 0 nonrechargable
++			 * 1 rechargable
++			 */
++			__le32 battery_tech;
++			__le32 design_voltage; /* mV */
++			__le32 capacity_low;
++			__le32 capacity_warning;
++			__le32 cycle_count;
++			/* thousandth of percent */
++			__le32 accuracy;
++			__le32 max_sample_time_ms;
++			__le32 min_sample_time_ms;
++			__le32 max_average_interval_ms;
++			__le32 min_average_interval_ms;
++			/* granularity between low and warning */
++			__le32 capacity_granularity1;
++			/* granularity between warning and full */
++			__le32 capacity_granularity2;
++			/*
++			 * 0: no
++			 * 1: cold
++			 * 2: hot
++			 */
++			__le32 swappable;
++			__le32 capabilities;
++			char model_number[BATTMGR_STRING_LEN];
++			char serial_number[BATTMGR_STRING_LEN];
++			char battery_type[BATTMGR_STRING_LEN];
++			char oem_info[BATTMGR_STRING_LEN];
++			char battery_chemistry[BATTMGR_CHEMISTRY_LEN];
++			char uid[BATTMGR_STRING_LEN];
++			__le32 critical_bias;
++			u8 day;
++			u8 month;
++			__le16 year;
++			__le32 battery_id;
++		} info;
++		struct {
++			/*
++			 * BIT(0) discharging
++			 * BIT(1) charging
++			 * BIT(2) critical low
++			 */
++			__le32 battery_state;
++			/* mWh or mAh, based on info->power_unit */
++			__le32 capacity;
++			__le32 rate;
++			/* mv */
++			__le32 battery_voltage;
++			/*
++			 * BIT(0) power online
++			 * BIT(1) discharging
++			 * BIT(2) charging
++			 * BIT(3) battery critical
++			 */
++			__le32 power_state;
++			/*
++			 * 1: AC
++			 * 2: USB
++			 * 3: Wireless
++			 */
++			__le32 charging_source;
++			__le32 temperature;
++		} status;
++		__le32 time;
++		__le32 notification;
++	};
++};
++
++struct qcom_battmgr_info {
++	bool valid;
++
++	bool present;
++	unsigned int charge_type;
++	unsigned int design_capacity;
++	unsigned int last_full_capacity;
++	unsigned int voltage_max_design;
++	unsigned int voltage_max;
++	unsigned int capacity_low;
++	unsigned int capacity_warning;
++	unsigned int cycle_count;
++	unsigned int charge_count;
++	unsigned int charge_ctrl_start;
++	unsigned int charge_ctrl_end;
++	char model_number[BATTMGR_STRING_LEN];
++	char serial_number[BATTMGR_STRING_LEN];
++	char oem_info[BATTMGR_STRING_LEN];
++	unsigned char technology;
++	unsigned char day;
++	unsigned char month;
++	unsigned short year;
++};
++
++struct qcom_battmgr_status {
++	unsigned int status;
++	unsigned int health;
++	unsigned int capacity;
++	unsigned int percent;
++	int current_now;
++	int power_now;
++	unsigned int voltage_now;
++	unsigned int voltage_ocv;
++	unsigned int temperature;
++	unsigned int resistance;
++	unsigned int soh_percent;
++
++	unsigned int discharge_time;
++	unsigned int charge_time;
++};
++
++struct qcom_battmgr_ac {
++	bool online;
++};
++
++struct qcom_battmgr_usb {
++	bool online;
++	unsigned int voltage_now;
++	unsigned int voltage_max;
++	unsigned int current_now;
++	unsigned int current_max;
++	unsigned int current_limit;
++	unsigned int usb_type;
++	unsigned int temp;
++};
++
++struct qcom_battmgr_wireless {
++	bool online;
++	unsigned int voltage_now;
++	unsigned int voltage_max;
++	unsigned int current_now;
++	unsigned int current_max;
++	unsigned int current_limit;
++	unsigned int temp;
++};
++
++struct battery_chg_dev; /* for oem drivers (oplus_battmgr and etc) */
++
++struct qcom_battmgr {
++	struct device *dev;
++	struct pmic_glink_client *client;
++
++	struct battery_chg_dev *bcdev;
++
++	enum qcom_battmgr_variant variant;
++
++	struct power_supply *ac_psy;
++	struct power_supply *bat_psy;
++	struct power_supply *usb_psy;
++	struct power_supply *wls_psy;
++
++	enum qcom_battmgr_unit unit;
++
++	int error;
++	struct completion ack;
++
++	bool service_up;
++
++	struct qcom_battmgr_info info;
++	struct qcom_battmgr_status status;
++	struct qcom_battmgr_ac ac;
++	struct qcom_battmgr_usb usb;
++	struct qcom_battmgr_wireless wireless;
++
++	struct work_struct enable_work;
++
++	/*
++	 * @lock is used to prevent concurrent power supply requests to the
++	 * firmware, as it then stops responding.
++	 */
++	struct mutex lock;
++};
++
++
++int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t len);
++int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcode,
++					 int property, u32 value);
++int qcom_battmgr_update_status(struct qcom_battmgr *battmgr);
++int qcom_battmgr_update_info(struct qcom_battmgr *battmgr);
++int qcom_battmgr_update_charge_time(struct qcom_battmgr *battmgr);
++int qcom_battmgr_update_discharge_time(struct qcom_battmgr *battmgr);
++
++int qcom_battmgr_set_charge_control(struct qcom_battmgr *battmgr,
++				    u32 target_soc, u32 delta_soc);
++
++void qcom_battmgr_enable_worker(struct work_struct *work);
++void qcom_battmgr_pdr_notify(void *priv, int state);
++
++#endif /* _QCOM_BATTMGR_H_ */
+-- 
+Armbian
+

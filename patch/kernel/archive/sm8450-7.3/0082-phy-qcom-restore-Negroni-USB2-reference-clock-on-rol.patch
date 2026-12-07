@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WithSalt <sysrun@163.com>
+Date: Tue, 3 Nov 2026 00:21:03 +0800
+Subject: phy: qcom: restore Negroni USB2 reference clock on role changes
+
+---
+ Documentation/devicetree/bindings/phy/qcom,usb-snps-femto-v2.yaml |  4 +
+ arch/arm64/boot/dts/qcom/sm8450-oneplus-negroni.dts               | 15 +++-
+ drivers/phy/qualcomm/phy-qcom-snps-femto-v2.c                     | 38 +++++++---
+ 3 files changed, 44 insertions(+), 13 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/phy/qcom,usb-snps-femto-v2.yaml b/Documentation/devicetree/bindings/phy/qcom,usb-snps-femto-v2.yaml
+index 111111111111..222222222222 100644
+--- a/Documentation/devicetree/bindings/phy/qcom,usb-snps-femto-v2.yaml
++++ b/Documentation/devicetree/bindings/phy/qcom,usb-snps-femto-v2.yaml
+@@ -42,12 +42,16 @@ properties:
+     const: 0
+ 
+   clocks:
++    minItems: 1
+     items:
+       - description: rpmhcc ref clock
++      - description: Optional GCC reference clock gate
+ 
+   clock-names:
++    minItems: 1
+     items:
+       - const: ref
++      - const: ref_gate
+ 
+   resets:
+     items:
+diff --git a/arch/arm64/boot/dts/qcom/sm8450-oneplus-negroni.dts b/arch/arm64/boot/dts/qcom/sm8450-oneplus-negroni.dts
+index 111111111111..222222222222 100644
+--- a/arch/arm64/boot/dts/qcom/sm8450-oneplus-negroni.dts
++++ b/arch/arm64/boot/dts/qcom/sm8450-oneplus-negroni.dts
+@@ -255,7 +255,7 @@ pmic-glink {
+ 		qcom,protection-domain = "tms/servreg", "msm/adsp/charger_pd";
+ 		orientation-gpios = <&tlmm 91 GPIO_ACTIVE_HIGH>;
+ 
+-		/* OTG GPIOs — consumed by qcom_battmgr.c */
++		/* External VBUS boost and OVP, controlled by oplus_battmgr. */
+ 		qcom,otg-booster-en-gpio = <&tlmm 64 0x00>;
+ 		qcom,otg-ovp-en-gpio = <&tlmm 57 0x00>;
+ 
+@@ -1659,9 +1659,22 @@ &usb_1_dwc3_hs {
+ };
+ 
+ &usb_1_hsphy {
++	clocks = <&rpmhcc RPMH_CXO_CLK>, <&gcc GCC_EUSB3_0_CLKREF_EN>;
++	clock-names = "ref", "ref_gate";
+ 	vdda-pll-supply = <&pm8350_l5>;
+ 	vdda18-supply = <&pm8350c_l1>;
+ 	vdda33-supply = <&pm8350_l2>;
++
++	/* Stock wly/20846 USB2 eye and receiver threshold settings. */
++	qcom,hs-disconnect-bp = <2156>;
++	qcom,squelch-detector-bp = <(-2090)>;
++	qcom,hs-amplitude-bp = <2670>;
++	qcom,pre-emphasis-duration-bp = <20000>;
++	qcom,pre-emphasis-amplitude-bp = <40000>;
++	qcom,hs-rise-fall-time-bp = <(-4100)>;
++	qcom,hs-crossover-voltage-microvolt = <(-31000)>;
++	qcom,hs-output-impedance-micro-ohms = <2600000>;
++	qcom,ls-fs-output-impedance-bp = <0>;
+ 	status = "okay";
+ };
+ 
+diff --git a/drivers/phy/qualcomm/phy-qcom-snps-femto-v2.c b/drivers/phy/qualcomm/phy-qcom-snps-femto-v2.c
+index 111111111111..222222222222 100644
+--- a/drivers/phy/qualcomm/phy-qcom-snps-femto-v2.c
++++ b/drivers/phy/qualcomm/phy-qcom-snps-femto-v2.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/clk-provider.h>
+ #include <linux/delay.h>
+ #include <linux/err.h>
+ #include <linux/io.h>
+@@ -142,7 +143,7 @@ static int qcom_snps_hsphy_clk_init(struct qcom_snps_hsphy *hsphy)
+ {
+ 	struct device *dev = hsphy->dev;
+ 
+-	hsphy->num_clks = 2;
++	hsphy->num_clks = 3;
+ 	hsphy->clks = devm_kcalloc(dev, hsphy->num_clks, sizeof(*hsphy->clks), GFP_KERNEL);
+ 	if (!hsphy->clks)
+ 		return -ENOMEM;
+@@ -163,6 +164,12 @@ static int qcom_snps_hsphy_clk_init(struct qcom_snps_hsphy *hsphy)
+ 		return dev_err_probe(dev, PTR_ERR(hsphy->clks[1].clk),
+ 				     "failed to get ref clk\n");
+ 
++	hsphy->clks[2].id = "ref_gate";
++	hsphy->clks[2].clk = devm_clk_get_optional(dev, "ref_gate");
++	if (IS_ERR(hsphy->clks[2].clk))
++		return dev_err_probe(dev, PTR_ERR(hsphy->clks[2].clk),
++				     "failed to get ref gate clk\n");
++
+ 	return 0;
+ }
+ 
+@@ -193,7 +200,7 @@ static int qcom_snps_hsphy_suspend(struct qcom_snps_hsphy *hsphy)
+ 		usleep_range(500, 1000);
+ 		qcom_snps_hsphy_write_mask(hsphy->base,
+ 					   USB2_PHY_USB_PHY_HS_PHY_CTRL2,
+-					   0, USB2_AUTO_RESUME);
++					   USB2_AUTO_RESUME, 0);
+ 	}
+ 
+ 	return 0;
+@@ -226,15 +233,6 @@ static int __maybe_unused qcom_snps_hsphy_runtime_resume(struct device *dev)
+ 	return qcom_snps_hsphy_resume(hsphy);
+ }
+ 
+-static int qcom_snps_hsphy_set_mode(struct phy *phy, enum phy_mode mode,
+-				    int submode)
+-{
+-	struct qcom_snps_hsphy *hsphy = phy_get_drvdata(phy);
+-
+-	hsphy->mode = mode;
+-	return 0;
+-}
+-
+ static const struct override_param hs_disconnect_sc7280[] = {
+ 	{ -272, 0 },
+ 	{ 0, 1 },
+@@ -426,7 +424,7 @@ static int qcom_snps_hsphy_init(struct phy *phy)
+ 					USB2_PHY_USB_PHY_HS_PHY_CTRL_COMMON1,
+ 					PLLBTUNE, PLLBTUNE);
+ 	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_REFCLK_CTRL,
+-					REFCLK_SEL_DEFAULT, REFCLK_SEL_MASK);
++					REFCLK_SEL_MASK, REFCLK_SEL_DEFAULT);
+ 	qcom_snps_hsphy_write_mask(hsphy->base,
+ 					USB2_PHY_USB_PHY_HS_PHY_CTRL_COMMON1,
+ 					VBUSVLDEXTSEL0, VBUSVLDEXTSEL0);
+@@ -488,6 +486,22 @@ static int qcom_snps_hsphy_exit(struct phy *phy)
+ 	return 0;
+ }
+ 
++static int qcom_snps_hsphy_set_mode(struct phy *phy, enum phy_mode mode,
++				    int submode)
++{
++	struct qcom_snps_hsphy *hsphy = phy_get_drvdata(phy);
++
++	hsphy->mode = mode;
++	/* Firmware can turn off the shared reference gate after early init. */
++	if (hsphy->phy_initialized && hsphy->clks[2].clk &&
++	    !__clk_is_enabled(hsphy->clks[2].clk)) {
++		dev_info(hsphy->dev, "restoring USB2 PHY after reference clock loss\n");
++		qcom_snps_hsphy_exit(phy);
++		return qcom_snps_hsphy_init(phy);
++	}
++	return 0;
++}
++
+ static const struct phy_ops qcom_snps_hsphy_gen_ops = {
+ 	.init		= qcom_snps_hsphy_init,
+ 	.exit		= qcom_snps_hsphy_exit,
+-- 
+Armbian
+
