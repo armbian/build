@@ -41,7 +41,10 @@ function post_build_image__900_convert_to_abl_img() {
 	display_alert "Replace root partition uuid from ${old_rootfs_image_uuid} to ${new_rootfs_image_uuid} in /etc/fstab" "${EXTENSION}" "info"
 	sed -i "s|${old_rootfs_image_uuid}|${new_rootfs_image_uuid}|g" "${new_rootfs_image_mount_dir}/etc/fstab"
 	source "${new_rootfs_image_mount_dir}/boot/armbianEnv.txt"
-	declare -g bootimg_cmdline="${BOOTIMG_CMDLINE_EXTRA} root=UUID=${new_rootfs_image_uuid} slot_suffix=${abl_boot_partition_label#boot} ${extraargs}"
+	# abl_boot_partition_label=auto (kebab): the slot is only known on the device
+	declare abl_slot_arg="slot_suffix=${abl_boot_partition_label#boot}"
+	[[ "${abl_boot_partition_label}" == "auto" ]] && abl_slot_arg=""
+	declare -g bootimg_cmdline="${BOOTIMG_CMDLINE_EXTRA} root=UUID=${new_rootfs_image_uuid} ${abl_slot_arg} ${extraargs}"
 
 	if [[ ${#ABL_DTB_LIST[@]} -ne 0 ]]; then
 		display_alert "Going to create abl kernel boot image" "${EXTENSION}" "info"
