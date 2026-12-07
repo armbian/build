@@ -1,4 +1,4 @@
-From e54367d67adf41d2ce528404791f9b9799d3a024 Mon Sep 17 00:00:00 2001
+From 5670dae5d099c101b848a441d0ff73cc54ceaca0 Mon Sep 17 00:00:00 2001
 From: matsta10 <1782841+matsta10@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 14:03:33 +0000
 Subject: [PATCH] regulator: add MPS MP2650 OTG boost and 2S charger driver
@@ -22,8 +22,8 @@ Signed-off-by: matsta10 <1782841+matsta10@users.noreply.github.com>
 ---
  drivers/regulator/Kconfig                |  10 +
  drivers/regulator/Makefile               |   1 +
- drivers/regulator/mp2650-otg-regulator.c | 577 +++++++++++++++++++++++
- 3 files changed, 588 insertions(+)
+ drivers/regulator/mp2650-otg-regulator.c | 610 +++++++++++++++++++++++
+ 3 files changed, 621 insertions(+)
  create mode 100644 drivers/regulator/mp2650-otg-regulator.c
 
 diff --git a/drivers/regulator/Kconfig b/drivers/regulator/Kconfig
@@ -61,10 +61,10 @@ index b310137..48c8269 100644
  obj-$(CONFIG_REGULATOR_MP886X) += mp886x.o
 diff --git a/drivers/regulator/mp2650-otg-regulator.c b/drivers/regulator/mp2650-otg-regulator.c
 new file mode 100644
-index 0000000..850c6ed
+index 0000000..379939e
 --- /dev/null
 +++ b/drivers/regulator/mp2650-otg-regulator.c
-@@ -0,0 +1,577 @@
+@@ -0,0 +1,610 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MPS MP2650 on the OnePlus 8T ("kebab"): OTG boost as a VBUS regulator, plus
@@ -250,7 +250,7 @@ index 0000000..850c6ed
 +static void mp2650_work(struct work_struct *w)
 +{
 +	struct mp2650 *m = container_of(w, struct mp2650, work.work);
-+	unsigned int r04 = 0, r09 = 0, r08;
++	unsigned int r04 = 0, r09 = 0, r08 = 0;
 +	int t, uv, cap;
 +	bool allow;
 +
@@ -295,12 +295,15 @@ index 0000000..850c6ed
 +
 +	allow = !m->fault && !m->user_off && !m->temp_block && !m->limit_inhibited;
 +	regmap_update_bits(m->map, REG08, REG08_CHG_EN, allow ? REG08_CHG_EN : 0);
-+	/* "stop charging" must really land; retry once, then latch a fault. */
-+	if (!allow && !regmap_read(m->map, REG08, &r08) && (r08 & REG08_CHG_EN)) {
++	/*
++	 * "stop charging" must really land. A failed read is an unconfirmed
++	 * stop: retry once, then latch a fault.
++	 */
++	if (!allow && (regmap_read(m->map, REG08, &r08) || (r08 & REG08_CHG_EN))) {
 +		regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0);
-+		if (!regmap_read(m->map, REG08, &r08) && (r08 & REG08_CHG_EN)) {
++		if (regmap_read(m->map, REG08, &r08) || (r08 & REG08_CHG_EN)) {
 +			m->fault = true;
-+			dev_err(m->dev, "CHG_EN will not clear (REG08=0x%02x)\n", r08);
++			dev_err(m->dev, "CHG_EN not confirmed off (REG08=0x%02x)\n", r08);
 +		}
 +	}
 +out:
@@ -311,11 +314,21 @@ index 0000000..850c6ed
 +static int mp2650_otg_enable(struct regulator_dev *rdev)
 +{
 +	struct mp2650 *m = rdev_get_drvdata(rdev);
++	unsigned int r08 = 0;
 +	int ret;
 +
 +	mutex_lock(&m->lock);
-+	m->otg = true;
-+	regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0);	/* never charge and boost */
++	/* Never charge and boost: CHG_EN must be confirmed off first. */
++	ret = regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0);
++	if (!ret)
++		ret = regmap_read(m->map, REG08, &r08);
++	if (ret || (r08 & REG08_CHG_EN)) {
++		m->fault = true;
++		dev_err(m->dev, "CHG_EN not confirmed off (%d, REG08=0x%02x), OTG not enabled\n",
++			ret, r08);
++		mutex_unlock(&m->lock);
++		return ret ?: -EIO;
++	}
 +	regmap_update_bits(m->map, REG09, REG09_WDT_MASK, 0);	/* [C] mp2650_otg_enable() :1693 */
 +	mp2650_testmode_3f(m->map, 0x20);
 +	gpiod_set_value_cansleep(m->en, 1);
@@ -323,7 +336,16 @@ index 0000000..850c6ed
 +	ret = regmap_update_bits(m->map, REG08, REG08_OTG_EN, REG08_OTG_EN);
 +	usleep_range(10000, 12000);
 +	mp2650_testmode_3f(m->map, 0x00);
++	if (ret) {
++		/* Undo, and let the work re-arm the watchdog and charge policy. */
++		regmap_update_bits(m->map, REG08, REG08_OTG_EN, 0);
++		gpiod_set_value_cansleep(m->en, 0);
++		dev_err(m->dev, "OTG enable failed (%d)\n", ret);
++	}
++	m->otg = !ret;
 +	mutex_unlock(&m->lock);
++	if (ret)
++		mod_delayed_work(system_wq, &m->work, 0);
 +	return ret;
 +}
 +
@@ -548,8 +570,19 @@ index 0000000..850c6ed
 +{
 +	struct mp2650 *m = data;
 +
-+	cancel_delayed_work_sync(&m->work);
-+	/* Leave the chip as the vendor boot does: default profile, WDT off. */
++	unsigned int r08 = 0;
++
++	disable_delayed_work_sync(&m->work);
++	/*
++	 * Nothing supervises charging after this point, so stop it. Turn the
++	 * watchdog off only when the stop is confirmed. Otherwise leave it on:
++	 * it expires in 40 s and the chip returns to its power-on profile.
++	 */
++	if (regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0) ||
++	    regmap_read(m->map, REG08, &r08) || (r08 & REG08_CHG_EN)) {
++		dev_err(m->dev, "CHG_EN not confirmed off at unbind, watchdog left on\n");
++		return;
++	}
 +	regmap_update_bits(m->map, REG09, REG09_WDT_MASK, 0);
 +}
 +
