@@ -363,6 +363,11 @@ function do_main_configuration() {
 	# Kernel security fixes that stable does not carry yet, from armbian/cve. Off until proven reliable; KERNEL_CVE_PATCHES=yes enables them.
 	# Only for stable kernels of the series that armbian/cve publishes. Vendor trees (KERNELSOURCE set by the family) do not match.
 	# Other kernels do not load the extension, so their version does not change.
+	# The first-run wizard can copy the system to another drive. armbian-install offers the copy
+	# only to a drive the board starts from (configng clone-boot). "no" in a board or family opts out.
+	# "yes" also defers the root filesystem resize until the wizard ends: the copy stays small.
+	declare -g INSTALL_CLONE_SUPPORTED="${INSTALL_CLONE_SUPPORTED:-"yes"}"
+
 	declare -g KERNEL_CVE_PATCHES="${KERNEL_CVE_PATCHES:-"no"}"
 	declare -g KERNEL_CVE_SERIES="${KERNEL_CVE_SERIES:-"6.18 7.3"}"
 	if [[ "${KERNEL_CVE_PATCHES}" == "yes" ]]; then
