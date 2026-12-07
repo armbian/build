@@ -3,7 +3,7 @@
 declare -g BOARD_NAME="Negroni"
 declare -g BOARD_VENDOR="oneplus"
 declare -g BOARD_MAINTAINER="kwaa"
-declare -g BOARDFAMILY="sm8450-negroni"
+declare -g BOARDFAMILY="sm8450"
 declare -g INTRODUCED="2022"
 declare -g KERNEL_TARGET="edge"
 declare -g KERNEL_TEST_TARGET="edge"
@@ -20,7 +20,7 @@ declare -g EXTRA_BSPDEPS="busybox-static, lz4, mkbootimg, python3"
 
 # Stock ABL does not accept an appended DTB. The kernel replaces the ABL device tree
 # with its built-in Negroni DTB, which also carries the command line (see the
-# sm8450-negroni kernel patches), so there is no armbianEnv.txt.
+# sm8450 kernel patches), so there is no armbianEnv.txt.
 
 function oneplus-negroni_is_userspace_supported() {
 	[[ "${RELEASE}" == "trixie" ]] && return 0
@@ -41,6 +41,7 @@ function post_family_tweaks_bsp__oneplus-negroni_boot() {
 	# ABL concatenates the initramfs directly after its legacy LZ4 vendor ramdisk.
 	install -Dm644 "${src}/initramfs-compress.conf" "${destination}/etc/initramfs-tools/conf.d/negroni-compress"
 	# Grow ext4 inside userdata; never touch the vendor partition table.
+	install -Dm755 "${src}/resize-rootfs" "${destination}/usr/lib/negroni/resize-rootfs"
 	install -Dm644 "${src}/resize-filesystem.conf" \
 		"${destination}/usr/lib/systemd/system/armbian-resize-filesystem.service.d/10-negroni-ufs.conf"
 }
@@ -50,6 +51,11 @@ function post_family_tweaks_bsp__oneplus-negroni_usb_gadget() {
 
 	install -Dm755 "${src}/usb-gadget" "${destination}/usr/lib/negroni/usb-gadget"
 	install -Dm644 "${src}/negroni-usb-gadget.service" "${destination}/usr/lib/systemd/system/negroni-usb-gadget.service"
+}
+
+# As armbian-firstrun-gui does on UEFI images: the root filesystem grows after the first login.
+function post_family_tweaks__oneplus-negroni_defer_resize() {
+	touch "${SDCARD}/root/.defer_rootfs_resize"
 }
 
 function post_family_tweaks__oneplus-negroni_userspace() {

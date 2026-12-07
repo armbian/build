@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WithSalt <sysrun@163.com>
+Date: Tue, 3 Nov 2026 00:52:50 +0800
+Subject: usb: dwc3: finish PHY mode setup before registering xHCI
+
+---
+ drivers/usb/dwc3/core.c | 12 -----
+ drivers/usb/dwc3/drd.c  |  7 ---
+ drivers/usb/dwc3/host.c | 22 ++++++++++
+ 3 files changed, 22 insertions(+), 19 deletions(-)
+
+diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
+index 111111111111..222222222222 100644
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -169,7 +169,6 @@ static void __dwc3_set_mode(struct work_struct *work)
+ 	int ret;
+ 	u32 reg;
+ 	u32 desired_dr_role;
+-	int i;
+ 
+ 	mutex_lock(&dwc->mutex);
+ 	spin_lock_irqsave(&dwc->lock, flags);
+@@ -248,11 +247,6 @@ static void __dwc3_set_mode(struct work_struct *work)
+ 			if (dwc->usb2_phy)
+ 				otg_set_vbus(dwc->usb2_phy->otg, true);
+ 
+-			for (i = 0; i < dwc->num_usb2_ports; i++)
+-				phy_set_mode(dwc->usb2_generic_phy[i], PHY_MODE_USB_HOST);
+-			for (i = 0; i < dwc->num_usb3_ports; i++)
+-				phy_set_mode(dwc->usb3_generic_phy[i], PHY_MODE_USB_HOST);
+-
+ 			if (dwc->dis_split_quirk) {
+ 				reg = dwc3_readl(dwc, DWC3_GUCTL3);
+ 				reg |= DWC3_GUCTL3_SPLITDISABLE;
+@@ -1620,7 +1614,6 @@ static int dwc3_core_init_mode(struct dwc3 *dwc)
+ {
+ 	struct device *dev = dwc->dev;
+ 	int ret;
+-	int i;
+ 
+ 	switch (dwc->dr_mode) {
+ 	case USB_DR_MODE_PERIPHERAL:
+@@ -1640,11 +1633,6 @@ static int dwc3_core_init_mode(struct dwc3 *dwc)
+ 
+ 		if (dwc->usb2_phy)
+ 			otg_set_vbus(dwc->usb2_phy->otg, true);
+-		for (i = 0; i < dwc->num_usb2_ports; i++)
+-			phy_set_mode(dwc->usb2_generic_phy[i], PHY_MODE_USB_HOST);
+-		for (i = 0; i < dwc->num_usb3_ports; i++)
+-			phy_set_mode(dwc->usb3_generic_phy[i], PHY_MODE_USB_HOST);
+-
+ 		ret = dwc3_host_init(dwc);
+ 		if (ret)
+ 			return dev_err_probe(dev, ret, "failed to initialize host\n");
+diff --git a/drivers/usb/dwc3/drd.c b/drivers/usb/dwc3/drd.c
+index 111111111111..222222222222 100644
+--- a/drivers/usb/dwc3/drd.c
++++ b/drivers/usb/dwc3/drd.c
+@@ -331,7 +331,6 @@ void dwc3_otg_update(struct dwc3 *dwc, bool ignore_idstatus)
+ 	u32 reg;
+ 	int id;
+ 	unsigned long flags;
+-	int i;
+ 
+ 	if (dwc->dr_mode != USB_DR_MODE_OTG)
+ 		return;
+@@ -388,12 +387,6 @@ void dwc3_otg_update(struct dwc3 *dwc, bool ignore_idstatus)
+ 		} else {
+ 			if (dwc->usb2_phy)
+ 				otg_set_vbus(dwc->usb2_phy->otg, true);
+-			for (i = 0; i < dwc->num_usb2_ports; i++) {
+-				if (dwc->usb2_generic_phy[i]) {
+-					phy_set_mode(dwc->usb2_generic_phy[i],
+-						     PHY_MODE_USB_HOST);
+-				}
+-			}
+ 		}
+ 		break;
+ 	case DWC3_OTG_ROLE_DEVICE:
+diff --git a/drivers/usb/dwc3/host.c b/drivers/usb/dwc3/host.c
+index 111111111111..222222222222 100644
+--- a/drivers/usb/dwc3/host.c
++++ b/drivers/usb/dwc3/host.c
+@@ -134,6 +134,23 @@ int dwc3_host_init(struct dwc3 *dwc)
+ 	struct platform_device	*xhci;
+ 	int			ret, irq;
+ 	int			prop_idx = 0;
++	int			i;
++
++	/*
++	 * A PHY may need to restore clocks and reset its hardware on a role
++	 * change. Finish this before registering xHCI, whose probe can run
++	 * asynchronously and start transfers as soon as the device is added.
++	 */
++	for (i = 0; i < dwc->num_usb2_ports; i++) {
++		ret = phy_set_mode(dwc->usb2_generic_phy[i], PHY_MODE_USB_HOST);
++		if (ret)
++			return ret;
++	}
++	for (i = 0; i < dwc->num_usb3_ports; i++) {
++		ret = phy_set_mode(dwc->usb3_generic_phy[i], PHY_MODE_USB_HOST);
++		if (ret)
++			return ret;
++	}
+ 
+ 	/*
+ 	 * Some platforms need to power off all Root hub ports immediately after DWC3 set to host
+@@ -219,12 +236,17 @@ int dwc3_host_init(struct dwc3 *dwc)
+ 	return 0;
+ err:
+ 	platform_device_put(xhci);
++	dwc->xhci = NULL;
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(dwc3_host_init);
+ 
+ void dwc3_host_exit(struct dwc3 *dwc)
+ {
++	/* Host initialization can fail before the xHCI device is registered. */
++	if (!dwc->xhci)
++		return;
++
+ 	if (dwc->sys_wakeup)
+ 		device_init_wakeup(&dwc->xhci->dev, false);
+ 
+-- 
+Armbian
+
