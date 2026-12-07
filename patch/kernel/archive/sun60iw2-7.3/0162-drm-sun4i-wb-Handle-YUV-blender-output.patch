@@ -1,0 +1,209 @@
+From f05a94974ea4cb3a5bfca09f1f4e2df18c11bef7 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Mon, 20 Jul 2026 08:56:39 +0200
+Subject: [PATCH 162/211] drm/sun4i: wb: Handle YUV blender output
+
+When the display engine outputs YUV, the writeback engine captures
+YUV 4:4:4 pixels in the blender output encoding, which is always
+BT.709 limited range. Adjust the writeback CSC accordingly:
+- RGB capture converts the blender output back to full range RGB,
+- YUV capture stores the blender output verbatim,
+- capture of RGB blender output is unchanged.
+
+The H6 writeback has no programmable CSC, only a fixed function RGB
+to YUV converter, so reject jobs there when the engine output is not
+RGB.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ drivers/gpu/drm/sun4i/sun4i_framebuffer.c | 62 ++++++++++++++++++++++-
+ drivers/gpu/drm/sun4i/sun50i_wb.c         | 53 +++++++++++++++----
+ 2 files changed, 105 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/gpu/drm/sun4i/sun4i_framebuffer.c b/drivers/gpu/drm/sun4i/sun4i_framebuffer.c
+index b3d76ef9a1ab..5537f45a3bdf 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_framebuffer.c
++++ b/drivers/gpu/drm/sun4i/sun4i_framebuffer.c
+@@ -16,6 +16,66 @@
+ #include "sun4i_drv.h"
+ #include "sun4i_framebuffer.h"
+ 
++static int sun4i_de_check_writebacks(struct drm_device *dev,
++				     struct drm_atomic_commit *state)
++{
++	struct drm_connector_state *new_conn_state;
++	struct drm_connector *connector;
++	int ret, i;
++
++	/*
++	 * A writeback connector's atomic_check() runs during mode_fixup(),
++	 * alongside the display connector sharing its CRTC. If the display
++	 * connector negotiates a new output format in the same commit, the
++	 * writeback connector may be checked before or after that happens,
++	 * depending on iteration order. Re-run it now that mode_fixup() has
++	 * finished and the CRTC state's format is guaranteed final.
++	 */
++	for_each_new_connector_in_state(state, connector, new_conn_state, i) {
++		const struct drm_encoder_helper_funcs *funcs;
++		struct drm_crtc_state *new_crtc_state;
++		struct drm_encoder *encoder;
++
++		if (connector->connector_type != DRM_MODE_CONNECTOR_WRITEBACK ||
++		    !new_conn_state->crtc)
++			continue;
++
++		encoder = new_conn_state->best_encoder;
++		if (!encoder)
++			continue;
++
++		funcs = encoder->helper_private;
++		if (!funcs || !funcs->atomic_check)
++			continue;
++
++		new_crtc_state = drm_atomic_get_new_crtc_state(state,
++							       new_conn_state->crtc);
++
++		ret = funcs->atomic_check(encoder, new_crtc_state,
++					  new_conn_state);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int sun4i_de_atomic_check(struct drm_device *dev,
++				 struct drm_atomic_commit *state)
++{
++	int ret;
++
++	ret = drm_atomic_helper_check_modeset(dev, state);
++	if (ret)
++		return ret;
++
++	ret = sun4i_de_check_writebacks(dev, state);
++	if (ret)
++		return ret;
++
++	return drm_atomic_helper_check_planes(dev, state);
++}
++
+ static const struct drm_framebuffer_funcs sun4i_fb_funcs = {
+ 	.destroy	= drm_gem_fb_destroy,
+ 	.create_handle	= drm_gem_fb_create_handle,
+@@ -53,7 +113,7 @@ sun4i_fb_create(struct drm_device *dev, struct drm_file *file,
+ }
+ 
+ static const struct drm_mode_config_funcs sun4i_de_mode_config_funcs = {
+-	.atomic_check		= drm_atomic_helper_check,
++	.atomic_check		= sun4i_de_atomic_check,
+ 	.atomic_commit		= drm_atomic_helper_commit,
+ 	.fb_create		= sun4i_fb_create,
+ };
+diff --git a/drivers/gpu/drm/sun4i/sun50i_wb.c b/drivers/gpu/drm/sun4i/sun50i_wb.c
+index 1d5b71cfee60..9e541cb87ae9 100644
+--- a/drivers/gpu/drm/sun4i/sun50i_wb.c
++++ b/drivers/gpu/drm/sun4i/sun50i_wb.c
+@@ -37,6 +37,8 @@
+ #include <drm/drm_vblank.h>
+ #include <drm/drm_writeback.h>
+ 
++#include <uapi/linux/media-bus-format.h>
++
+ #include "sun4i_crtc.h"
+ #include "sunxi_engine.h"
+ 
+@@ -222,6 +224,15 @@ static const u32 sun50i_wb_rgb2yuv[2][12] = {
+ 	},
+ };
+ 
++/* Limited-range BT.709 YCbCr to full-range RGB */
++static const u32 sun50i_wb_yuv2rgb[12] = {
++	0x0002542a, 0x00000000, 0x000395e2, 0x00000000,
++	0x0002542a, 0xffff92d2, 0xfffeef27, 0x00000000,
++	0x0002542a, 0x0004398c, 0x00000000, 0x00000000,
++};
++
++static const u32 sun50i_wb_yuv2rgb_d[3] = { 0x40, 0x200, 0x200 };
++
+ static struct sun50i_wb *conn_to_wb(struct drm_connector *conn)
+ {
+ 	struct drm_writeback_connector *wb_conn =
+@@ -391,29 +402,43 @@ static void sun50i_wb_set_scaler(struct sun50i_wb *wb, u32 in_w, u32 in_h,
+ 	sun50i_wb_write(wb, WB_BYPASS, control);
+ }
+ 
+-static void sun50i_wb_set_csc(struct sun50i_wb *wb,
++static void sun50i_wb_set_csc(struct sun50i_wb *wb, u32 in_format,
+ 			      const struct drm_format_info *format,
+ 			      u32 width, u32 height)
+ {
+ 	enum drm_color_encoding encoding;
+-	const u32 *coeff;
++	const u32 *coeff = NULL;
++	const u32 *d = NULL;
+ 	unsigned int i;
+ 
+ 	if (!wb->cfg->has_rcq)
+ 		return;
+ 
+-	if (!format->is_yuv) {
++	if (in_format == MEDIA_BUS_FMT_RGB888_1X24) {
++		if (format->is_yuv) {
++			encoding = width <= 736 && height <= 576 ?
++				   DRM_COLOR_YCBCR_BT601 :
++				   DRM_COLOR_YCBCR_BT709;
++			coeff = sun50i_wb_rgb2yuv[encoding];
++		}
++	} else if (!format->is_yuv) {
++		/* The blender YUV output is always BT.709 limited range. */
++		coeff = sun50i_wb_yuv2rgb;
++		d = sun50i_wb_yuv2rgb_d;
++	}
++
++	/*
++	 * YUV capture of a YUV blender output is stored verbatim, in
++	 * the blender output encoding.
++	 */
++	if (!coeff) {
+ 		sun50i_wb_write(wb, WB_CSC_CTL, 0);
+ 		return;
+ 	}
+ 
+-	encoding = width <= 736 && height <= 576 ?
+-		   DRM_COLOR_YCBCR_BT601 : DRM_COLOR_YCBCR_BT709;
+-	coeff = sun50i_wb_rgb2yuv[encoding];
+-
+ 	sun50i_wb_write(wb, WB_CSC_CTL, 1);
+ 	for (i = 0; i < 3; i++)
+-		sun50i_wb_write(wb, WB_CSC_D(i), 0);
++		sun50i_wb_write(wb, WB_CSC_D(i), d ? d[i] : 0);
+ 	for (i = 0; i < 12; i++)
+ 		sun50i_wb_write(wb, WB_CSC_COEFF(i), coeff[i]);
+ }
+@@ -475,6 +500,15 @@ static int sun50i_wb_encoder_atomic_check(struct drm_encoder *encoder,
+ 	if (!conn_state->writeback_job)
+ 		return 0;
+ 
++	/*
++	 * Writeback without a programmable CSC captures raw blender
++	 * output, which is only meaningful when the engine outputs RGB.
++	 */
++	if (!wb->cfg->has_rcq &&
++	    drm_crtc_state_to_sun4i_crtc_state(crtc_state)->format !=
++	    MEDIA_BUS_FMT_RGB888_1X24)
++		return -EINVAL;
++
+ 	fb = conn_state->writeback_job->fb;
+ 	if (sun50i_wb_format(fb->format->format) == U32_MAX)
+ 		return -EINVAL;
+@@ -658,7 +692,8 @@ static void sun50i_wb_atomic_commit(struct drm_connector *conn,
+ 		sun50i_wb_write(wb, WB_SFTM, 0x20);
+ 
+ 	sun50i_wb_set_scaler(wb, w, h, out_w, out_h, fb->format);
+-	sun50i_wb_set_csc(wb, fb->format, out_w, out_h);
++	sun50i_wb_set_csc(wb, drm_crtc_to_sun4i_crtc(crtc)->engine->format,
++			  fb->format, out_w, out_h);
+ 	if (wb->cfg->has_rcq)
+ 		sun50i_wb_write(wb, WB_START,
+ 				WB_GCTRL_AUTO_GATE | WB_GCTRL_START);

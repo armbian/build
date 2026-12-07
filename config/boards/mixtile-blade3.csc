@@ -100,6 +100,14 @@ function post_config_uboot_target__mixtile_blade3_fancy_mainline_uboot_config() 
 	run_host_command_logged scripts/config --enable CONFIG_BZIP2
 	run_host_command_logged scripts/config --enable CONFIG_ZSTD
 
+	display_alert "u-boot for ${BOARD}/${BRANCH}" "u-boot: enable pwm support" "info" # for fan control
+	run_host_command_logged scripts/config --enable CONFIG_CMD_PWM
+
+	# pwm-fan is on pwm8 (PWM uclass index 0, single channel), 40000ns period, normal polarity; Linux's pwm-fan takes over later
+	display_alert "u-boot for ${BOARD}/${BRANCH}" "u-boot: enable preboot & slow down the fan in preboot" "info"
+	run_host_command_logged scripts/config --enable CONFIG_USE_PREBOOT
+	run_host_command_logged scripts/config --set-str CONFIG_PREBOOT "'pwm config 0 0 40000 5500; pwm enable 0 0'" # inner single quotes required: run_host_command_logged re-parses through bash -c, which would split at ;
+
 	display_alert "u-boot for ${BOARD}/${BRANCH}" "u-boot: enable gpio LED support" "info"
 	run_host_command_logged scripts/config --enable CONFIG_LED
 	run_host_command_logged scripts/config --enable CONFIG_LED_GPIO
@@ -129,6 +137,41 @@ function post_config_uboot_target__mixtile_blade3_fancy_mainline_uboot_config() 
 	done
 	# Auto-enabled by the above, force off...
 	run_host_command_logged scripts/config --disable USB_FUNCTION_FASTBOOT
+
+	return 0
+}
+
+# USB-C1 (fusb302 on i2c1, 1-0022) is the power input, so the board is the sink there and, per USB-C, starts as USB device.
+# tcpm never requests a data role swap by itself, so a dock on USB-C1 (power + DP alt mode + USB) gets no DP and no USB.
+# This udev rule swaps the data role to host when a partner attaches; tcpm only takes it once PD is ready (EAGAIN before).
+# In the BSP package, so installed boards get it on upgrade.
+function post_family_tweaks_bsp__mixtile_blade3_usbc1_data_role_host() {
+	[[ "${BRANCH}" == vendor* ]] && return 0 # mainline tcpm only; not tested with the vendor kernel
+	display_alert "${BOARD}/${BRANCH}" "udev rule: USB-C1 data role to host on attach" "info"
+
+	mkdir -p "${destination}/usr/lib/armbian" "${destination}/etc/udev/rules.d"
+	cat <<- 'USBC1_HOST_SCRIPT' > "${destination}/usr/lib/armbian/mixtile-blade3-usbc1-host"
+		#!/bin/bash
+		# $1: sysfs path of the Type-C partner on USB-C1; swap the port's data role to host
+		export LC_ALL=C # error text matched below
+		partner="$1"
+		port="${partner%/*}"
+		for _ in {1..20}; do
+		    [[ -e "${partner}" ]] || exit 0
+		    grep -q '\[host\]' "${port}/data_role" && exit 0
+		    err="$({ echo host > "${port}/data_role"; } 2>&1)" && exit 0
+		    [[ "${err}" == *"Invalid argument"* ]] && exit 0 # partner without PD (eg. plain charger): no swap possible
+		    [[ "${err}" == *"temporarily unavailable"* ]] || { echo "data role swap failed: ${err}" >&2; exit 1; }
+		    sleep 1 # PD not ready yet
+		done
+		exit 1
+	USBC1_HOST_SCRIPT
+	chmod 0755 "${destination}/usr/lib/armbian/mixtile-blade3-usbc1-host"
+
+	cat <<- 'USBC1_HOST_RULE' > "${destination}/etc/udev/rules.d/90-mixtile-blade3-usbc1-host.rules"
+		# Mixtile Blade 3: USB-C1 is the power input (sink, starts as USB device); become USB host so docks give DP alt mode and USB
+		ACTION=="add", SUBSYSTEM=="typec", ENV{DEVTYPE}=="typec_partner", KERNELS=="1-0022", RUN+="/usr/bin/systemd-run --no-block --collect /usr/lib/armbian/mixtile-blade3-usbc1-host /sys%p"
+	USBC1_HOST_RULE
 
 	return 0
 }

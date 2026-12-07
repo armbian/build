@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mauro De Lucca <1724079+maurodelucca@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:00:00 +0000
+Subject: PCI: sunxi-rc: allow MSI-X on the internal MSI controller
+
+NVMe SSDs that only implement MSI-X (no MSI capability) are close to
+unusable on the Orange Pi 4 Pro (A733). Every few requests stall for
+the full 30 s NVMe timeout and are only recovered by polling:
+
+  nvme nvme0: I/O tag 130 (2082) QID 1 timeout, completion polled
+  nvme nvme0: I/O tag 157 (109d) QID 1 timeout, completion polled
+
+A 1 GB dd read from the drive does not finish within two minutes.
+Seen with a Samsung PM9B1 (MZVL4512HBLU-00BH1, 144d:a80b), which
+exposes MSI-X (67 vectors) and no MSI capability.
+
+sunxi_msi_info only advertises MSI_FLAG_MULTI_PCI_MSI, so the PCI core
+refuses MSI-X on the iMSI-RX domain. The NVMe driver then falls back to
+a single queue on legacy INTx ("1/0/0 default/read/poll queues"). The
+INTx path here is a one-shot latch: it reacts to Assert_INTx only and
+never tracks Deassert, so a completion posted while INTx is still
+asserted raises no new interrupt and is lost until the timeout fires.
+
+The iMSI-RX doorbell does not care whether a write comes from an MSI or
+an MSI-X entry. This is the same controller that the mainline DesignWare
+driver (pcie-designware-host.c) drives with MSI_FLAG_PCI_MSIX set. The
+handler also clears each status bit before dispatching, so no event is
+lost. Advertise MSI_FLAG_PCI_MSIX. The 32 vectors are shared by all
+endpoints, and the NVMe driver sizes its queues to what it is given.
+
+Tested on an Orange Pi 4 Pro (6.6.98-vendor-sun60iw2, Debian trixie,
+Gen3 x1 link):
+- nvme now gets 9 MSI-X vectors: "8/0/0 default/read/poll queues".
+- 0 timeouts at boot or under load (before: several at boot).
+- Sequential read: 20 GB at 615 MB/s, 0 timeouts (before: 1 GB did not
+  finish in 120 s).
+- 8 GB sequential read plus two 4 KiB direct readers in parallel:
+  617 + 40 + 40 MB/s, 0 timeouts.
+
+Upstream: https://github.com/orangepi-xunlong/linux-orangepi/pull/144
+---
+ bsp/drivers/pci/controller/allwinner/pcie-sunxi-rc.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/bsp/drivers/pci/controller/allwinner/pcie-sunxi-rc.c b/bsp/drivers/pci/controller/allwinner/pcie-sunxi-rc.c
+index cc4bb6f..f0ed212 100644
+--- a/bsp/drivers/pci/controller/allwinner/pcie-sunxi-rc.c
++++ b/bsp/drivers/pci/controller/allwinner/pcie-sunxi-rc.c
+@@ -158,7 +158,8 @@ static const struct irq_domain_ops sunxi_msi_domain_ops = {
+ };
+ 
+ static struct msi_domain_info sunxi_msi_info = {
+-	.flags	= (MSI_FLAG_USE_DEF_DOM_OPS | MSI_FLAG_USE_DEF_CHIP_OPS | MSI_FLAG_MULTI_PCI_MSI),
++	.flags	= (MSI_FLAG_USE_DEF_DOM_OPS | MSI_FLAG_USE_DEF_CHIP_OPS |
++		   MSI_FLAG_MULTI_PCI_MSI | MSI_FLAG_PCI_MSIX),
+ 	.chip	= &sunxi_msi_top_chip,
+ };
+ 
+-- 
+Armbian

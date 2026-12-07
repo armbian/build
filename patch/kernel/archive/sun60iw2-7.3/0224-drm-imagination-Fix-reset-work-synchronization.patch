@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Juan Sanchez <juanesf91@gmail.com>
+Date: Sun, 29 Nov 2026 00:09:48 -0300
+Subject: [PATCH] drm/imagination: Fix reset work synchronization
+
+Cancel outside reset_sem and schedule after the queue restart.
+Count reset writers so a failed soft reset coalesces with a hard reset.
+Add KUnit coverage for reset contention.
+
+Signed-off-by: Juan Sanchez <juanesf91@gmail.com>
+---
+ drivers/gpu/drm/imagination/pvr_device.h |  7 ++++
+ drivers/gpu/drm/imagination/pvr_power.c  | 46 ++++++++++++++++++++++--
+ drivers/gpu/drm/imagination/pvr_power.h  |  1 +
+ drivers/gpu/drm/imagination/pvr_queue.c  |  6 ++--
+ drivers/gpu/drm/imagination/pvr_test.c   | 19 ++++++++++
+ 5 files changed, 74 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_device.h b/drivers/gpu/drm/imagination/pvr_device.h
+index ea33a16f3530..dc679eaa2f99 100644
+--- a/drivers/gpu/drm/imagination/pvr_device.h
++++ b/drivers/gpu/drm/imagination/pvr_device.h
+@@ -15,6 +15,7 @@
+ #include <drm/drm_file.h>
+ #include <drm/drm_mm.h>
+ 
++#include <linux/atomic.h>
+ #include <linux/bits.h>
+ #include <linux/compiler_attributes.h>
+ #include <linux/compiler_types.h>
+@@ -335,6 +336,12 @@ struct pvr_device {
+ 	 */
+ 	struct rw_semaphore reset_sem;
+ 
++	/**
++	 * @reset_writers: Number of reset writers that own or wait for
++	 * @reset_sem. A failed soft reset counts itself until it gives up.
++	 */
++	atomic_t reset_writers;
++
+ 	/** @sched_wq: Workqueue for schedulers. */
+ 	struct workqueue_struct *sched_wq;
+ 
+diff --git a/drivers/gpu/drm/imagination/pvr_power.c b/drivers/gpu/drm/imagination/pvr_power.c
+index 6f687db31433..52f13c511c19 100644
+--- a/drivers/gpu/drm/imagination/pvr_power.c
++++ b/drivers/gpu/drm/imagination/pvr_power.c
+@@ -25,6 +25,8 @@
+ #include <linux/types.h>
+ #include <linux/workqueue.h>
+ 
++#include <kunit/visibility.h>
++
+ #define POWER_SYNC_TIMEOUT_US (1000000) /* 1s */
+ 
+ #define WATCHDOG_TIME_MS (500)
+@@ -96,7 +98,8 @@ pvr_power_fw_disable(struct pvr_device *pvr_dev, bool hard_reset, bool rpm_suspe
+ 
+ 	if (!hard_reset) {
+ 		cancel_delayed_work_sync(&pvr_dev->watchdog.work);
+-	cancel_work_sync(&pvr_dev->watchdog.reset_work);
++		if (rpm_suspend)
++			cancel_work_sync(&pvr_dev->watchdog.reset_work);
+ 
+ 		err = pvr_power_request_idle(pvr_dev);
+ 		if (err)
+@@ -272,6 +275,7 @@ pvr_watchdog_init(struct pvr_device *pvr_dev)
+ {
+ 	INIT_DELAYED_WORK(&pvr_dev->watchdog.work, pvr_watchdog_worker);
+ 	INIT_WORK(&pvr_dev->watchdog.reset_work, pvr_lockup_reset_worker);
++	atomic_set(&pvr_dev->reset_writers, 0);
+ 
+ 	return 0;
+ }
+@@ -520,6 +524,22 @@ pvr_power_get_clear(struct pvr_device *pvr_dev)
+ 	return pvr_power_get(pvr_dev);
+ }
+ 
++/**
++ * pvr_reset_should_queue() - Decide if a failed soft reset needs recovery work
++ * @busy: Result of work_busy() for the reset work item.
++ * @reset_writers: Count from &pvr_dev->reset_writers.
++ *
++ * @reset_writers includes the failed soft reset. A value above one means another
++ * reset writer owns or waits for @reset_sem. A running reset work item already
++ * performs a hard reset. Return false in both cases to avoid a second reset.
++ */
++bool
++pvr_reset_should_queue(unsigned int busy, unsigned int reset_writers)
++{
++	return !(busy & WORK_BUSY_RUNNING) && reset_writers == 1;
++}
++EXPORT_SYMBOL_IF_KUNIT(pvr_reset_should_queue);
++
+ /**
+  * pvr_power_reset() - Reset the GPU
+  * @pvr_dev: Device pointer
+@@ -546,7 +566,27 @@ pvr_power_reset(struct pvr_device *pvr_dev, bool hard_reset)
+ 	 */
+ 	WARN_ON(pvr_power_get_clear(pvr_dev));
+ 
+-	down_write(&pvr_dev->reset_sem);
++	/* Count this writer before taking reset_sem so failed soft resets can see it. */
++	atomic_inc(&pvr_dev->reset_writers);
++
++	if (!hard_reset) {
++		unsigned int busy;
++		bool queue;
++
++		cancel_work(&pvr_dev->watchdog.reset_work);
++		if (!down_write_trylock(&pvr_dev->reset_sem)) {
++			busy = work_busy(&pvr_dev->watchdog.reset_work);
++			queue = pvr_reset_should_queue(busy,
++						       atomic_read(&pvr_dev->reset_writers));
++			pvr_power_put(pvr_dev);
++			atomic_dec(&pvr_dev->reset_writers);
++			if (queue)
++				schedule_work(&pvr_dev->watchdog.reset_work);
++			return 0;
++		}
++	} else {
++		down_write(&pvr_dev->reset_sem);
++	}
+ 
+ 	if (pvr_dev->lost) {
+ 		err = -EIO;
+@@ -623,6 +663,7 @@ pvr_power_reset(struct pvr_device *pvr_dev, bool hard_reset)
+ 	enable_irq(pvr_dev->irq);
+ 
+ 	up_write(&pvr_dev->reset_sem);
++	atomic_dec(&pvr_dev->reset_writers);
+ 
+ 	pvr_power_put(pvr_dev);
+ 
+@@ -639,6 +680,7 @@ pvr_power_reset(struct pvr_device *pvr_dev, bool hard_reset)
+ 
+ err_up_write:
+ 	up_write(&pvr_dev->reset_sem);
++	atomic_dec(&pvr_dev->reset_writers);
+ 
+ 	pvr_power_put(pvr_dev);
+ 
+diff --git a/drivers/gpu/drm/imagination/pvr_power.h b/drivers/gpu/drm/imagination/pvr_power.h
+index c34252bda078..e801b5e14e5f 100644
+--- a/drivers/gpu/drm/imagination/pvr_power.h
++++ b/drivers/gpu/drm/imagination/pvr_power.h
+@@ -21,6 +21,7 @@ int pvr_power_device_resume(struct device *dev);
+ int pvr_power_device_idle(struct device *dev);
+ 
+ int pvr_power_reset(struct pvr_device *pvr_dev, bool hard_reset);
++bool pvr_reset_should_queue(unsigned int busy, unsigned int reset_writers);
+ 
+ static __always_inline int
+ pvr_power_get(struct pvr_device *pvr_dev)
+diff --git a/drivers/gpu/drm/imagination/pvr_queue.c b/drivers/gpu/drm/imagination/pvr_queue.c
+index 66fa9732b0e4..1e640e1f7f10 100644
+--- a/drivers/gpu/drm/imagination/pvr_queue.c
++++ b/drivers/gpu/drm/imagination/pvr_queue.c
+@@ -875,9 +875,6 @@ pvr_queue_timedout_job(struct drm_sched_job *s_job)
+ 
+ 	dev_err(sched->dev, "Job timeout\n");
+ 
+-	if (++queue->timeout_streak >= 2)
+-		schedule_work(&pvr_dev->watchdog.reset_work);
+-
+ 	/* Before we stop the scheduler, make sure the queue is out of any list, so
+ 	 * any call to pvr_queue_update_active_state_locked() that might happen
+ 	 * until the scheduler is really stopped doesn't end up re-inserting the
+@@ -916,6 +913,9 @@ pvr_queue_timedout_job(struct drm_sched_job *s_job)
+ 
+ 	drm_sched_start(sched, 0);
+ 
++	if (++queue->timeout_streak >= 2)
++		schedule_work(&pvr_dev->watchdog.reset_work);
++
+ 	return DRM_GPU_SCHED_STAT_RESET;
+ }
+ 
+diff --git a/drivers/gpu/drm/imagination/pvr_test.c b/drivers/gpu/drm/imagination/pvr_test.c
+index 506cfa5a02f1..e4df01812d10 100644
+--- a/drivers/gpu/drm/imagination/pvr_test.c
++++ b/drivers/gpu/drm/imagination/pvr_test.c
+@@ -2,11 +2,13 @@
+ /* Copyright (c) 2025 Imagination Technologies Ltd. */
+ 
+ #include "pvr_device.h"
++#include "pvr_power.h"
+ 
+ #include <linux/errno.h>
+ #include <linux/stddef.h>
+ #include <linux/string.h>
+ #include <linux/types.h>
++#include <linux/workqueue.h>
+ 
+ #include <kunit/test.h>
+ #include <kunit/visibility.h>
+@@ -56,8 +58,25 @@ static void decode_gpuid_string(struct kunit *test)
+ #undef GPUID_TEST_CASE
+ }
+ 
++static void soft_reset_fallback_coalesces_with_hard_reset(struct kunit *test)
++{
++	/* No other writer: keep recovery pending after a failed trylock. */
++	KUNIT_EXPECT_TRUE(test, pvr_reset_should_queue(0, 1));
++
++	/* A reset work item is already running a hard reset. */
++	KUNIT_EXPECT_FALSE(test,
++			   pvr_reset_should_queue(WORK_BUSY_RUNNING, 2));
++
++	/* The watchdog owns reset_sem in a hard reset. */
++	KUNIT_EXPECT_FALSE(test, pvr_reset_should_queue(0, 2));
++
++	/* Another hard reset waits behind reset_sem. */
++	KUNIT_EXPECT_FALSE(test, pvr_reset_should_queue(0, 3));
++}
++
+ static struct kunit_case pvr_tests_cases[] = {
+ 	KUNIT_CASE(decode_gpuid_string),
++	KUNIT_CASE(soft_reset_fallback_coalesces_with_hard_reset),
+ 	{},
+ };
+ 
+-- 
+2.53.0
+

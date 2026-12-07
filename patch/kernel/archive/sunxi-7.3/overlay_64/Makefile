@@ -90,6 +90,7 @@ dtb-$(CONFIG_ARCH_SUNXI) += \
 	sun50i-h616-uart4-pi.dtbo \
 	sun50i-h616-uart4-pi-rts-cts.dtbo \
 	sun50i-h616-uart5.dtbo \
+	sun50i-h616-usb-otg-host.dtbo \
 	sun50i-h616-spi-spidev.dtbo \
 	sun50i-h616-spidev0_0.dtbo \
 	sun50i-h616-spidev1_0.dtbo \
@@ -102,7 +103,9 @@ dtb-$(CONFIG_ARCH_SUNXI) += \
 	sun50i-h616-walnutpi-zerow-expansion.dtbo \
 	sun50i-h616-ws2812.dtbo \
 	sun50i-h616-light.dtbo \
-	sun55i-t527-avaota-a1-disable-lcd.dtbo
+	sun55i-t527-avaota-a1-disable-lcd.dtbo \
+	sun55i-t527-npu.dtbo \
+	sun55i-a527-usb3.dtbo
 
 scr-$(CONFIG_ARCH_SUNXI) += \
 	sun50i-a64-fixup.scr \

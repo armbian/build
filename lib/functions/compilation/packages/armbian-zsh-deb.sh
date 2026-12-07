@@ -166,6 +166,13 @@ compile_armbian-zsh() {
 		add-zsh-hook precmd _armbian_zsh_highlight
 	ARMBIAN_PLUGINS_EOF
 
+	# fastfetch with the Armbian penguin also in new terminal windows: they are not
+	# login shells and do not read /etc/profile.d. A custom file reaches existing users.
+	cat > "${tmp_dir}/${armbian_zsh_dir}"/etc/oh-my-zsh/custom/armbian-fastfetch.zsh <<- 'ARMBIAN_FASTFETCH_EOF'
+		# fastfetch with the Armbian penguin, as in login shells.
+		[[ -r /etc/profile.d/armbian-fastfetch.sh ]] && source /etc/profile.d/armbian-fastfetch.sh
+	ARMBIAN_FASTFETCH_EOF
+
 	cp "${tmp_dir}/${armbian_zsh_dir}"/etc/oh-my-zsh/templates/zshrc.zsh-template "${tmp_dir}/${armbian_zsh_dir}"/etc/skel/.zshrc
 
 	chmod -R g-w,o-w "${tmp_dir}/${armbian_zsh_dir}"/etc/oh-my-zsh/

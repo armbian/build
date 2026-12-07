@@ -115,6 +115,7 @@ function compile_armbian-bsp-cli() {
 		VENDORURL="$VENDORURL"
 		VENDORSUPPORT="$VENDORSUPPORT"
 		VENDORBUGS="$VENDORBUGS"
+		INSTALL_CLONE_SUPPORTED=${INSTALL_CLONE_SUPPORTED:-no}
 	EOF
 
 	# copy general overlay from packages/bsp-cli
@@ -472,6 +473,7 @@ function board_side_bsp_cli_postrm() { # not run here
 		systemctl disable armbian-hardware-monitor.service armbian-hardware-optimize.service > /dev/null 2>&1
 		systemctl disable armbian-zram-config.service armbian-ramlog.service > /dev/null 2>&1
 		systemctl disable armbian-live-patch.service > /dev/null 2>&1
+		update-alternatives --remove newt-palette /etc/newt/palette.armbian > /dev/null 2>&1 || true
 	fi
 }
 
@@ -489,6 +491,9 @@ function board_side_bsp_cli_postinst_base() {
 	if [[ -n "$(grep -w '^ENABLED=false' /etc/default/log2ram 2> /dev/null)" ]]; then
 		sed -i "s/^ENABLED=.*/ENABLED=false/" /etc/default/armbian-ramlog
 	fi
+
+	# libnewt before 0.52.25 (bookworm, noble) reads /etc/newt/palette. Put Armbian colors above Ubuntu magenta (50).
+	update-alternatives --install /etc/newt/palette newt-palette /etc/newt/palette.armbian 60 > /dev/null 2>&1 || true
 
 	# fix boot delay "waiting for suspend/resume device"
 	if [[ -f "/etc/initramfs-tools/initramfs.conf" ]]; then
@@ -518,7 +523,7 @@ function board_side_bsp_cli_postinst_finish() {
 	# armbian-firstlogin adds the first user to these and to the admin groups.
 	armbian_user_groups="audio video plugdev input dialout netdev bluetooth render users games i2c gpio spi"
 	# Create missing groups. This changes no user. udev rules use i2c, gpio and spi.
-	for group in ${armbian_user_groups} docker; do
+	for group in ${armbian_user_groups}; do
 		getent group "${group}" > /dev/null || groupadd --system "${group}" || echo "Warning: Failed to create group ${group}" >&2
 	done
 	# First install only (also the image build): adduser adds new normal users to these groups.
@@ -532,7 +537,7 @@ function board_side_bsp_cli_postinst_finish() {
 	fi
 
 	# Reload services
-	systemctl --no-reload enable armbian-hardware-monitor.service armbian-hardware-optimize.service armbian-zram-config.service armbian-led-state.service > /dev/null 2>&1
+	systemctl --no-reload enable armbian-hardware-monitor.service armbian-hardware-optimize.service armbian-zram-config.service armbian-led-state.service armbian-console-loglevel.service > /dev/null 2>&1
 }
 
 # Helper to add files, from stdin, to the bsp-cli package.
