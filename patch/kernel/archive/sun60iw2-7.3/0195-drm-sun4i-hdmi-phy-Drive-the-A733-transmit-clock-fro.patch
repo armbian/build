@@ -1,0 +1,334 @@
+From 6e30c8fb910879425cc589d2714ca28b20fe8a30 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Sat, 5 Sep 2026 01:35:36 +0200
+Subject: [PATCH 195/211] drm/sun4i: hdmi-phy: Drive the A733 transmit clock
+ from the wrapper PLL
+
+Taking the transmit clock from the CCU looked like a way to avoid porting
+the wrapper's PLL, but the Synopsys PHY never reached lock that way. Run
+it the way the vendor does: program the wrapper PLL for the pixel clock,
+wait for it to lock, then gate its output through.
+
+Three smaller things were needed to get there. The PLL status register
+sits past the end of the register window the older PHYs use, so the A733
+gets a regmap window of its own. The PHY has to leave low power
+consumption mode before it will lock, which is what the SVSRET toggle is
+for. And the mpll table has to be searched for the closest entry rather
+than the next one up, the way the vendor searches it, or a mode lands on
+the settings for the rate above it and the PLL stays unlocked.
+
+The timing controller now takes its pixel clock from the PHY, so both
+sides of the link run from this one PLL.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ drivers/gpu/drm/sun4i/sun8i_dw_hdmi.h  |   3 +
+ drivers/gpu/drm/sun4i/sun8i_hdmi_phy.c | 206 +++++++++++++++++++++++--
+ 2 files changed, 200 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.h b/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.h
+index e937b44c8f09..346be4c0553e 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.h
++++ b/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.h
+@@ -148,7 +148,10 @@
+ 
+ struct sun8i_hdmi_phy;
+ 
++struct regmap_config;
++
+ struct sun8i_hdmi_phy_variant {
++	const struct regmap_config *regmap_config;
+ 	bool has_phy_clk;
+ 	bool has_second_pll;
+ 	bool has_rescal;
+diff --git a/drivers/gpu/drm/sun4i/sun8i_hdmi_phy.c b/drivers/gpu/drm/sun4i/sun8i_hdmi_phy.c
+index 60db989f570a..76c985d93eef 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_hdmi_phy.c
++++ b/drivers/gpu/drm/sun4i/sun8i_hdmi_phy.c
+@@ -3,11 +3,13 @@
+  * Copyright (c) 2018 Jernej Skrabec <jernej.skrabec@siol.net>
+  */
+ 
++#include <linux/bitfield.h>
+ #include <linux/delay.h>
++#include <linux/mfd/syscon.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+-#include <linux/mfd/syscon.h>
+ #include <linux/platform_device.h>
++#include <linux/regmap.h>
+ 
+ #include "sun8i_dw_hdmi.h"
+ 
+@@ -656,6 +658,15 @@ static const struct regmap_config sun8i_hdmi_phy_regmap_config = {
+ 	.name		= "phy"
+ };
+ 
++/* The A733 wrapper is a different block, and reaches a little further. */
++static const struct regmap_config sun60i_a733_hdmi_phy_regmap_config = {
++	.reg_bits	= 32,
++	.val_bits	= 32,
++	.reg_stride	= 4,
++	.max_register	= 0x40,
++	.name		= "phy"
++};
++
+ 
+ /*
+  * The A733 pairs the controller with a Synopsys PHY, reached through the
+@@ -671,9 +682,152 @@ static const struct regmap_config sun8i_hdmi_phy_regmap_config = {
+ #define SUN60I_A733_HDMI_PHY_PAD		0x04
+ #define SUN60I_A733_HDMI_PHY_PAD_GPIO		BIT(0)
+ #define SUN60I_A733_HDMI_PHY_PLL		0x20
++#define SUN60I_A733_HDMI_PHY_PLL_INPUT_DIV2	BIT(1)
++#define SUN60I_A733_HDMI_PHY_PLL_LOCK_MODE	BIT(5)
++#define SUN60I_A733_HDMI_PHY_PLL_UNLOCK_MODE	GENMASK(7, 6)
++#define SUN60I_A733_HDMI_PHY_PLL_N		GENMASK(15, 8)
++#define SUN60I_A733_HDMI_PHY_PLL_P0		GENMASK(22, 16)
+ #define SUN60I_A733_HDMI_PHY_PLL_OUT_GATE	BIT(27)
++#define SUN60I_A733_HDMI_PHY_PLL_LOCK_EN	BIT(29)
++#define SUN60I_A733_HDMI_PHY_PLL_LDO_EN		BIT(30)
++#define SUN60I_A733_HDMI_PHY_PLL_EN		BIT(31)
+ #define SUN60I_A733_HDMI_PHY_CLK		0x24
++#define SUN60I_A733_HDMI_PHY_CLK_SHIFTER_GATE	BIT(7)
+ #define SUN60I_A733_HDMI_PHY_CLK_FROM_CCU	BIT(8)
++#define SUN60I_A733_HDMI_PHY_PLL_LDO		0x28
++#define SUN60I_A733_HDMI_PHY_PLL_PATTERN0	0x2c
++#define SUN60I_A733_HDMI_PHY_PLL_PATTERN1	0x30
++#define SUN60I_A733_HDMI_PHY_PLL_STATUS		0x40
++#define SUN60I_A733_HDMI_PHY_PLL_STATUS_LOCK	BIT(0)
++
++/*
++ * The wrapper's own PLL drives the transmit clock. Its settings are keyed on
++ * the pixel clock and assume the 26 MHz oscillator; the factors are packed
++ * the way the vendor tables carry them, so unpack them on the way out.
++ */
++struct sun60i_a733_hdmi_phy_pll {
++	unsigned long	mpixelclock;
++	u32		factors;
++	u32		ldo;
++	u32		pattern0;
++	u32		pattern1;
++};
++
++static const struct sun60i_a733_hdmi_phy_pll sun60i_a733_hdmi_phy_pll[] = {
++	{  13500000, 0xe8673500, 0x00035000, 0x00000000, 0x30000000 },
++	{  27000000, 0xe8595c00, 0x00035000, 0x80000000, 0x30000000 },
++	{  54000000, 0xe80c1a00, 0x00035000, 0x80000000, 0x30000000 },
++	{  65000000, 0xe8235a00, 0x00035000, 0x80000000, 0x30000000 },
++	{  74250000, 0xe81f5a00, 0x00035000, 0x80000000, 0x30000000 },
++	{ 108000000, 0xe80c3500, 0x00035000, 0x00000000, 0x30000000 },
++	{ 148500000, 0xe80f5a00, 0x00035000, 0x80000000, 0x30000000 },
++	{ 185625000, 0xe80f5a00, 0x00035000, 0x80000000, 0x30000000 },
++	{ 297000000, 0xe807b602, 0x00035000, 0x00000000, 0x30000000 },
++	{ 371250000, 0xe807b602, 0x00035000, 0x00000000, 0x30000000 },
++	{ 594000000, 0xe803b602, 0x00035000, 0x00000000, 0x30000000 },
++};
++
++/* The factors sit in the low half of the packed value. */
++#define SUN60I_A733_PLL_FACTOR_INPUT_DIV2	BIT(1)
++#define SUN60I_A733_PLL_FACTOR_LOCK_MODE	BIT(5)
++#define SUN60I_A733_PLL_FACTOR_UNLOCK_MODE	GENMASK(7, 6)
++#define SUN60I_A733_PLL_FACTOR_N		GENMASK(15, 8)
++#define SUN60I_A733_PLL_FACTOR_P0		GENMASK(22, 16)
++
++static const struct sun60i_a733_hdmi_phy_pll *
++sun60i_a733_hdmi_phy_find_pll(unsigned long rate)
++{
++	const struct sun60i_a733_hdmi_phy_pll *table = sun60i_a733_hdmi_phy_pll;
++	unsigned int last = ARRAY_SIZE(sun60i_a733_hdmi_phy_pll) - 1;
++	unsigned int i;
++
++	if (rate <= table[0].mpixelclock)
++		return &table[0];
++	if (rate >= table[last].mpixelclock)
++		return &table[last];
++
++	for (i = 0; i < last; i++) {
++		if (rate == table[i].mpixelclock)
++			return &table[i];
++		if (rate > table[i].mpixelclock &&
++		    rate < table[i + 1].mpixelclock)
++			return (table[i + 1].mpixelclock - rate) >
++			       (rate - table[i].mpixelclock) ?
++			       &table[i] : &table[i + 1];
++	}
++
++	return &table[last];
++}
++
++static int sun60i_a733_hdmi_phy_pll_enable(struct sun8i_hdmi_phy *phy,
++					   unsigned long rate)
++{
++	const struct sun60i_a733_hdmi_phy_pll *pll;
++	unsigned int val;
++	int ret;
++
++	pll = sun60i_a733_hdmi_phy_find_pll(rate);
++
++	regmap_update_bits(phy->regs, SUN60I_A733_HDMI_PHY_PLL,
++			   SUN60I_A733_HDMI_PHY_PLL_OUT_GATE, 0);
++
++	val = 0;
++	if (pll->factors & SUN60I_A733_PLL_FACTOR_INPUT_DIV2)
++		val |= SUN60I_A733_HDMI_PHY_PLL_INPUT_DIV2;
++	if (pll->factors & SUN60I_A733_PLL_FACTOR_LOCK_MODE)
++		val |= SUN60I_A733_HDMI_PHY_PLL_LOCK_MODE;
++	val |= FIELD_PREP(SUN60I_A733_HDMI_PHY_PLL_UNLOCK_MODE,
++			  FIELD_GET(SUN60I_A733_PLL_FACTOR_UNLOCK_MODE,
++				    pll->factors));
++	val |= FIELD_PREP(SUN60I_A733_HDMI_PHY_PLL_N,
++			  FIELD_GET(SUN60I_A733_PLL_FACTOR_N, pll->factors));
++	val |= FIELD_PREP(SUN60I_A733_HDMI_PHY_PLL_P0,
++			  FIELD_GET(SUN60I_A733_PLL_FACTOR_P0, pll->factors));
++
++	regmap_update_bits(phy->regs, SUN60I_A733_HDMI_PHY_PLL,
++			   SUN60I_A733_HDMI_PHY_PLL_INPUT_DIV2 |
++			   SUN60I_A733_HDMI_PHY_PLL_LOCK_MODE |
++			   SUN60I_A733_HDMI_PHY_PLL_UNLOCK_MODE |
++			   SUN60I_A733_HDMI_PHY_PLL_N |
++			   SUN60I_A733_HDMI_PHY_PLL_P0, val);
++
++	regmap_write(phy->regs, SUN60I_A733_HDMI_PHY_PLL_LDO, pll->ldo);
++	regmap_write(phy->regs, SUN60I_A733_HDMI_PHY_PLL_PATTERN0,
++		     pll->pattern0);
++	regmap_write(phy->regs, SUN60I_A733_HDMI_PHY_PLL_PATTERN1,
++		     pll->pattern1);
++
++	regmap_update_bits(phy->regs, SUN60I_A733_HDMI_PHY_PLL,
++			   SUN60I_A733_HDMI_PHY_PLL_EN |
++			   SUN60I_A733_HDMI_PHY_PLL_LDO_EN,
++			   SUN60I_A733_HDMI_PHY_PLL_EN |
++			   SUN60I_A733_HDMI_PHY_PLL_LDO_EN);
++
++	regmap_update_bits(phy->regs, SUN60I_A733_HDMI_PHY_CLK,
++			   SUN60I_A733_HDMI_PHY_CLK_SHIFTER_GATE,
++			   SUN60I_A733_HDMI_PHY_CLK_SHIFTER_GATE);
++
++	regmap_update_bits(phy->regs, SUN60I_A733_HDMI_PHY_PLL,
++			   SUN60I_A733_HDMI_PHY_PLL_LOCK_EN,
++			   SUN60I_A733_HDMI_PHY_PLL_LOCK_EN);
++
++	ret = regmap_read_poll_timeout(phy->regs,
++				       SUN60I_A733_HDMI_PHY_PLL_STATUS, val,
++				       val & SUN60I_A733_HDMI_PHY_PLL_STATUS_LOCK,
++				       100, 20000);
++	if (ret) {
++		dev_err(phy->dev, "PLL failed to lock for %lu Hz\n", rate);
++		return ret;
++	}
++
++	udelay(20);
++
++	regmap_update_bits(phy->regs, SUN60I_A733_HDMI_PHY_PLL,
++			   SUN60I_A733_HDMI_PHY_PLL_OUT_GATE,
++			   SUN60I_A733_HDMI_PHY_PLL_OUT_GATE);
++
++	return 0;
++}
+ 
+ /*
+  * The transmit resistance is calibrated from the system controller rather
+@@ -1065,6 +1219,32 @@ static const struct sun60i_a733_hdmi_phy_drive sun60i_a733_hdmi_phy_drive[] = {
+ 	{ 340000000, 600000000, 0x0000, 0x80c0, 0x82f6 },
+ };
+ 
++/*
++ * Pick the closest entry rather than the next one up: the settings describe
++ * the divider chain for that rate, so the neighbour below is usually a much
++ * better fit than the neighbour above.
++ */
++static const struct sun60i_a733_hdmi_phy_mpll *
++sun60i_a733_hdmi_phy_find_mpll(unsigned long rate)
++{
++	const struct sun60i_a733_hdmi_phy_mpll *table = sun60i_a733_hdmi_phy_mpll;
++	const struct sun60i_a733_hdmi_phy_mpll *best = table;
++	unsigned long best_delta = ~0UL;
++
++	for (; table->mpixelclock != ~0UL; table++) {
++		unsigned long delta = table->mpixelclock > rate ?
++				      table->mpixelclock - rate :
++				      rate - table->mpixelclock;
++
++		if (delta < best_delta) {
++			best_delta = delta;
++			best = table;
++		}
++	}
++
++	return best;
++}
++
+ static int sun60i_a733_hdmi_phy_config(struct dw_hdmi *hdmi, void *data,
+ 				       const struct drm_display_info *display,
+ 				       const struct drm_display_mode *mode)
+@@ -1074,12 +1254,9 @@ static int sun60i_a733_hdmi_phy_config(struct dw_hdmi *hdmi, void *data,
+ 	const struct sun60i_a733_hdmi_phy_drive *drive = NULL;
+ 	struct sun8i_hdmi_phy *phy = data;
+ 	unsigned int i;
++	int ret;
+ 
+-	for (mpll = sun60i_a733_hdmi_phy_mpll; mpll->mpixelclock != ~0UL; mpll++)
+-		if (mpll->mpixelclock >= clk_rate)
+-			break;
+-	if (mpll->mpixelclock == ~0UL)
+-		return -EINVAL;
++	mpll = sun60i_a733_hdmi_phy_find_mpll(clk_rate);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(sun60i_a733_hdmi_phy_drive); i++)
+ 		if (clk_rate <= sun60i_a733_hdmi_phy_drive[i].max_clock) {
+@@ -1091,10 +1268,19 @@ static int sun60i_a733_hdmi_phy_config(struct dw_hdmi *hdmi, void *data,
+ 
+ 	clk_set_rate(phy->clk_mod, clk_rate);
+ 
++	ret = sun60i_a733_hdmi_phy_pll_enable(phy, clk_rate);
++	if (ret)
++		return ret;
++
+ 	dw_hdmi_phy_gen2_txpwron(hdmi, 0);
+ 	dw_hdmi_phy_gen2_pddq(hdmi, 1);
++
++	/* Leave low power consumption mode before touching the PHY. */
++	dw_hdmi_phy_enable_svsret(hdmi, 0);
++	udelay(5);
++	dw_hdmi_phy_enable_svsret(hdmi, 1);
++
+ 	dw_hdmi_phy_gen2_reset(hdmi);
+-	dw_hdmi_phy_gen2_pddq(hdmi, 0);
+ 	dw_hdmi_phy_i2c_set_addr(hdmi, I2C_ADDR);
+ 
+ 	/* Only 8-bit output is described for now. */
+@@ -1105,6 +1291,7 @@ static int sun60i_a733_hdmi_phy_config(struct dw_hdmi *hdmi, void *data,
+ 	dw_hdmi_phy_i2c_write(hdmi, drive->vlev, 0x0e);
+ 	dw_hdmi_phy_i2c_write(hdmi, drive->sym, 0x09);
+ 
++	dw_hdmi_phy_gen2_pddq(hdmi, 0);
+ 	dw_hdmi_phy_gen2_txpwron(hdmi, 1);
+ 
+ 	return 0;
+@@ -1142,8 +1329,7 @@ static void sun60i_a733_hdmi_phy_init(struct sun8i_hdmi_phy *phy)
+ 			   SUN60I_A733_HDMI_PHY_PLL_OUT_GATE, 0);
+ 
+ 	regmap_update_bits(phy->regs, SUN60I_A733_HDMI_PHY_CLK,
+-			   SUN60I_A733_HDMI_PHY_CLK_FROM_CCU,
+-			   SUN60I_A733_HDMI_PHY_CLK_FROM_CCU);
++			   SUN60I_A733_HDMI_PHY_CLK_FROM_CCU, 0);
+ }
+ 
+ static void sun60i_a733_hdmi_phy_disable(struct dw_hdmi *hdmi, void *data)
+@@ -1193,6 +1379,7 @@ static const struct sun8i_hdmi_phy_variant sun50i_h6_hdmi_phy = {
+ 
+ static const struct sun8i_hdmi_phy_variant sun60i_a733_hdmi_phy = {
+ 	.has_rescal = true,
++	.regmap_config = &sun60i_a733_hdmi_phy_regmap_config,
+ 	.phy_ops = &sun60i_a733_hdmi_phy_ops,
+ 	.phy_init = &sun60i_a733_hdmi_phy_init,
+ };
+@@ -1276,6 +1463,7 @@ static int sun8i_hdmi_phy_probe(struct platform_device *pdev)
+ 				     "Couldn't map the HDMI PHY registers\n");
+ 
+ 	phy->regs = devm_regmap_init_mmio(dev, regs,
++					  phy->variant->regmap_config ?:
+ 					  &sun8i_hdmi_phy_regmap_config);
+ 	if (IS_ERR(phy->regs))
+ 		return dev_err_probe(dev, PTR_ERR(phy->regs),

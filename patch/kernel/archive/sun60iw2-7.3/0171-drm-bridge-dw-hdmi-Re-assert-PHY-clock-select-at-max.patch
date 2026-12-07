@@ -1,0 +1,92 @@
+From a5168574ef57ce3a53a73cfd0bb6bf8c1be314a5 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Mon, 20 Jul 2026 13:41:36 +0200
+Subject: [PATCH 171/211] drm/bridge: dw-hdmi: Re-assert PHY clock select at
+ max TMDS rate
+
+At the top of the supported TMDS rate range (594 MHz), some PHY
+instances need HDMI_3D_TX_PHY_MSM_CTRL's clock select written again
+together with the override bit already used by the sibling
+HDMI_3D_TX_PHY_CKCALCTRL register, for the earlier write at the same
+offset to actually take effect. Lower rates configure correctly with
+a single write.
+
+Gate this behind a plat_data flag rather than applying it
+unconditionally, since other platforms sharing this PHY configure
+function can also legitimately reach 594 MHz and have not been
+verified to need or tolerate the extra write.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ drivers/gpu/drm/bridge/synopsys/dw-hdmi.c | 11 +++++++++++
+ drivers/gpu/drm/bridge/synopsys/dw-hdmi.h |  1 +
+ drivers/gpu/drm/sun4i/sun8i_dw_hdmi.c     |  1 +
+ include/drm/bridge/dw_hdmi.h              |  9 +++++++++
+ 4 files changed, 22 insertions(+)
+
+diff --git a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
+index d243ed0b6ec8..d47b678f0582 100644
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
+@@ -1642,6 +1642,17 @@ static int hdmi_phy_configure_dwc_hdmi_3d_tx(struct dw_hdmi *hdmi,
+ 	dw_hdmi_phy_i2c_write(hdmi, HDMI_3D_TX_PHY_MSM_CTRL_CKO_SEL_FB_CLK,
+ 			      HDMI_3D_TX_PHY_MSM_CTRL);
+ 
++	/*
++	 * At 594 MHz, the highest TMDS rate this PHY supports, some
++	 * instances need the clock select re-asserted together with the
++	 * override bit for it to actually latch.
++	 */
++	if (pdata->phy_max_tmds_msm_ctrl_quirk && mtmdsclock == 594000000UL)
++		dw_hdmi_phy_i2c_write(hdmi,
++				      HDMI_3D_TX_PHY_MSM_CTRL_OVERRIDE |
++				      HDMI_3D_TX_PHY_MSM_CTRL_CKO_SEL_FB_CLK,
++				      HDMI_3D_TX_PHY_MSM_CTRL);
++
+ 	dw_hdmi_phy_i2c_write(hdmi, phy_config->term, HDMI_3D_TX_PHY_TXTERM);
+ 	dw_hdmi_phy_i2c_write(hdmi, phy_config->sym_ctr,
+ 			      HDMI_3D_TX_PHY_CKSYMTXCTRL);
+diff --git a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.h b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.h
+index b16cf6efb8d4..6a6a6195da5e 100644
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.h
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.h
+@@ -1150,6 +1150,7 @@ enum {
+ #define HDMI_3D_TX_PHY_CKCALCTRL_OVERRIDE		BIT(15)
+ 
+ /* HDMI_3D_TX_PHY_MSM_CTRL values */
++#define HDMI_3D_TX_PHY_MSM_CTRL_OVERRIDE		BIT(15)
+ #define HDMI_3D_TX_PHY_MSM_CTRL_MPLL_PH_SEL_CK		BIT(13)
+ #define HDMI_3D_TX_PHY_MSM_CTRL_CKO_SEL_CLK_REF_MPLL	(0 << 1)
+ #define HDMI_3D_TX_PHY_MSM_CTRL_CKO_SEL_OFF		(1 << 1)
+diff --git a/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.c b/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.c
+index 1924cd1fde51..b13f3a9e1b83 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.c
++++ b/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.c
+@@ -313,6 +313,7 @@ static int sun8i_dw_hdmi_bind(struct device *dev, struct device *master,
+ 	 * output is never negotiated in practice.
+ 	 */
+ 	plat_data->ycbcr444_alt_vmap = true;
++	plat_data->phy_max_tmds_msm_ctrl_quirk = true;
+ 	sun8i_hdmi_phy_set_ops(hdmi->phy, plat_data);
+ 
+ 	platform_set_drvdata(pdev, hdmi);
+diff --git a/include/drm/bridge/dw_hdmi.h b/include/drm/bridge/dw_hdmi.h
+index d029a32c03a5..791e9f2617c5 100644
+--- a/include/drm/bridge/dw_hdmi.h
++++ b/include/drm/bridge/dw_hdmi.h
+@@ -148,6 +148,15 @@ struct dw_hdmi_plat_data {
+ 	 */
+ 	bool ycbcr444_alt_vmap;
+ 
++	/*
++	 * Some controller instances need an extra HDMI_3D_TX_PHY_MSM_CTRL
++	 * write at the highest supported TMDS rate (594 MHz), on top of
++	 * the one hdmi_phy_configure_dwc_hdmi_3d_tx() already does for
++	 * every rate. Leave this unset unless verified against the
++	 * specific instance.
++	 */
++	bool phy_max_tmds_msm_ctrl_quirk;
++
+ 	/*
+ 	 * Private data passed to all the .mode_valid() and .configure_phy()
+ 	 * callback functions.
