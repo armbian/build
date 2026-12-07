@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 11:57:50 +0000
+Subject: ALSA: hda: cix-ipbloq: resend the init verbs only to a
+ powered controller
+
+With the board's pin hogs applied under ACPI the HDA controller finds
+its codec (an ALC269; before, "no codecs found"), and the first deep
+suspend then died in resume:
+
+  SError Interrupt on CPU0, code 0xbe000011
+  pc : snd_hdac_aligned_read+0x18
+  azx_send_cmd <- cix_ipbloq_hda_send_init_verbs <- cix_ipbloq_hda_resume
+
+The system resume calls pm_runtime_force_resume() and then sends the
+board's init verbs. When the controller was runtime-suspended before
+the system sleep (idle audio, the usual case), pm_runtime_force_resume()
+leaves it suspended, with its clocks off, so the first register access
+of the verbs faulted. The cix-7.3 driver (CIX's DPTSW-26459 rework) sends no init
+verbs on resume at all, so only cix-6.18 needs this.
+
+Send them on system resume only when the controller is running and not
+runtime-suspended; otherwise mark them pending and send them from the
+next runtime resume, after azx_init_chip().
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ sound/hda/controllers/hda_cix_ipbloq.c | 21 ++++++++++++++++++---
+ 1 file changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/sound/hda/controllers/hda_cix_ipbloq.c b/sound/hda/controllers/hda_cix_ipbloq.c
+index b453ab410..91aff6074 100644
+--- a/sound/hda/controllers/hda_cix_ipbloq.c
++++ b/sound/hda/controllers/hda_cix_ipbloq.c
+@@ -54,6 +54,7 @@ struct cix_ipbloq_hda {
+ 	struct gpio_desc *depop_mute_gpiod;
+ 
+ 	const char *sname;
++	bool init_verbs_pending;	/* resend at the next runtime resume */
+ };
+ 
+ static const struct hda_controller_ops cix_ipbloq_hda_ops;
+@@ -929,8 +930,17 @@ static int __maybe_unused cix_ipbloq_hda_resume(struct device *dev)
+ 		return rc;
+ 	snd_power_change_state(card, SNDRV_CTL_POWER_D0);
+ 
+-	/* Resend init verbs after resume */
+-	cix_ipbloq_hda_send_init_verbs(hda);
++	/*
++	 * Resend the init verbs after resume, but only to a powered controller.
++	 * If it was runtime-suspended when the system went to sleep,
++	 * pm_runtime_force_resume() leaves it suspended with its clocks off,
++	 * and the first command faulted (SError in snd_hdac_aligned_read from
++	 * azx_send_cmd). Send them at its next runtime resume instead.
++	 */
++	if (chip->running && !pm_runtime_suspended(dev))
++		cix_ipbloq_hda_send_init_verbs(hda);
++	else
++		hda->init_verbs_pending = true;
+ 
+ 	return 0;
+ }
+@@ -982,8 +992,13 @@ static int __maybe_unused cix_ipbloq_hda_runtime_resume(struct device *dev)
+ 		return rc;
+ 	}
+ 
+-	if (chip && chip->running)
++	if (chip && chip->running) {
+ 		azx_init_chip(chip, 1);
++		if (hda->init_verbs_pending) {
++			hda->init_verbs_pending = false;
++			cix_ipbloq_hda_send_init_verbs(hda);
++		}
++	}
+ 
+ 	return 0;
+ }
