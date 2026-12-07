@@ -1,0 +1,287 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Igor Pecovnik <igor@armbian.com>
+Date: Mon, 7 Dec 2026 07:52:58 +0100
+Subject: [PATCH] hwrng: spacemit: add K1 hardware random number generator
+ driver
+
+Port the vendor driver from the SpacemiT 6.6 BSP (linux-bianbu).
+Return -EIO when the hardware fails, instead of unset data. Drop the
+unused DMA path and the lock: the hwrng core serializes reads. Sleep
+in the status polls, honor wait, and bound the repeated-value retries.
+Credit half entropy: the generator takes a time-based seed.
+
+Signed-off-by: Igor Pecovnik <igor@armbian.com>
+---
+ drivers/char/hw_random/Kconfig         |  12 ++
+ drivers/char/hw_random/Makefile        |   1 +
+ drivers/char/hw_random/spacemit-crng.c | 229 +++++++++++++++++++++++++
+ 3 files changed, 242 insertions(+)
+ create mode 100644 drivers/char/hw_random/spacemit-crng.c
+
+diff --git a/drivers/char/hw_random/Kconfig b/drivers/char/hw_random/Kconfig
+index d310899..38920b7 100644
+--- a/drivers/char/hw_random/Kconfig
++++ b/drivers/char/hw_random/Kconfig
+@@ -648,6 +648,18 @@ config HW_RANDOM_QCOM
+ 	  To compile this driver as a module, choose M here. The
+ 	  module will be called qcom-rng. If unsure, say N.
+ 
++config HW_RANDOM_SPACEMIT
++	tristate "SpacemiT K1 Random Number Generator support"
++	depends on ARCH_SPACEMIT || SOC_SPACEMIT || COMPILE_TEST
++	depends on HAS_IOMEM
++	default HW_RANDOM
++	help
++	  This driver provides support for the hardware random number
++	  generator in the SpacemiT K1 SoC.
++
++	  To compile this driver as a module, choose M here.
++	  The module will be called spacemit-crng.
++
+ endif # HW_RANDOM
+ 
+ config UML_RANDOM
+diff --git a/drivers/char/hw_random/Makefile b/drivers/char/hw_random/Makefile
+index 8fce2aa..e25a6d5 100644
+--- a/drivers/char/hw_random/Makefile
++++ b/drivers/char/hw_random/Makefile
+@@ -55,3 +55,4 @@ obj-$(CONFIG_HW_RANDOM_ROCKCHIP) += rockchip-rng.o
+ obj-$(CONFIG_HW_RANDOM_JH7110) += jh7110-trng.o
+ obj-$(CONFIG_HW_RANDOM_XILINX) += xilinx-trng.o
+ obj-$(CONFIG_HW_RANDOM_QCOM) += qcom-rng.o
++obj-$(CONFIG_HW_RANDOM_SPACEMIT) += spacemit-crng.o
+diff --git a/drivers/char/hw_random/spacemit-crng.c b/drivers/char/hw_random/spacemit-crng.c
+new file mode 100644
+index 0000000..902f2be
+--- /dev/null
++++ b/drivers/char/hw_random/spacemit-crng.c
+@@ -0,0 +1,229 @@
++// SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2024 Spacemit corporation.
++
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/err.h>
++#include <linux/hw_random.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++
++#define RNG_SQU_CTRL		0x44
++#define RNG_CTRL		0xc0
++#define RNG_DATA		0xc4
++#define RNG_SEED_VAL		0xc8
++
++#define SQU_CTRL_FIFO_CLR	BIT(30)
++#define CTRL_RNG_EN		BIT(0)
++#define CTRL_RNG_SEED_EN	BIT(1)
++#define CTRL_RNG_SEED_VALID	BIT(30)
++#define CTRL_RNG_VALID		BIT(31)
++
++#define RNG_POLL_US		200
++#define RNG_TIMEOUT_US		100000
++/* Busy poll before a sleeping poll, and the limit without wait. */
++#define RNG_FAST_US		500
++/* Reads of a value equal to the previous one, before -EIO. */
++#define RNG_DUP_RETRIES		16
++/* Bytes per generator run: the vendor driver restarts after 16 bytes. */
++#define RNG_CHUNK		16
++/*
++ * Entropy per 1024 bits. The generator takes a time-based seed, and its
++ * design is not documented: do not credit full entropy.
++ */
++#define RNG_QUALITY		512
++
++#define to_spacemit_crng(p)	container_of(p, struct spacemit_crng, rng)
++
++struct spacemit_crng {
++	void __iomem *base;
++	struct device *dev;
++	struct hwrng rng;
++};
++
++static void spacemit_crng_clr_fifo(struct spacemit_crng *priv)
++{
++	u32 val;
++
++	val = readl(priv->base + RNG_SQU_CTRL);
++	writel(val | SQU_CTRL_FIFO_CLR, priv->base + RNG_SQU_CTRL);
++}
++
++static void spacemit_crng_stop(struct spacemit_crng *priv)
++{
++	u32 val;
++
++	spacemit_crng_clr_fifo(priv);
++
++	val = readl(priv->base + RNG_CTRL);
++	val &= ~(CTRL_RNG_EN | CTRL_RNG_VALID | CTRL_RNG_SEED_EN | CTRL_RNG_SEED_VALID);
++	writel(val, priv->base + RNG_CTRL);
++}
++
++/*
++ * Wait for a RNG_CTRL status bit. Poll fast first: the generator gives
++ * new data only for a short time after the bit is set, and a sleeping
++ * poll misses it (the data reads then repeat). The bit is set after about
++ * 100 us. The hwrng core serializes the read callback and calls it in
++ * process context, so the long wait can sleep.
++ * Without wait: -EAGAIN when the bit is not set after the fast poll.
++ */
++static int spacemit_crng_wait_ctrl(struct spacemit_crng *priv, u32 mask, bool wait)
++{
++	u32 val;
++
++	if (!readl_poll_timeout_atomic(priv->base + RNG_CTRL, val, val & mask,
++				       1, RNG_FAST_US))
++		return 0;
++	if (!wait)
++		return -EAGAIN;
++
++	return readl_poll_timeout(priv->base + RNG_CTRL, val, val & mask,
++				  RNG_POLL_US, RNG_TIMEOUT_US);
++}
++
++/* Load a software seed, then start the generator. */
++static int spacemit_crng_start(struct spacemit_crng *priv, bool wait)
++{
++	u32 val;
++	int ret;
++
++	writel((u32)ktime_to_us(ktime_get()), priv->base + RNG_SEED_VAL);
++
++	val = readl(priv->base + RNG_CTRL);
++	writel(val | CTRL_RNG_SEED_EN, priv->base + RNG_CTRL);
++
++	ret = spacemit_crng_wait_ctrl(priv, CTRL_RNG_SEED_VALID, wait);
++	if (ret)
++		return ret;
++
++	val = readl(priv->base + RNG_CTRL);
++	writel(val | CTRL_RNG_EN, priv->base + RNG_CTRL);
++
++	return spacemit_crng_wait_ctrl(priv, CTRL_RNG_VALID, wait);
++}
++
++/* Read a value that differs from the previous one. */
++static int spacemit_crng_read_new(struct spacemit_crng *priv, u32 *val, u32 old)
++{
++	int tries;
++
++	for (tries = 0; tries < RNG_DUP_RETRIES; tries++) {
++		spacemit_crng_clr_fifo(priv);
++		*val = readl(priv->base + RNG_DATA);
++		if (*val != old)
++			return 0;
++	}
++
++	return -EIO;
++}
++
++/* Fill buf with size bytes, size at most RNG_CHUNK. */
++static int spacemit_crng_chunk(struct spacemit_crng *priv, u8 *buf, size_t size,
++			       bool wait)
++{
++	u32 val, old = 0;
++	size_t n, i;
++	int ret;
++
++	ret = spacemit_crng_start(priv, wait);
++	if (ret == -ETIMEDOUT) {
++		dev_dbg(priv->dev, "timeout, restarting the generator\n");
++		spacemit_crng_stop(priv);
++		ret = spacemit_crng_start(priv, wait);
++		if (ret == -ETIMEDOUT)
++			dev_err(priv->dev, "timeout, RNG_CTRL 0x%08x\n",
++				readl(priv->base + RNG_CTRL));
++	}
++	if (ret)
++		return ret;
++
++	for (n = 0; n < size; n += 4) {
++		ret = spacemit_crng_read_new(priv, &val, old);
++		if (ret)
++			return ret;
++		for (i = 0; i < 4 && n + i < size; i++)
++			buf[n + i] = val >> (8 * i);
++		old = val;
++	}
++
++	return 0;
++}
++
++static int spacemit_crng_read(struct hwrng *rng, void *data, size_t max, bool wait)
++{
++	struct spacemit_crng *priv = to_spacemit_crng(rng);
++	u8 *buf = data;
++	size_t done = 0, size;
++	int ret;
++
++	while (done < max) {
++		size = min_t(size_t, max - done, RNG_CHUNK);
++		ret = spacemit_crng_chunk(priv, buf + done, size, wait);
++		spacemit_crng_stop(priv);
++		if (ret) {
++			if (done)
++				return done;
++			/* hwrng core: 0 means no data yet */
++			return ret == -EAGAIN ? 0 : -EIO;
++		}
++		done += size;
++	}
++
++	return done;
++}
++
++static int spacemit_crng_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct spacemit_crng *priv;
++	struct reset_control *reset;
++	struct clk *clk;
++
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	priv->dev = dev;
++	priv->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(priv->base))
++		return PTR_ERR(priv->base);
++
++	clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "cannot enable the clock\n");
++
++	reset = devm_reset_control_get_optional_shared_deasserted(dev, NULL);
++	if (IS_ERR(reset))
++		return dev_err_probe(dev, PTR_ERR(reset), "cannot deassert the reset\n");
++
++	priv->rng.name = pdev->name;
++	priv->rng.read = spacemit_crng_read;
++	priv->rng.quality = RNG_QUALITY;
++
++	return devm_hwrng_register(dev, &priv->rng);
++}
++
++static const struct of_device_id spacemit_crng_of_match[] = {
++	{ .compatible = "spacemit,hw_crng" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, spacemit_crng_of_match);
++
++static struct platform_driver spacemit_crng_driver = {
++	.driver = {
++		.name = "spacemit_hwcrng",
++		.of_match_table = spacemit_crng_of_match,
++	},
++	.probe = spacemit_crng_probe,
++};
++module_platform_driver(spacemit_crng_driver);
++
++MODULE_DESCRIPTION("SpacemiT K1 hardware random number generator");
++MODULE_LICENSE("GPL");
