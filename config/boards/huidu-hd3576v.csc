@@ -2,7 +2,7 @@
 BOARD_NAME="HD-3576V"
 BOARD_VENDOR="huidu"
 BOARDFAMILY="rk35xx"
-BOARD_MAINTAINER="liamhnam"
+BOARD_MAINTAINER=""
 INTRODUCED="2026"
 BOOTCONFIG="huidu-hd3576v-rk3576_defconfig"
 # vendor 6.1 only: RK628 (HDMI-IN + LVDS/GVI bridge), NPU, MPP, Mali need the Rockchip BSP kernel
