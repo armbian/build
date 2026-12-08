@@ -87,6 +87,7 @@ EXCLUDE=(
 
 export GIT_TERMINAL_PROMPT=0
 DRY=
+TEMP_CLONE=
 QUIET=
 
 die() {
@@ -469,6 +470,8 @@ update() {
 		g rebase --abort 2> /dev/null
 		return 3
 	fi
+	# A temporary clone only gives: it writes nothing into $HOME.
+	[[ -n $TEMP_CLONE ]] && return 0
 	if [[ -n $(g diff --name-only "$before" HEAD) ]]; then
 		[[ -n $DRY ]] && echo "Would change in $HOME (from other systems):"
 		apply "$before" || return 1
@@ -492,6 +495,34 @@ cmd_pull() {
 	[[ -n $DRY ]] || say "Up to date."
 }
 
+# From a temporary clone: copy the repository into $HOME. Replaced files go to
+# $BACKUP. In a terminal: show what changes, then ask.
+cmd_pull_temp() {
+	local preview answer
+	preview=$(
+		DRY=1
+		apply all
+		tb_import
+	) || return 1
+	if [[ -z $preview ]]; then
+		echo "Nothing changes in $HOME."
+		return 0
+	fi
+	echo "Would write to $HOME:"
+	echo "$preview"
+	[[ -n $DRY ]] && return 0
+	if [[ -t 0 && -t 1 ]]; then
+		read -r -p "Copy into $HOME? [y/N] " answer
+		if [[ $answer != [yY]* ]]; then
+			echo "Nothing changed."
+			return 0
+		fi
+	fi
+	apply all || return 1
+	tb_import || return 1
+	echo "Done. Replaced files are in $BACKUP."
+}
+
 cmd_push() {
 	local files
 	update_or_die
@@ -511,6 +542,43 @@ cmd_push() {
 	fi
 	net push -q -u origin HEAD || die "Push failed. To get push access, run: armbian-dotfiles auth"
 	say "Pushed. Files changed: $(wc -l <<< "$files")"
+}
+
+# No clone in $HOME: push from a temporary clone, deleted at exit. For a system
+# that only gives its dotfiles, such as a workstation.
+temp_clone() {
+	local url
+	url=$(repo_url "$1")
+	TEMP_CLONE=$(mktemp -d) || die "mktemp failed"
+	trap 'rm -rf "$TEMP_CLONE"' EXIT
+	CLONE="$TEMP_CLONE/repo"
+	REPO=$CLONE
+	echo "Repository: $url (temporary clone)"
+	timeout 120 git clone -q "$url" "$REPO" || die "Cannot clone $url"
+}
+
+# In a terminal: show what goes to the repository, then ask before the push.
+cmd_push_ask() {
+	local preview answer
+	need_repo
+	preview=$(
+		DRY=1
+		dry_copy
+		commit
+	) || return 1
+	echo "$preview"
+	if [[ $preview != "Nothing new for the repository." ]]; then
+		read -r -p "Push? [y/N] " answer
+		if [[ $answer != [yY]* ]]; then
+			echo "Nothing pushed."
+			if [[ -z $TEMP_CLONE ]]; then
+				echo "The next sync (at logout) pushes these files."
+				echo "To keep a file out, add it to $CLONE/$IGNORE."
+			fi
+			return 0
+		fi
+	fi
+	cmd_push
 }
 
 # A path in $HOME that EXCLUDE keeps out: the path, or a directory above it.
@@ -731,7 +799,13 @@ usage() {
 		                systems, and push (the user service runs it)
 		  status        Show what the next sync puts into the repository
 		  add <path>    Add a file or directory of \$HOME to the settings
-		  pull          Save and get, without a push
+		  push [<user> | <host>/<user> | <url>]
+		                Show what goes to the repository, ask, then push.
+		                Without a clone in \$HOME: a temporary clone, deleted
+		                after the push. Nothing in \$HOME changes.
+		  pull [<user> | <host>/<user> | <url>]
+		                Save and get, without a push. Without a clone in
+		                \$HOME: copy a temporary clone into \$HOME, then delete it.
 		  auth          Get push access: gh for GitHub, else an SSH key
 		  create [<host>]
 		                Make the repository (GitHub, with gh), then init
@@ -771,8 +845,22 @@ case $1 in
 	init) cmd_init "$2" ;;
 	create) cmd_create "$2" ;;
 	status) cmd_status ;;
-	pull) cmd_pull ;;
-	push) cmd_push ;;
+	pull)
+		if [[ -d $CLONE/.git ]]; then
+			cmd_pull
+		else
+			temp_clone "$2"
+			cmd_pull_temp
+		fi
+		;;
+	push)
+		[[ -d $CLONE/.git ]] || temp_clone "$2"
+		if [[ -z $DRY && -t 0 && -t 1 ]]; then
+			cmd_push_ask
+		else
+			cmd_push
+		fi
+		;;
 	add) shift && cmd_add "$@" ;;
 	auth) cmd_auth ;;
 	sync)
