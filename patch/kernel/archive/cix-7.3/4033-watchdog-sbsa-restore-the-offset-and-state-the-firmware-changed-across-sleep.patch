@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:30:16 +0000
+Subject: watchdog: sbsa: restore the offset and state the firmware
+ changed across sleep
+
+On the Orange Pi 6 (CIX Sky1, ACPI), a warm reboot after a deep-suspend
+resume resets the board at the moment systemd hands the hardware watchdog
+over for the reboot ("watchdog: watchdog0: watchdog did not stop!" is cut
+off mid-line by the firmware banner). The kernel never reaches its device
+shutdown, so the NVMe drive gets no shutdown notification and counts an
+unsafe shutdown. Warm reboots without a suspend first reach "reboot:
+Restarting system" as usual.
+
+The driver stops the watchdog at suspend and only re-enables it at
+resume, assuming the offset register (WOR) kept the value Linux wrote.
+Firmware that powers the watchdog down for system sleep, or uses it
+itself, can hand it back with another offset or even enabled. The next
+enable, by a watchdog daemon or by systemd at shutdown, refreshes it with
+that offset, and a short one fires at once. The line this patch logs
+at resume shows which of these the firmware did.
+
+Remember the offset Linux writes. At resume, say what the firmware left
+if it is not what Linux left, disable the watchdog, write the offset
+back, and enable it again only if it was running. At start, put the
+offset back first if something changed it.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ drivers/watchdog/sbsa_gwdt.c | 39 ++++++++++++++++++++++++++++++++----
+ 1 file changed, 35 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/watchdog/sbsa_gwdt.c b/drivers/watchdog/sbsa_gwdt.c
+index 711b0cc60..49247fa59 100644
+--- a/drivers/watchdog/sbsa_gwdt.c
++++ b/drivers/watchdog/sbsa_gwdt.c
+@@ -87,6 +87,7 @@
+  *			indicate whether to adjust wdd->timeout to avoid a race with WS0
+  * @refresh_base:	Virtual address of the watchdog refresh frame
+  * @control_base:	Virtual address of the watchdog control frame
++ * @wor:		offset last written to WOR, to restore it after firmware
+  */
+ struct sbsa_gwdt {
+ 	struct watchdog_device	wdd;
+@@ -95,6 +96,7 @@ struct sbsa_gwdt {
+ 	bool			need_ws0_race_workaround;
+ 	void __iomem		*refresh_base;
+ 	void __iomem		*control_base;
++	u64			wor;
+ };
+ 
+ #define DEFAULT_TIMEOUT		10 /* seconds */
+@@ -140,6 +142,7 @@ static u64 sbsa_gwdt_reg_read(struct sbsa_gwdt *gwdt)
+ 
+ static void sbsa_gwdt_reg_write(u64 val, struct sbsa_gwdt *gwdt)
+ {
++	gwdt->wor = gwdt->version == 0 ? (u32)val : val;
+ 	if (gwdt->version == 0)
+ 		writel((u32)val, gwdt->control_base + SBSA_GWDT_WOR);
+ 	else
+@@ -247,6 +250,14 @@ static void sbsa_gwdt_get_version(struct watchdog_device *wdd)
+ static int sbsa_gwdt_start(struct watchdog_device *wdd)
+ {
+ 	struct sbsa_gwdt *gwdt = watchdog_get_drvdata(wdd);
++	u64 wor = sbsa_gwdt_reg_read(gwdt);
++
++	/* never enable it with an offset Linux did not set */
++	if (wor != gwdt->wor) {
++		dev_info(wdd->parent, "start: WOR 0x%llx, Linux set 0x%llx, restoring\n",
++			 wor, gwdt->wor);
++		sbsa_gwdt_reg_write(gwdt->wor, gwdt);
++	}
+ 
+ 	/* writing WCS will cause an explicit watchdog refresh */
+ 	writel(SBSA_GWDT_WCS_EN, gwdt->control_base + SBSA_GWDT_WCS);
+@@ -409,13 +420,33 @@ static int __maybe_unused sbsa_gwdt_suspend(struct device *dev)
+ 	return 0;
+ }
+ 
+-/* Enable watchdog if necessary */
++/*
++ * Put the watchdog back the way Linux left it. Firmware that powers the
++ * watchdog down for system sleep, or uses it itself, can hand it back with
++ * another offset (WOR) or even enabled. Enabling it later (when a watchdog
++ * daemon or systemd opens it, e.g. at shutdown) then refreshes it with that
++ * offset, and a short one resets the system at once, before the kernel has
++ * shut the devices down. Say what was found, so a log can tell.
++ */
+ static int __maybe_unused sbsa_gwdt_resume(struct device *dev)
+ {
+ 	struct sbsa_gwdt *gwdt = dev_get_drvdata(dev);
+-
+-	if (watchdog_hw_running(&gwdt->wdd))
+-		sbsa_gwdt_start(&gwdt->wdd);
++	struct watchdog_device *wdd = &gwdt->wdd;
++	u32 wcs = readl(gwdt->control_base + SBSA_GWDT_WCS);
++	u64 wor = sbsa_gwdt_reg_read(gwdt);
++
++	/* suspend left it disabled, with the offset Linux last wrote */
++	if (wor != gwdt->wor ||
++	    (wcs & (SBSA_GWDT_WCS_EN | SBSA_GWDT_WCS_WS0 | SBSA_GWDT_WCS_WS1)))
++		dev_info(dev,
++			 "resume: firmware left WCS 0x%x WOR 0x%llx (Linux left 0x0, 0x%llx), restoring\n",
++			 wcs, wor, gwdt->wor);
++
++	/* writing WCS is an explicit refresh: disable first, then set WOR */
++	sbsa_gwdt_stop(wdd);
++	sbsa_gwdt_set_timeout(wdd, wdd->timeout);
++	if (watchdog_hw_running(wdd))
++		sbsa_gwdt_start(wdd);
+ 
+ 	return 0;
+ }
