@@ -422,6 +422,34 @@ geolocate() {
 	return 1
 }
 
+# Install the translations for locale $1 on desktop images. Ubuntu ships them
+# in language packs, Debian only the extras (office, mail, spelling). Without
+# a network, the setup continues without them.
+install_translations() {
+	local lang=${1%%[.@]*} pkgs=() p
+	[[ "${desktop_dm:-none}" != none && -n "$lang" && "$lang" != C && "$lang" != POSIX && "$lang" != en_* ]] || return 0
+	local ll=${lang%%_*} region=${lang#*_}
+	region=${region,,}
+	if command -v check-language-support > /dev/null; then
+		mapfile -t pkgs < <(check-language-support -l "$ll" 2> /dev/null | tr ' ' '\n')
+	else
+		for p in libreoffice-core:libreoffice-l10n thunderbird:thunderbird-l10n firefox-esr:firefox-esr-l10n :hunspell; do
+			[[ -z ${p%%:*} ]] || dpkg-query -W -f '${db:Status-Abbrev}' "${p%%:*}" 2> /dev/null | grep -q '^ii' || continue
+			pkgs+=("${p#*:}-$ll-$region" "${p#*:}-$ll")
+		done
+	fi
+	# Keep the names that the repository has: Debian names some with a region.
+	mapfile -t pkgs < <(for p in "${pkgs[@]}"; do [[ -n $p ]] && apt-cache show "$p" > /dev/null 2>&1 && echo "$p"; done)
+	((${#pkgs[@]})) || return 0
+	echo "Installing translations: ${pkgs[*]}"
+	{
+		apt-get -o DPkg::Lock::Timeout=300 update &&
+			DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 -y install "${pkgs[@]}"
+	} 2>&1 | logger -t armbian-firstlogin
+	((PIPESTATUS[0] == 0)) || echo "Warning: translations not installed, the setup continues"
+	return 0
+}
+
 set_timezone_and_locales() {
 
 	# Grab this machine's public IP address
@@ -703,24 +731,8 @@ set_timezone_and_locales() {
 		fi
 		echo -e "Generating locales: \x1B[92m${LOCALES}\x1B[0m"
 		locale-gen "${LOCALES}" > /dev/null 2>&1
-
-		# setting detected locales only for user (idempotent)
-		for rcfile in /home/"$RealUserName"/.bashrc /home/"$RealUserName"/.xsessionrc; do
-			if [[ ! -e "$rcfile" ]]; then
-				# Create empty file with proper ownership before appending; leave
-				# ownership alone if the file already exists (user may have customized).
-				touch -- "$rcfile"
-				chown -- "$RealUserName":"$RealUserName" "$rcfile"
-			fi
-			if ! grep -q "^export LC_ALL=$LOCALES" "$rcfile" 2>/dev/null; then
-				{
-					cat -- "$rcfile"
-					echo "export LC_ALL=$LOCALES"
-					echo "export LANG=$LOCALES"
-					echo "export LANGUAGE=$LOCALES"
-				} > "${rcfile}.tmp" && atomic_write "${rcfile}.tmp" "$rcfile" "" "$RealUserName:$RealUserName" || return 1
-			fi
-		done
+		# /etc/default/locale sets the language for all sessions.
+		install_translations "${LOCALES}"
 
 	fi
 }
