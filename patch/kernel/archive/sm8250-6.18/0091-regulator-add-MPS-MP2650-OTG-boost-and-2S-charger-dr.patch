@@ -11,7 +11,9 @@ The driver registers the OTG boost as a regulator and a power_supply
 "mp2650-charger" with a fixed profile at or below the vendor values:
 4.35 V/cell float, 1.1 A charge, 2 A input. Every write is read back.
 A mismatch latches charging off. The chip watchdog (40 s) stays on, so
-the chip returns to its power-on profile if Linux stops. Charging needs
+the chip returns to its power-on profile if Linux stops. At suspend the
+driver stops charging and turns the watchdog off, and refuses to suspend
+if the read-back does not confirm it; resume reprograms both. Charging needs
 a bq28z610-0 gauge reading between 0 and 45 C. OTG and charging never
 run at the same time.
 
@@ -22,8 +24,8 @@ Signed-off-by: matsta10 <1782841+matsta10@users.noreply.github.com>
 ---
  drivers/regulator/Kconfig                |  10 +
  drivers/regulator/Makefile               |   1 +
- drivers/regulator/mp2650-otg-regulator.c | 610 +++++++++++++++++++++++
- 3 files changed, 621 insertions(+)
+ drivers/regulator/mp2650-otg-regulator.c | 664 +++++++++++++++++++++++
+ 3 files changed, 675 insertions(+)
  create mode 100644 drivers/regulator/mp2650-otg-regulator.c
 
 diff --git a/drivers/regulator/Kconfig b/drivers/regulator/Kconfig
@@ -64,7 +66,7 @@ new file mode 100644
 index 0000000..379939e
 --- /dev/null
 +++ b/drivers/regulator/mp2650-otg-regulator.c
-@@ -0,0 +1,610 @@
+@@ -0,0 +1,664 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MPS MP2650 on the OnePlus 8T ("kebab"): OTG boost as a VBUS regulator, plus
@@ -352,11 +354,21 @@ index 0000000..379939e
 +static int mp2650_otg_disable(struct regulator_dev *rdev)
 +{
 +	struct mp2650 *m = rdev_get_drvdata(rdev);
++	unsigned int r08 = 0;
 +	int ret;
 +
 +	mutex_lock(&m->lock);
 +	ret = regmap_update_bits(m->map, REG08, REG08_OTG_EN, 0);
 +	gpiod_set_value_cansleep(m->en, 0);
++	/* Boost still on (or unknown): latch a fault so the work never sets CHG_EN. */
++	if (!ret)
++		ret = regmap_read(m->map, REG08, &r08);
++	if (ret || (r08 & REG08_OTG_EN)) {
++		m->fault = true;
++		dev_err(m->dev, "OTG_EN not confirmed off (%d, REG08=0x%02x), charging disabled\n",
++			ret, r08);
++		ret = ret ?: -EIO;
++	}
 +	m->otg = false;
 +	mutex_unlock(&m->lock);
 +	mod_delayed_work(system_wq, &m->work, 0);	/* re-arm WDT + charge policy now */
@@ -586,6 +598,49 @@ index 0000000..379939e
 +	regmap_update_bits(m->map, REG09, REG09_WDT_MASK, 0);
 +}
 +
++/*
++ * Nothing kicks the watchdog in suspend, and after 40 s the chip would charge
++ * on its power-on profile without our temperature window. So stop charging and
++ * turn the watchdog off first, and refuse to suspend if that is not confirmed.
++ * OTG is left alone: the watchdog is already off and CHG_EN already clear.
++ */
++static int mp2650_suspend(struct device *dev)
++{
++	struct mp2650 *m = dev_get_drvdata(dev);
++	unsigned int r08 = 0, r09 = 0;
++	int ret;
++
++	disable_delayed_work_sync(&m->work);
++	mutex_lock(&m->lock);
++	ret = regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0);
++	ret = ret ?: regmap_update_bits(m->map, REG09, REG09_WDT_MASK, 0);
++	ret = ret ?: regmap_read(m->map, REG08, &r08);
++	ret = ret ?: regmap_read(m->map, REG09, &r09);
++	if (!ret && ((r08 & REG08_CHG_EN) || (r09 & REG09_WDT_MASK)))
++		ret = -EIO;
++	mutex_unlock(&m->lock);
++	if (ret) {
++		dev_err(dev, "charging not confirmed off (%d, REG08=0x%02x REG09=0x%02x), not suspending\n",
++			ret, r08, r09);
++		enable_delayed_work(&m->work);
++		mod_delayed_work(system_wq, &m->work, 0);
++		return -EBUSY;
++	}
++	return 0;
++}
++
++/* The work sees the watchdog off, reprograms the profile, then applies the policy. */
++static int mp2650_resume(struct device *dev)
++{
++	struct mp2650 *m = dev_get_drvdata(dev);
++
++	enable_delayed_work(&m->work);
++	mod_delayed_work(system_wq, &m->work, 0);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(mp2650_pm_ops, mp2650_suspend, mp2650_resume);
++
 +static int mp2650_probe(struct i2c_client *client)
 +{
 +	struct device *dev = &client->dev;
@@ -668,6 +723,7 @@ index 0000000..379939e
 +	.driver = {
 +		.name = "mp2650-otg",
 +		.of_match_table = mp2650_of_match,
++		.pm = pm_sleep_ptr(&mp2650_pm_ops),
 +	},
 +	.probe = mp2650_probe,
 +};
