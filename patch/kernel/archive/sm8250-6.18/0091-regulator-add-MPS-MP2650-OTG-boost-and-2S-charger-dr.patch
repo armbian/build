@@ -24,8 +24,8 @@ Signed-off-by: matsta10 <1782841+matsta10@users.noreply.github.com>
 ---
  drivers/regulator/Kconfig                |  10 +
  drivers/regulator/Makefile               |   1 +
- drivers/regulator/mp2650-otg-regulator.c | 674 +++++++++++++++++++++++
- 3 files changed, 685 insertions(+)
+ drivers/regulator/mp2650-otg-regulator.c | 688 +++++++++++++++++++++++
+ 3 files changed, 699 insertions(+)
  create mode 100644 drivers/regulator/mp2650-otg-regulator.c
 
 diff --git a/drivers/regulator/Kconfig b/drivers/regulator/Kconfig
@@ -66,7 +66,7 @@ new file mode 100644
 index 0000000..379939e
 --- /dev/null
 +++ b/drivers/regulator/mp2650-otg-regulator.c
-@@ -0,0 +1,674 @@
+@@ -0,0 +1,688 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MPS MP2650 on the OnePlus 8T ("kebab"): OTG boost as a VBUS regulator, plus
@@ -180,6 +180,7 @@ index 0000000..379939e
 +	int start_threshold;	/* %, resume below this when capped */
 +	int end_threshold;	/* %, 100 = no cap (default: behaviour unchanged) */
 +	bool limit_inhibited;	/* capacity hysteresis state */
++	unsigned int last_state;	/* for power_supply_changed() */
 +};
 +
 +/* Write masked bits and read them back. Any mismatch latches a fault. */
@@ -252,9 +253,9 @@ index 0000000..379939e
 +static void mp2650_work(struct work_struct *w)
 +{
 +	struct mp2650 *m = container_of(w, struct mp2650, work.work);
-+	unsigned int r04 = 0, r09 = 0, r08 = 0;
++	unsigned int r04 = 0, r09 = 0, r08 = 0, state;
 +	int t, uv, cap;
-+	bool allow;
++	bool allow = false, changed;
 +
 +	mutex_lock(&m->lock);
 +	if (m->otg)
@@ -309,7 +310,14 @@ index 0000000..379939e
 +		}
 +	}
 +out:
++	/* online, charging allowed, fault, temperature block, OTG */
++	state = (!m->otg && mp2650_read_adc(m, REG1C, 250) > 4000) | allow << 1 |
++		m->fault << 2 | m->temp_block << 3 | m->otg << 4;
++	changed = state != m->last_state;
++	m->last_state = state;
 +	mutex_unlock(&m->lock);
++	if (changed && !IS_ERR_OR_NULL(m->psy))	/* OTG can run the work before probe registers it */
++		power_supply_changed(m->psy);
 +	schedule_delayed_work(&m->work, msecs_to_jiffies(KICK_MS));
 +}
 +
@@ -701,12 +709,6 @@ index 0000000..379939e
 +	if (IS_ERR(rdev))
 +		return dev_err_probe(dev, PTR_ERR(rdev), "register\n");
 +
-+	/* Start with charging off; the work enables it once the profile and the gauge check out. */
-+	regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0);
-+	ret = mp2650_chg_config(m);
-+	if (ret)
-+		dev_err(dev, "charge profile not applied (%d): charging stays off\n", ret);
-+
 +	pcfg.drv_data = m;
 +	pcfg.fwnode = dev_fwnode(dev);
 +	pcfg.attr_grp = mp2650_groups;
@@ -714,9 +716,21 @@ index 0000000..379939e
 +	if (IS_ERR(m->psy))
 +		return dev_err_probe(dev, PTR_ERR(m->psy), "power_supply\n");
 +
++	/*
++	 * Registered after the power_supply, so unbind stops the work before the
++	 * power_supply goes away, and before we touch the charge profile, so any
++	 * later probe error also stops charging.
++	 */
 +	ret = devm_add_action_or_reset(dev, mp2650_stop, m);
 +	if (ret)
 +		return ret;
++
++	/* Start with charging off; the work enables it once the profile and the gauge check out. */
++	regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0);
++	ret = mp2650_chg_config(m);
++	if (ret)
++		dev_err(dev, "charge profile not applied (%d): charging stays off\n", ret);
++
 +	schedule_delayed_work(&m->work, msecs_to_jiffies(2000));
 +	dev_info(dev, "MP2650 ready: OTG + charger %u mV/cell, %d mA, ICL %d mA (REG08 was 0x%02x)\n",
 +		 (37125 + 125 * FLOAT_FIELD) / 10, ICHG_FIELD * 50, ICL_FIELD * 50, v);
