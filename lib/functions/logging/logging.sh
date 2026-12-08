@@ -152,14 +152,15 @@ function print_current_asset_log_base_file() {
 	echo -n "${ASSET_LOGFILE_BASE}"
 }
 
-function check_and_close_fd_13() {
-	wait_for_disk_sync "before closing fd 13" # let the disk catch up
-	if [[ -e /proc/self/fd/13 ]]; then
-		display_alert "Closing fd 13" "log still open" "cleanup" # no reason to be alarmed
-		exec 13>&- || true                                       # close the file descriptor, lest sed keeps running forever.
-		wait_for_disk_sync "after fd 13 closure"                 # make sure the file is written to disk
+function check_and_close_log_fd() {
+	wait_for_disk_sync "before closing log fd" # let the disk catch up
+	if [[ ${global_tee_fd:-0} -gt 0 && -e /proc/self/fd/${global_tee_fd} ]]; then
+		display_alert "Closing log fd ${global_tee_fd}" "log still open" "cleanup" # no reason to be alarmed
+		exec {global_tee_fd}>&- || true                                            # close the file descriptor, lest sed keeps running forever.
+		global_tee_fd=0
+		wait_for_disk_sync "after log fd closure" # make sure the file is written to disk
 	else
-		display_alert "Not closing fd 13" "log already closed" "cleanup"
+		display_alert "Not closing log fd" "log already closed" "cleanup"
 	fi
 
 	# "tee_pid" is a misnomer: it in reality is a shell pid with tee and sed children.
@@ -195,11 +196,11 @@ function check_and_close_fd_13() {
 
 function discard_logs_tmp_dir() {
 	# if we're in a logging section and logging to file when an error happened, and we're now cleaning up,
-	# the "tee" process created for fd 13 in do_with_logging() is still running, and holding a reference to the log file,
+	# the "tee" process created in do_with_logging() is still running, and holding a reference to the log file,
 	# which resides precisely in LOGDIR. So we need to kill it.
 
-	# Check if fd 13 is still open; close it and wait for tee to die.
-	check_and_close_fd_13
+	# Check if the log fd is still open; close it and wait for tee to die.
+	check_and_close_log_fd
 
 	# Do not delete the dir itself, since it might be a tmpfs mount.
 	if [[ "$(uname)" == "Linux" ]]; then

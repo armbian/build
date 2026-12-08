@@ -190,7 +190,7 @@ function exit_with_error() {
 	#exec {FD}> /var/lock/armbian-debootstrap-losetup
 	#flock -u "${FD}"
 
-	# do NOT close the fd 13 here, otherwise the error will not be logged to logfile...
+	# do NOT close the log fd here, otherwise the error will not be logged to logfile...
 
 	exit 43
 }

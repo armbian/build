@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 22:14:27 +0000
+Subject: ALSA: hda: cix-ipbloq: take the ACPI DMA pool from memory the
+ driver owns
+
+Under ACPI the driver declared the RSVL region (0xd0700000, 7 MB on the
+Orange Pi 6) as the controller's coherent DMA pool. The firmware lists
+that range as ordinary usable RAM in the UEFI memory map and nothing
+reserves it, so dma_declare_coherent_memory() (with the WB fallback in
+kernel/dma/coherent.c) just returns its linear-map address while the
+page allocator keeps handing the same pages out.
+
+On my 6.18.66 kernel one boot in about nine panicked at the first stream-buffer
+clear: "Unable to handle kernel write to read-only memory at
+ffff000050700000", a level 2 permission fault in memset from
+dma_alloc_from_dev_coherent() under cix_ipbloq_hda_probe_work(). The
+A720/A520 have no BBML2_NOABORT, so with rodata=full the only block
+mappings in the linear map are the read-only alias of the kernel image:
+the EFI stub (physical KASLR) had loaded the kernel over the RSVL range.
+When it does not, the pool silently shares pages with whatever the
+kernel allocated there.
+
+Keep only the size from RSVL. Make one contiguous DMA allocation for
+the device (from CMA through dma-direct; the dma_range_map set up in
+probe keeps it inside the DMA window) and declare that as the coherent
+pool. Fail the probe if no such memory is
+available rather than use memory the driver does not own.
+
+On Armbian the driver only allocates once it finds a codec, which it
+does once the ACPI pin groups are applied (cix-6.18 with the Sky1 pin
+controller, and cix-7.3). An Armbian current 6.18.67 test build hit the
+same oops at ffff000050900000, from hda_codec_driver_probe (alc269).
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ sound/hda/controllers/hda_cix_ipbloq.c | 43 ++++++++++++++++++++------
+ 1 file changed, 33 insertions(+), 10 deletions(-)
+
+diff --git a/sound/hda/controllers/hda_cix_ipbloq.c b/sound/hda/controllers/hda_cix_ipbloq.c
+index 91aff6074..0da2bd561 100644
+--- a/sound/hda/controllers/hda_cix_ipbloq.c
++++ b/sound/hda/controllers/hda_cix_ipbloq.c
+@@ -675,9 +675,10 @@ static int cix_ipbloq_hda_setup_acpi_rsvmem(struct device *dev)
+ 	struct acpi_buffer output = {ACPI_ALLOCATE_BUFFER, NULL};
+ 	union acpi_object *out_obj, *entry, *el;
+ 	acpi_status status;
+-	phys_addr_t base;
++	phys_addr_t base, phys;
+ 	resource_size_t size;
+ 	dma_addr_t bus_addr;
++	void *pool;
+ 	int i, ret = -ENODEV;
+ 
+ 	/* Find the audio subsystem resource device CIXA1019 */
+@@ -721,22 +722,44 @@ static int cix_ipbloq_hda_setup_acpi_rsvmem(struct device *dev)
+ 			break;
+ 		size = el->integer.value;
+ 
+-		/* Translate CPU physical to bus address */
+-		if (base < CIX_HDA_DMA_CPU_START ||
+-		    base + size > CIX_HDA_DMA_CPU_START + CIX_HDA_DMA_SIZE) {
+-			dev_warn(dev, "RSVL: region 0x%llx+0x%llx outside DMA window\n",
+-				 (u64)base, (u64)size);
++		/*
++		 * Only the size is taken from RSVL. The firmware's base is
++		 * ordinary usable RAM in the UEFI memory map, never reserved:
++		 * the EFI stub can load the kernel image over it (its linear
++		 * alias is read-only, so the first buffer clear faults) and the
++		 * page allocator hands its pages out to anyone. Take the pool
++		 * from memory this device owns instead: one contiguous
++		 * allocation (from CMA) inside the controller's DMA window,
++		 * guaranteed by the dma_range_map set up in probe.
++		 */
++		pool = dma_alloc_attrs(dev, size, &bus_addr, GFP_KERNEL,
++				       DMA_ATTR_NO_KERNEL_MAPPING);
++		if (!pool) {
++			dev_err(dev, "RSVL: no %lluMB DMA pool in the DMA window\n",
++				(u64)size >> 20);
++			ret = -ENOMEM;
++			break;
++		}
++		if (bus_addr < CIX_HDA_DMA_DEV_START ||
++		    bus_addr + size > CIX_HDA_DMA_DEV_START + CIX_HDA_DMA_SIZE) {
++			dev_err(dev, "RSVL: pool bus 0x%llx+0x%llx outside DMA window\n",
++				(u64)bus_addr, (u64)size);
++			dma_free_attrs(dev, size, pool, bus_addr,
++				       DMA_ATTR_NO_KERNEL_MAPPING);
++			ret = -ENOMEM;
+ 			break;
+ 		}
+-		bus_addr = base - CIX_HDA_DMA_CPU_START + CIX_HDA_DMA_DEV_START;
++		phys = bus_addr - CIX_HDA_DMA_DEV_START + CIX_HDA_DMA_CPU_START;
+ 
+-		ret = dma_declare_coherent_memory(dev, base, bus_addr, size);
++		ret = dma_declare_coherent_memory(dev, phys, bus_addr, size);
+ 		if (ret) {
+ 			dev_warn(dev, "RSVL: failed to declare coherent mem: %d\n", ret);
++			dma_free_attrs(dev, size, pool, bus_addr,
++				       DMA_ATTR_NO_KERNEL_MAPPING);
+ 			break;
+ 		}
+-		dev_info(dev, "RSVL: reserved %lluMB DMA at 0x%llx (bus 0x%llx)\n",
+-			 (u64)size >> 20, (u64)base, (u64)bus_addr);
++		dev_info(dev, "RSVL: %lluMB DMA pool at 0x%llx (bus 0x%llx; firmware suggested 0x%llx)\n",
++			 (u64)size >> 20, (u64)phys, (u64)bus_addr, (u64)base);
+ 		ret = 0;
+ 		break;
+ 	}

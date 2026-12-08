@@ -132,7 +132,11 @@ function install_distribution_agnostic() {
 	done
 
 	# armbian-config applies this tuning profile on first boot (armbian-firstrun).
-	declare tuning_profile="${TUNING_PROFILE:-$([[ "${BUILD_DESKTOP}" == yes ]] && echo desktop || echo sbc)}"
+	# sbc delays writes for flash wear. x86 runs from SSD, NVMe or a virtual disk.
+	declare default_profile=sbc
+	[[ "${ARCH}" == amd64 ]] && default_profile=balanced
+	[[ "${BUILD_DESKTOP}" == yes ]] && default_profile=desktop
+	declare tuning_profile="${TUNING_PROFILE:-${default_profile}}"
 	case "${tuning_profile}" in
 		sbc | balanced | desktop | builder | nas) echo "PENDING=${tuning_profile}" > "${SDCARD}"/etc/default/armbian-tuning-profile ;;
 		none) ;;

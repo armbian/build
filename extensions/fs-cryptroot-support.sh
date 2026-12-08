@@ -109,6 +109,35 @@ function cryptroot_open_mapper() {
 	cryptroot_hold_pid=$!
 }
 
+# local-bottom/cryptroot (cryptsetup 2.8) calls realpath. The busybox of
+# busybox-initramfs (Ubuntu) has no realpath applet: "realpath: not found" at
+# each boot. Add the realpath of coreutils to the initramfs.
+# Before the kernel installation, else it is not in the first initrd.
+function pre_install_kernel_debs__add_realpath_to_initramfs() {
+	mkdir -p "${SDCARD}/etc/initramfs-tools/hooks"
+	cat <<- 'EOF' > "${SDCARD}/etc/initramfs-tools/hooks/armbian-cryptroot-realpath"
+		#!/bin/sh
+		# Installed by build/extensions/fs-cryptroot-support.sh.
+		# local-bottom/cryptroot (cryptsetup 2.8) calls realpath. The busybox of
+		# busybox-initramfs (Ubuntu) has no realpath applet.
+		PREREQ=""
+		prereqs() { echo "$PREREQ"; }
+		case "$1" in
+		prereqs)
+			prereqs
+			exit 0
+			;;
+		esac
+		. /usr/share/initramfs-tools/hook-functions
+		# copy_exec returns 0 when the file is there already.
+		if [ -x /usr/bin/realpath ]; then
+			copy_exec /usr/bin/realpath /usr/bin || exit $?
+		fi
+		exit 0
+	EOF
+	chmod 0755 "${SDCARD}/etc/initramfs-tools/hooks/armbian-cryptroot-realpath"
+}
+
 function pre_install_kernel_debs__adjust_dropbear_configuration() {
 	# Adjust initramfs dropbear configuration
 	# Needs to be done before kernel installation, else it won't be in the initrd image

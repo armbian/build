@@ -118,7 +118,7 @@ If you are unsure about the documentation then invoke `$ grep -r -A5 -B5 "BUILD_
 		- false: Keep the kernel default (default)
 - **TUNING_PROFILE** ( armbian-config tuning profile ): Profile that armbian-config applies on first boot. It sets swappiness, writeback and the ext4 commit interval
 	- Values: `sbc`, `balanced`, `desktop`, `builder`, `nas`, `none`
-	- Default: `desktop` for desktop images, else `sbc`. An image without armbian-config gets no profile. An explicit profile then stops the build
+	- Default: `desktop` for desktop images, `balanced` for other amd64 images, else `sbc`. An image without armbian-config gets no profile. An explicit profile then stops the build
 - **FORCE_BOOTSCRIPT_UPDATE** ( boolean ): Force bootscript installation if they are not present
 	- Values:
 		- yes: Enable

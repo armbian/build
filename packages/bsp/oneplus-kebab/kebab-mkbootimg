@@ -1,0 +1,65 @@
+#!/bin/sh
+# Pack an ABL boot image for the OnePlus 8T (kebab).
+#
+#   kebab-mkbootimg <kernel> <initrd> <dtb> <output> [cmdline]
+#
+# <kernel> is the arm64 Image (plain or gzip). The image uses boot header v2
+# with the DTB in its own section: recent kebab bootloaders (OxygenOS 14)
+# ignore a DTB appended to the kernel.
+#
+# The bootloader applies the stock OnePlus overlay from dtbo_a/dtbo_b to the
+# DTB. Without a match it rejects the DTB, and with mainline labels it would
+# patch the wrong nodes. So add the stock root properties it matches on and
+# point every stock overlay label at a disabled node under /oplus-sink.
+# oplus-dtbo-labels.txt lists the labels used by the KB2001 OxygenOS 13.1 and
+# 14.0 dtbo images.
+#
+# Every image gets msm.separate_gpu_kms=1: the kebab DT has no display
+# pipeline (dispcc is off), so msm-mdss never probes and the GPU must bind on
+# its own. Other arguments come from the caller (armbianEnv extraargs).
+#
+# Needs mkbootimg, dtc, fdtget and fdtput.
+set -eu
+[ $# -ge 4 ] || { echo "usage: $0 <kernel> <initrd> <dtb> <output> [cmdline]" >&2; exit 1; }
+KERNEL=$1 INITRD=$2 BASE_DTB=$3 OUT=$4
+CMDLINE="msm.separate_gpu_kms=1 ${5:-}"
+LABELS=${KEBAB_DTBO_LABELS:-$(dirname "$0")/oplus-dtbo-labels.txt}
+SINK=/oplus-sink
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+
+if [ "$(head -c 2 "$KERNEL" | od -An -tx1 | tr -d ' ')" = 1f8b ]; then
+	cp "$KERNEL" "$T/Image.gz"
+else
+	gzip -n -c "$KERNEL" > "$T/Image.gz"
+fi
+
+DTB=$T/kebab.dtb
+cp "$BASE_DTB" "$DTB"
+if fdtget -l "$DTB" / | grep -qx -e __symbols__ -e "${SINK#/}"; then
+	echo "$BASE_DTB already has __symbols__ or $SINK" >&2
+	exit 1
+fi
+# Values from the stock kebab (19805) base DTB
+fdtput -t x "$DTB" / oplus,dtsi_no 4d5d
+fdtput -t x "$DTB" / oplus,pcb_range 0 38
+fdtput -c "$DTB" "$SINK" /__symbols__
+fdtput -t s "$DTB" "$SINK" status disabled
+# New phandles start above the highest one in use. Stop if that is unknown.
+dtc -q -I dtb -O dts -o "$T/kebab.dts" "$DTB"
+ph=$(sed -n 's/.*phandle = <\(0x[0-9a-f]*\)>.*/\1/p' "$T/kebab.dts" |
+	while read -r x; do printf '%d\n' "$x"; done | sort -n | tail -n 1)
+[ -n "$ph" ] || { echo "no phandles found in $BASE_DTB" >&2; exit 1; }
+while read -r l; do
+	[ -n "$l" ] || continue
+	ph=$((ph + 1))
+	fdtput -c "$DTB" "$SINK/$l"
+	fdtput -t s "$DTB" "$SINK/$l" status disabled
+	fdtput -t u "$DTB" "$SINK/$l" phandle "$ph"
+	fdtput -t s "$DTB" /__symbols__ "$l" "$SINK/$l"
+done < "$LABELS"
+
+mkbootimg --header_version 2 --pagesize 4096 --base 0 \
+	--kernel_offset 0x8000 --ramdisk_offset 0x1000000 --dtb_offset 0x1f00000 \
+	--tags_offset 0x100 --kernel "$T/Image.gz" --ramdisk "$INITRD" --dtb "$DTB" \
+	--cmdline "$CMDLINE" -o "$OUT"

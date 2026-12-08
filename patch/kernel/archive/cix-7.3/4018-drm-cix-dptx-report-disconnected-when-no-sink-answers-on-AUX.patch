@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:46:58 +0000
+Subject: drm/cix: dptx: report disconnected when no sink answers on AUX
+
+A port whose HPD line is high was always reported as connected, even when
+reading the sink's DPCD failed. A USB-C monitor whose Type-C port is
+power-only still enters DisplayPort alt mode and raises HPD, so that DP
+port claimed a monitor, every AUX transfer timed out, link training failed
+33 times per boot, and fbcon took that connector, leaving the real monitor
+on HDMI blank after the firmware's text.
+
+trilin_dp_handle_connect() only gave up on -ETIMEDOUT/-ENOTCONN; the DPCD
+read through the DRM helper fails with -EIO here. Give up on any error from
+the sink-caps read, and have detect report disconnected when the connect
+did not complete.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ drivers/gpu/drm/cix/dptx/trilin_dptx.c |  4 +++-
+ drivers/gpu/drm/cix/dptx/trilin_drm.c  | 10 +++++++++-
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/cix/dptx/trilin_dptx.c b/drivers/gpu/drm/cix/dptx/trilin_dptx.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/cix/dptx/trilin_dptx.c
++++ b/drivers/gpu/drm/cix/dptx/trilin_dptx.c
+@@ -2754,8 +2754,10 @@ int trilin_dp_handle_connect(struct trilin_dp *dp, bool send_notification)
+ 	/*
+ 	 * ETIMEDOUT --> cable may have been removed
+ 	 * ENOTCONN --> no downstream device connected
++	 * other errors (EIO...) --> HPD is high but nothing answers on AUX, e.g. a
++	 * USB-C monitor whose Type-C port is power-only but still enters DP alt mode
+ 	 */
+-	if (rc == -ETIMEDOUT || rc == -ENOTCONN) {
++	if (rc < 0) {
+ 		dp->state &= ~DPTX_STATE_CONNECTED;
+ 		goto end;
+ 	}
+diff --git a/drivers/gpu/drm/cix/dptx/trilin_drm.c b/drivers/gpu/drm/cix/dptx/trilin_drm.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/cix/dptx/trilin_drm.c
++++ b/drivers/gpu/drm/cix/dptx/trilin_drm.c
+@@ -103,7 +103,15 @@ trilin_dp_connector_detect(struct drm_connector *connector, bool force)
+ 		trilin_dp_handle_disconnect(dp, false);
+ 		real_status = dp->status = connector_status_disconnected;
+ 	} else {
+-		trilin_dp_handle_connect(dp, false);
++		rc = trilin_dp_handle_connect(dp, false);
++		if (rc < 0 || !(dp->state & DPTX_STATE_CONNECTED)) {
++			/* HPD high, but no sink answered on AUX: don't offer the connector */
++			DP_INFO("HPD high but no sink on AUX (%d), reporting disconnected\n", rc);
++			real_status = dp->status = connector_status_disconnected;
++			drm_dp_set_subconnector_property(connector, real_status,
++							 dp->dpcd, dp->downstream_ports);
++			return dp->status;
++		}
+ 		real_status = connector_status_connected;
+ 		if (dp->mst.mst_active) {
+ 			DP_DEBUG(
+-- 
+Armbian
+

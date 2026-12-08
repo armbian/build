@@ -83,11 +83,14 @@ function post_repo_customize_image__999_interactive_shell() {
 	display_alert "Starting interactive shell in the image rootfs" "${BOARD} ${RELEASE} ${ARCH}; 'exit' continues the build" "info"
 	display_alert "Not kept in the image" "/tmp /var/tmp /run; the build rewrites /etc/fstab and /etc/resolv.conf" "info"
 
-	# Hook stdin and stdout are not the terminal: use /dev/tty. Close fd 13, the log pipe.
+	# Hook stdin and stdout are not the terminal: use /dev/tty. Close the log pipe for the shell.
 	# No login shell: a login shell starts armbian-firstlogin.
 	declare -i shell_rc=0
 	printf '\n\n' > /dev/tty # set the prompt apart from the build output
-	env -i "${shell_env[@]}" chroot "${SDCARD}" /bin/bash -i < /dev/tty > /dev/tty 2>&1 13>&- || shell_rc=$?
+	(
+		if [[ ${global_tee_fd:-0} -gt 0 ]]; then exec {global_tee_fd}>&-; fi
+		exec env -i "${shell_env[@]}" chroot "${SDCARD}" /bin/bash -i < /dev/tty > /dev/tty 2>&1
+	) || shell_rc=$?
 	display_alert "Interactive shell closed" "exit code ${shell_rc}; build continues" "info"
 
 	interactive_shell_stop_leftovers

@@ -76,7 +76,8 @@ function do_main_configuration() {
 	enable_extension "fake-hwclock-load-fix"
 
 	# Kernel rebuilds only recompile what changed: patched files whose content is unchanged get their mtime back. Opt out with KERNEL_PRESERVE_MTIMES=no.
-	if [[ "${KERNEL_PRESERVE_MTIMES:-yes}" != "no" ]]; then
+	# Not with PATCHES_TO_GIT=yes (kernel-patches-to-git, rewrite-kernel-patches & co): the patches get committed, so there'd be nothing to restore.
+	if [[ "${KERNEL_PRESERVE_MTIMES:-yes}" != "no" && "${PATCHES_TO_GIT:-no}" != "yes" ]]; then
 		enable_extension "kernel-preserve-mtimes"
 	fi
 

@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leeboby <leeboby@aliyun.com>
+Date: Tue, 14 Apr 2026 10:24:36 +0800
+Subject: drm: cix: fix hdmi str
+
+For boards whose DP output goes through a DP-to-HDMI bridge (firmware
+property dp_to_hdmi = "yes"): drive the bridge power-down GPIO (pdb) high
+at probe and resume, low at suspend, and switch the pinctrl sleep state.
+
+Source: cixtech/cix-linux-main patches-6.18/0047-drm-cix-fix-hdmi-str.patch
+(commit 3d5f823). Hand-ported: this tree's trilin_dptx_pm_suspend() and
+trilin_dptx_pm_resume() are stubs (the DP work is in prepare/complete),
+so the bridge GPIO and pinctrl state go there. A deferred pdb GPIO now
+defers the probe; any other GPIO error is logged and the GPIO ignored.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ drivers/gpu/drm/cix/dptx/trilin_dptx_cix.c | 40 ++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/drivers/gpu/drm/cix/dptx/trilin_dptx_cix.c b/drivers/gpu/drm/cix/dptx/trilin_dptx_cix.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/cix/dptx/trilin_dptx_cix.c
++++ b/drivers/gpu/drm/cix/dptx/trilin_dptx_cix.c
+@@ -42,6 +42,9 @@
+ #include "trilin_dptx.h"
+ #include "trilin_phy.h"
+ #include "cix_edp_panel.h"
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/pinctrl/consumer.h>
+ 
+ struct trilin_dptx_pdata {
+ 	int eDP;
+@@ -52,6 +55,8 @@ struct trilin_dptx_cix_dev {
+ 	struct drm_encoder encoder;
+ 	struct trilin_dptx *dptx;
+ 	struct trilin_dpsub dpsub;
++	struct gpio_desc *pdb_gpiod;
++	bool dp_to_hdmi;
+ };
+ 
+ /* defined in dptx bridge driver */
+@@ -212,6 +217,7 @@ struct linlondp_drv {
+ static int trilin_dptx_cix_probe(struct platform_device *pdev)
+ {
+ 	struct trilin_dptx_cix_dev *dptx_dev;
++	const char *str_prop;
+ 
+ 	dptx_dev = devm_kzalloc(&pdev->dev, sizeof(*dptx_dev), GFP_KERNEL);
+ 	if (!dptx_dev)
+@@ -219,6 +225,22 @@ static int trilin_dptx_cix_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, dptx_dev);
+ 
++	/* DP-to-HDMI bridge: its power-down (pdb) GPIO must be high before use */
++	if (!device_property_read_string(&pdev->dev, "dp_to_hdmi", &str_prop) &&
++	    !strcmp(str_prop, "yes")) {
++		dptx_dev->pdb_gpiod = devm_gpiod_get_optional(&pdev->dev, "pdb", GPIOD_OUT_HIGH);
++		if (IS_ERR(dptx_dev->pdb_gpiod)) {
++			if (PTR_ERR(dptx_dev->pdb_gpiod) == -EPROBE_DEFER)
++				return -EPROBE_DEFER;
++			dev_warn(&pdev->dev, "failed to get pdb gpio: %ld\n",
++				 PTR_ERR(dptx_dev->pdb_gpiod));
++			dptx_dev->pdb_gpiod = NULL;
++		} else {
++			msleep(10);
++		}
++		dptx_dev->dp_to_hdmi = true;
++	}
++
+ #if !IS_ENABLED(CONFIG_DRM_CIX_COMPONENT_BIND_BYPASSED)
+ 	return component_add(&pdev->dev, &trilin_dptx_cix_ops);
+ #else
+@@ -339,6 +361,14 @@ static void trilin_dptx_cix_remove(struct platform_device *pdev)
+ #ifdef CONFIG_PM
+ static int trilin_dptx_pm_suspend(struct device *dev)
+ {
++	struct trilin_dptx_cix_dev *cix_dptx = dev_get_drvdata(dev);
++
++	if (cix_dptx->dp_to_hdmi) {
++		if (!IS_ERR_OR_NULL(cix_dptx->pdb_gpiod))
++			gpiod_set_value(cix_dptx->pdb_gpiod, 0);
++		pinctrl_pm_select_sleep_state(dev);
++	}
++
+ 	dev_info(dev, "%s\n", __func__);
+ 	return 0;
+ }
+@@ -367,6 +397,16 @@ static int trilin_dptx_pm_resume_early(struct device *dev)
+ 
+ static int trilin_dptx_pm_resume(struct device *dev)
+ {
++	struct trilin_dptx_cix_dev *cix_dptx = dev_get_drvdata(dev);
++
++	if (cix_dptx->dp_to_hdmi) {
++		if (!IS_ERR_OR_NULL(cix_dptx->pdb_gpiod)) {
++			gpiod_set_value(cix_dptx->pdb_gpiod, 1);
++			msleep(10);
++		}
++		pinctrl_pm_select_default_state(dev);
++	}
++
+ 	dev_info(dev, "%s\n", __func__);
+ 	return 0;
+ }
+-- 
+Armbian
+

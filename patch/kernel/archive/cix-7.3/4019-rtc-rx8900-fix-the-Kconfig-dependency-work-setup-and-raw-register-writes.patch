@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 18:42:39 +0000
+Subject: rtc: rx8900: fix the Kconfig dependency, work setup and raw register
+ writes
+
+Three fixes to the CIX rx8900 driver (0049):
+
+- RTC_DRV_RX8900 is a bool but had no I2C dependency, so a kernel with
+  I2C=m or I2C=n failed to link. Depend on I2C=y.
+- The work item was only set up when the chip has an IRQ, but suspend
+  flushes it unconditionally, and nothing cancelled it on unbind, so a
+  queued work could run after the driver data was freed. Set it up with
+  devm_work_autocancel() before the IRQ is requested: it is always
+  initialised, and on unbind it is cancelled after the IRQ is freed.
+- The SE_RTC_REG_WRITE ioctl wrote any register without a permission
+  check. Require CAP_SYS_TIME, as setting the time does.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ drivers/rtc/Kconfig      | 1 +
+ drivers/rtc/rtc-rx8900.c | 9 ++++++++-
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/rtc/Kconfig b/drivers/rtc/Kconfig
+index 111111111111..222222222222 100644
+--- a/drivers/rtc/Kconfig
++++ b/drivers/rtc/Kconfig
+@@ -2197,6 +2197,7 @@ config RTC_DRV_HID_SENSOR_TIME
+ 
+ config RTC_DRV_RX8900
+ 	bool "Third Party RX8900 Driver"
++	depends on I2C=y
+ 	help
+ 	  If you say yes here you get support for RTC function in SKY1
+ 	  EVB.
+diff --git a/drivers/rtc/rtc-rx8900.c b/drivers/rtc/rtc-rx8900.c
+index 111111111111..222222222222 100755
+--- a/drivers/rtc/rtc-rx8900.c
++++ b/drivers/rtc/rtc-rx8900.c
+@@ -50,6 +50,7 @@
+ #include <linux/rtc.h>
+ #include <linux/time.h>
+ #include <linux/input.h>
++#include <linux/devm-helpers.h>
+ #ifdef CONFIG_SOC_CIX
+ #include <linux/soc/cix/cix_suspend.h>
+ #endif
+@@ -735,6 +736,8 @@ static int rx8900_ioctl(struct device *dev, unsigned int cmd, unsigned long arg)
+ 			break;
+ 
+ 		case SE_RTC_REG_WRITE:
++			if (!capable(CAP_SYS_TIME))
++				return -EACCES;
+ 			if (copy_from_user(&reg, argp, sizeof(reg)))
+ 				return -EFAULT;
+ 			if ( reg.number > RX8900_EXT_CTRL )
+@@ -834,10 +837,14 @@ static int rx8900_probe(struct i2c_client *client)
+ 		goto errout;
+ 	}
+ 
++	/* also flushed by suspend without an IRQ; cancelled on unbind after the IRQ is freed */
++	err = devm_work_autocancel(&client->dev, &rx8900->work, rx8900_work);
++	if (err)
++		goto errout;
++
+ 	if (client->irq > 0) {
+ 		irq_set_status_flags(client->irq, IRQ_DISABLE_UNLAZY);
+ 		dev_info(&client->dev, "IRQ %d supplied\n", client->irq);
+-		INIT_WORK(&rx8900->work, rx8900_work);
+ 		err = devm_request_threaded_irq(&client->dev, client->irq, NULL,
+ 				rx8900_irq, IRQF_TRIGGER_LOW | IRQF_ONESHOT, "rx8900", client);
+ 
+-- 
+Armbian
+

@@ -7,12 +7,21 @@ The driver stopped building on 7.x when <linux/of_gpio.h> was removed.
 Port it to the descriptor API and keep only the SD card power cycle on
 restart.
 
-The lines belong to the SD regulators: regulator-gpio requests the IO
+Where the SD regulators drive the lines, regulator-gpio requests the IO
 voltage switch exclusively, and the regulators configure the lines from
 their own DT flags. Wait for the regulators named by vqmmc-supply and
-vmmc-supply, then share their descriptors at probe. The power cycle runs
-from a SYS_OFF_MODE_RESTART handler, which emergency_restart() calls as
-well, so SysRq-B and a reboot after a panic also reset the card.
+vmmc-supply, then take those lines from their GPIO controller. Request
+a line that no regulator holds, so that its pad switches to GPIO
+function. The DT properties keep their names without the -gpios suffix:
+from 7.4 on, gpiolib puts a shared proxy in front of a line that two
+*-gpios properties name, and the proxy refuses to drive a line that the
+regulator has set up. On ODROID-HC4 with 7.4-rc5 the card kept its
+power over a reboot. A line that cannot be switched is reported with
+pr_emerg.
+
+The power cycle runs from a SYS_OFF_MODE_RESTART handler, which
+emergency_restart() calls as well, so SysRq-B and a reboot after a
+panic also reset the card.
 
 The power-off override with the vendor SiP call is dropped; power-off
 keeps using PSCI. On ODROID-HC4 with 6.18.55 the override hung
@@ -22,8 +31,8 @@ Assisted-by: LLM
 Signed-off-by: Igor Velkov <iav@iav.lv>
 ---
  drivers/power/reset/Kconfig          |   6 +-
- drivers/power/reset/meson64-reboot.c | 197 ++++------
- 2 files changed, 69 insertions(+), 134 deletions(-)
+ drivers/power/reset/meson64-reboot.c | 255 ++++++++++++++-------------
+ 2 files changed, 140 insertions(+), 121 deletions(-)
 
 diff --git a/drivers/power/reset/Kconfig b/drivers/power/reset/Kconfig
 index 111111111111..222222222222 100644
@@ -48,7 +57,7 @@ diff --git a/drivers/power/reset/meson64-reboot.c b/drivers/power/reset/meson64-
 index 111111111111..222222222222 100644
 --- a/drivers/power/reset/meson64-reboot.c
 +++ b/drivers/power/reset/meson64-reboot.c
-@@ -19,149 +19,89 @@
+@@ -19,151 +19,175 @@
  
  #include <linux/delay.h>
  #include <linux/err.h>
@@ -56,6 +65,8 @@ index 111111111111..222222222222 100644
 -#include <linux/kernel.h>
 -#include <linux/io.h>
 +#include <linux/gpio/consumer.h>
++#include <linux/gpio/driver.h>
++#include <linux/gpio/machine.h>
 +#include <linux/module.h>
  #include <linux/of.h>
  #include <linux/platform_device.h>
@@ -71,23 +82,39 @@ index 111111111111..222222222222 100644
 -
 -#include <linux/gpio.h>
 -#include <linux/of_gpio.h>
--
++struct meson64_sd_line {
++	struct gpio_desc *desc;
++	const char *name;
++};
+ 
 -int sd_vqsw;
 -int sd_vmmc;
 -int sd_vqen;
--
++struct meson64_reboot {
++	struct meson64_sd_line vqsw;
++	struct meson64_sd_line vmmc;
++	struct meson64_sd_line vqen;
++};
+ 
 -static u32 psci_function_id_restart;
 -static u32 psci_function_id_poweroff;
--
++static void meson64_line_out(struct meson64_sd_line *line, int value)
++{
++	int ret = gpiod_direction_output_raw(line->desc, value);
+ 
 -#define CHECK_RET(ret) { \
 -	if (ret) \
 -	pr_err("[%s] gpio op failed(%d) at line %d\n",\
 -			__func__, ret, __LINE__); \
--}
--
++	if (ret)
++		pr_emerg("meson64-reboot: %s: cannot drive %d: %d\n",
++			 line->name, value, ret);
+ }
+ 
 -static noinline int __invoke_psci_fn_smc(u64 function_id, u64 arg0, u64 arg1,
 -					 u64 arg2)
--{
++static void meson64_line_in(struct meson64_sd_line *line)
+ {
 -	struct arm_smccc_res res;
 -
 -	arm_smccc_smc((unsigned long)function_id,
@@ -96,12 +123,12 @@ index 111111111111..222222222222 100644
 -			(unsigned long)arg2,
 -			0, 0, 0, 0, &res);
 -	return res.a0;
--}
-+struct meson64_reboot {
-+	struct gpio_desc *vqsw;
-+	struct gpio_desc *vmmc;
-+	struct gpio_desc *vqen;
-+};
++	int ret = gpiod_direction_input(line->desc);
++
++	if (ret)
++		pr_emerg("meson64-reboot: %s: cannot release: %d\n",
++			 line->name, ret);
+ }
  
 -void meson64_card_reset(void)
 +/*
@@ -111,35 +138,34 @@ index 111111111111..222222222222 100644
 +static int meson64_card_reset(struct sys_off_data *data)
  {
 -	int ret = 0;
-+	struct meson64_reboot *mr = data->cb_data;
-+	struct gpio_desc *vqsw = mr->vqsw, *vmmc = mr->vmmc, *vqen = mr->vqen;
- 
+-
 -	if ((sd_vqsw == 0) && (sd_vmmc == 0))
 -		return;
--
++	struct meson64_reboot *mr = data->cb_data;
+ 
 -	if (sd_vqen == 0) {
 -		gpio_free(sd_vqsw);
 -		gpio_free(sd_vmmc);
 -		ret = gpio_request_one(sd_vqsw,
 -				GPIOF_OUT_INIT_LOW, "REBOOT");
 -		CHECK_RET(ret);
-+	if (!vqen) {
-+		gpiod_direction_output_raw(vqsw, 0);
++	if (!mr->vqen.desc) {
++		meson64_line_out(&mr->vqsw, 0);
  		mdelay(10);
 -		ret = gpio_direction_output(sd_vqsw, 1);
 -		CHECK_RET(ret);
 -		ret = gpio_request_one(sd_vmmc,
 -				GPIOF_OUT_INIT_LOW, "REBOOT");
 -		CHECK_RET(ret);
-+		gpiod_direction_output_raw(vqsw, 1);
-+		gpiod_direction_output_raw(vmmc, 0);
++		meson64_line_out(&mr->vqsw, 1);
++		meson64_line_out(&mr->vmmc, 0);
  		mdelay(10);
 -		ret = gpio_direction_output(sd_vqsw, 0);
 -		CHECK_RET(ret);
 -		ret = gpio_direction_output(sd_vmmc, 1);
 -		CHECK_RET(ret);
-+		gpiod_direction_output_raw(vqsw, 0);
-+		gpiod_direction_output_raw(vmmc, 1);
++		meson64_line_out(&mr->vqsw, 0);
++		meson64_line_out(&mr->vmmc, 1);
  		mdelay(5);
 -		gpio_free(sd_vqsw);
 -		gpio_free(sd_vmmc);
@@ -157,9 +183,9 @@ index 111111111111..222222222222 100644
 -		ret = gpio_request_one(sd_vmmc,
 -				GPIOF_OUT_INIT_LOW, "REBOOT");
 -		CHECK_RET(ret);
-+		gpiod_direction_output_raw(vqsw, 0);
-+		gpiod_direction_output_raw(vqen, 0);
-+		gpiod_direction_output_raw(vmmc, 0);
++		meson64_line_out(&mr->vqsw, 0);
++		meson64_line_out(&mr->vqen, 0);
++		meson64_line_out(&mr->vmmc, 0);
  		mdelay(100);
 -		ret = gpio_direction_input(sd_vqen);
 -		CHECK_RET(ret);
@@ -167,9 +193,9 @@ index 111111111111..222222222222 100644
 -		CHECK_RET(ret);
 -		ret = gpio_direction_input(sd_vqsw);
 -		CHECK_RET(ret);
-+		gpiod_direction_input(vqen);
-+		gpiod_direction_input(vmmc);
-+		gpiod_direction_input(vqsw);
++		meson64_line_in(&mr->vqen);
++		meson64_line_in(&mr->vmmc);
++		meson64_line_in(&mr->vqsw);
  		mdelay(5);
 -		gpio_free(sd_vqen);
 -		gpio_free(sd_vmmc);
@@ -189,13 +215,16 @@ index 111111111111..222222222222 100644
 -};
 -
 -static void do_meson64_poweroff(void)
--{
++static void meson64_put_gpio_device(void *gdev)
+ {
 -	meson64_card_reset();
 -
 -	__invoke_psci_fn_smc(0x82000042, 1, 0, 0);
--}
--
- static int meson64_restart_probe(struct platform_device *pdev)
++	gpio_device_put(gdev);
+ }
+ 
+-static int meson64_restart_probe(struct platform_device *pdev)
++static void meson64_free_line(void *desc)
  {
 -	struct device_node *of_node;
 -	u32 id;
@@ -204,12 +233,60 @@ index 111111111111..222222222222 100644
 -		psci_function_id_restart = id;
 -		register_restart_handler(&meson64_restart_handler);
 -	}
--
++	gpiochip_free_own_desc(desc);
++}
+ 
 -	if (!of_property_read_u32(pdev->dev.of_node, "sys_poweroff", &id)) {
 -		psci_function_id_poweroff = id;
 -		pm_power_off = do_meson64_poweroff;
--	}
--
++/*
++ * The properties lack the -gpios suffix, so gpiolib puts no shared proxy in
++ * front of the lines; the proxy refuses to drive a line the regulator set up.
++ */
++static int meson64_get_line(struct device *dev, struct meson64_sd_line *line,
++			    const char *name, bool optional)
++{
++	struct of_phandle_args args;
++	struct gpio_device *gdev;
++	struct gpio_desc *desc;
++	struct gpio_chip *gc;
++	int ret;
++
++	line->name = name;
++
++	ret = of_parse_phandle_with_fixed_args(dev->of_node, name, 2, 0, &args);
++	if (ret == -ENOENT && optional)
++		return 0;
++	if (ret)
++		return dev_err_probe(dev, ret, "%s line\n", name);
++
++	gdev = gpio_device_find_by_fwnode(of_fwnode_handle(args.np));
++	of_node_put(args.np);
++	if (!gdev)
++		return dev_err_probe(dev, -EPROBE_DEFER, "%s controller\n", name);
++
++	ret = devm_add_action_or_reset(dev, meson64_put_gpio_device, gdev);
++	if (ret)
++		return ret;
++
++	gc = gpio_device_get_chip(gdev);
++	if (!gc)
++		return dev_err_probe(dev, -ENODEV, "%s controller\n", name);
++
++	/* The request switches the pad to GPIO function */
++	desc = gpiochip_request_own_desc(gc, args.args[0], name,
++					 GPIO_LOOKUP_FLAGS_DEFAULT, GPIOD_ASIS);
++	if (!IS_ERR(desc)) {
++		ret = devm_add_action_or_reset(dev, meson64_free_line, desc);
++		if (ret)
++			return ret;
++	} else if (PTR_ERR(desc) == -EBUSY) {
++		/* The SD regulator holds the line and has set up its pad */
++		desc = gpio_device_get_desc(gdev, args.args[0]);
+ 	}
++	if (IS_ERR(desc))
++		return dev_err_probe(dev, PTR_ERR(desc), "%s line\n", name);
+ 
 -	of_node = pdev->dev.of_node;
 -
 -	sd_vqsw = of_get_named_gpio(of_node, "sd-vqsw", 0);
@@ -221,15 +298,18 @@ index 111111111111..222222222222 100644
 -	sd_vqen = of_get_named_gpio(of_node, "sd-vqen", 0);
 -	if (!gpio_is_valid(sd_vqen)) sd_vqen = 0;
 -
--	return 0;
++	line->desc = desc;
+ 	return 0;
+ }
+ 
++static int meson64_restart_probe(struct platform_device *pdev)
++{
 +	struct device *dev = &pdev->dev;
 +	struct meson64_reboot *mr;
 +	struct regulator *reg;
++	int ret;
 +
-+	/*
-+	 * The SD regulators own these lines and set them up: let them probe
-+	 * first, then share their descriptors.
-+	 */
++	/* Let the SD regulators that set up these lines probe first */
 +	reg = devm_regulator_get_optional(dev, "vqmmc");
 +	if (IS_ERR(reg) && PTR_ERR(reg) != -ENODEV)
 +		return dev_err_probe(dev, PTR_ERR(reg), "vqmmc supply\n");
@@ -242,26 +322,28 @@ index 111111111111..222222222222 100644
 +	if (!mr)
 +		return -ENOMEM;
 +
-+	mr->vqsw = devm_gpiod_get(dev, "sd-vqsw", GPIOD_ASIS | GPIOD_FLAGS_BIT_NONEXCLUSIVE);
-+	if (IS_ERR(mr->vqsw))
-+		return dev_err_probe(dev, PTR_ERR(mr->vqsw), "sd-vqsw line\n");
++	ret = meson64_get_line(dev, &mr->vqsw, "sd-vqsw", false);
++	if (ret)
++		return ret;
 +
-+	mr->vmmc = devm_gpiod_get(dev, "sd-vmmc", GPIOD_ASIS | GPIOD_FLAGS_BIT_NONEXCLUSIVE);
-+	if (IS_ERR(mr->vmmc))
-+		return dev_err_probe(dev, PTR_ERR(mr->vmmc), "sd-vmmc line\n");
++	ret = meson64_get_line(dev, &mr->vmmc, "sd-vmmc", false);
++	if (ret)
++		return ret;
 +
-+	mr->vqen = devm_gpiod_get_optional(dev, "sd-vqen", GPIOD_ASIS | GPIOD_FLAGS_BIT_NONEXCLUSIVE);
-+	if (IS_ERR(mr->vqen))
-+		return dev_err_probe(dev, PTR_ERR(mr->vqen), "sd-vqen line\n");
++	ret = meson64_get_line(dev, &mr->vqen, "sd-vqen", true);
++	if (ret)
++		return ret;
 +
 +	/* Restart handlers also run from emergency_restart(): SysRq-B, panic */
 +	return devm_register_sys_off_handler(dev, SYS_OFF_MODE_RESTART,
 +					     SYS_OFF_PRIO_HIGH,
 +					     meson64_card_reset, mr);
- }
- 
++}
++
  static const struct of_device_id of_meson64_restart_match[] = {
-@@ -174,13 +114,8 @@ static struct platform_driver meson64_restart_driver = {
+ 	{ .compatible = "meson64,reboot", },
+ 	{},
+@@ -174,13 +198,8 @@ static struct platform_driver meson64_restart_driver = {
  	.probe = meson64_restart_probe,
  	.driver = {
  		.name = "meson64-restart",

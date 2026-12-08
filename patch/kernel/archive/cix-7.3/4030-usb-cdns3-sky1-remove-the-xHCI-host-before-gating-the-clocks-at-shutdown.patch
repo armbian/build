@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 16:45:00 +0000
+Subject: usb: cdns3: sky1: remove the xHCI host before gating the clocks at shutdown
+
+A reboot with a USB stick plugged in panicked my Orange Pi 6 running my
+7.3.7 kernel:
+
+  Internal error: synchronous external abort: 0000000096000010
+  Comm: usb-storage
+  pc : xhci_portsc_readl+0x10/0x30
+  usb_hcd_submit_urb <- usb_control_msg <- hub_port_reset <-
+  hub_port_init <- usb_reset_and_verify_device <- usb_reset_device <-
+  usb_stor_port_reset <- usb_stor_invoke_transport
+
+and the firmware logged an uncorrected USB bus error at the same time.
+
+device_shutdown() runs the xHCI shutdown first (child device), which
+only halts the controller: the root hub and every device on it stay
+registered. The next URB from usb-storage then fails with -ENODEV, and
+usb-storage answers with a port reset. xhci_hub_control() reads PORTSC
+whatever the controller state. Meanwhile the Sky1 glue shutdown (parent
+device) asserts the resets and gates the controller clocks, and the
+PORTSC read that lands after that is blocked by the interconnect and
+comes back as an external abort.
+
+The vendor fixes already in the series release the gadget driver
+(DPTSW-24991) and quiesce the host IRQ (DPTSW-25423) before the clocks
+go off, but nothing stops the host side from issuing root-hub requests.
+
+Unbind xhci-plat from the host device in the glue shutdown, before the
+resets and the clock gating. usb_remove_hcd() disconnects every device
+on the bus and waits for its driver to let go, so no usb-storage thread
+or hub_wq work is left to touch the controller (dwc3-qcom likewise runs
+its whole remove, host included, as its shutdown). Take a reference to
+the host device under cdns->mutex so a concurrent role switch cannot
+free it. The IRQ quiesce from DPTSW-25423 stays as a fallback; after the
+unbind the host has no drvdata and it does nothing.
+
+Tested on an Orange Pi 6 (firmware 20261118), on my 7.3.7 and 6.18.66
+kernels which carry the same glue code, with a USB stick plugged in and
+a read loop on it during each reboot: without the patch 1 of 4 reboots
+panicked; with it 6 of 6 (7.3.7) and 5 of 5 (6.18.66) were clean.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ drivers/usb/cdns3/cdnsp-sky1.c | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/drivers/usb/cdns3/cdnsp-sky1.c b/drivers/usb/cdns3/cdnsp-sky1.c
+--- a/drivers/usb/cdns3/cdnsp-sky1.c
++++ b/drivers/usb/cdns3/cdnsp-sky1.c
+@@ -922,6 +922,32 @@ static int cdnsp_sky1_find_gadget_match(struct device *dev, void *data)
+ 	return 0;
+ }
+ 
++/*
++ * Unbind xhci-plat from the host device so the HCD is removed while the
++ * controller still has its clocks. usb_remove_hcd() disconnects every device
++ * on the bus and waits for its driver to let go, so nothing (a usb-storage
++ * port reset, hub_wq) can read PORTSC after the clocks are gated. The xHCI
++ * shutdown that ran just before only halts the controller: the root hub stays
++ * registered, a URB then fails with -ENODEV, usb-storage answers with a port
++ * reset, and xhci_hub_control() reads PORTSC whatever the controller state.
++ * dwc3-qcom runs its whole remove, host included, as its shutdown.
++ */
++static void cdnsp_sky1_release_host(struct cdns *cdns)
++{
++	struct device *host = NULL;
++
++	mutex_lock(&cdns->mutex);
++	if (cdns->host_dev)
++		host = get_device(&cdns->host_dev->dev);
++	mutex_unlock(&cdns->mutex);
++
++	if (!host)
++		return;
++
++	device_release_driver(host);
++	put_device(host);
++}
++
+ static void cdnsp_sky1_shutdown(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -943,6 +969,10 @@ static void cdnsp_sky1_shutdown(struct platform_device *pdev)
+ 		if (gadget_dev)
+ 			device_release_driver(gadget_dev);
+ 
++		if (cdns)
++			cdnsp_sky1_release_host(cdns);
++
++		/* Only does something if the host was not unbound above. */
+ 		if (cdns && cdns->host_dev) {
+ 			struct usb_hcd *hcd = platform_get_drvdata(cdns->host_dev);
+ 
+-- 
+Armbian

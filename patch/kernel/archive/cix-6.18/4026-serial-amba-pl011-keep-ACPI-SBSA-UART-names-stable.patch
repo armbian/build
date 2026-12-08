@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 14:30:00 +0000
+Subject: serial: amba-pl011: keep ACPI SBSA UART names stable
+
+sbsa_uart_probe() names a port after the first free line, so the
+ttyAMA numbers follow probe order. Under ACPI that order used to match
+the device instances: ARMH0011:00..03 became ttyAMA0..3, and the Orange
+Pi 6 debug UART (ARMH0011:02, 0x040d0000) was ttyAMA2.
+
+On cix-p1 edge 7.3.7, ARMH0011:02 no longer probes in order (its probe
+is deferred; the pin resources that 4005 now defers on are the likely
+reason), and ARMH0011:03 (0x040e0000) takes ttyAMA2. With
+console=ttyAMA2,115200 the console moves to that UART, which nothing has
+set up for output. pl011_console_write() waits for its FIFO with the
+port lock held and interrupts off, and the boot stops right after
+"ARMH0011:03: ttyAMA2 ... is a SBSA".
+
+Under ACPI, use the device's instance number as the line when that line
+is free, and fall back to the first free line otherwise. The names are
+the same as before, whatever order the ports probe in.
+---
+ drivers/tty/serial/amba-pl011.c | 26 +++++++++-
+ 1 file changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/tty/serial/amba-pl011.c b/drivers/tty/serial/amba-pl011.c
+index 111111111111..222222222222 100644
+--- a/drivers/tty/serial/amba-pl011.c
++++ b/drivers/tty/serial/amba-pl011.c
+@@ -3053,6 +3053,28 @@ static void qpdf2400_erratum44_workaround(struct device *dev,
+ { /* empty */ }
+ #endif
+ 
++/*
++ * Under ACPI, give a port the line of its device instance (ARMH0011:02 is
++ * ttyAMA2), so the names do not depend on probe order. Without this, a port
++ * whose probe is deferred, for example until its pin controller is ready,
++ * hands its name to the next port, and console=ttyAMA<n> then picks another
++ * UART.
++ */
++static int sbsa_uart_acpi_line(struct device *dev)
++{
++#ifdef CONFIG_ACPI
++	struct acpi_device *adev = ACPI_COMPANION(dev);
++	int line;
++
++	if (adev) {
++		line = adev->pnp.instance_no;
++		if (line >= 0 && line < ARRAY_SIZE(amba_ports) && !amba_ports[line])
++			return line;
++	}
++#endif
++	return -ENODEV;
++}
++
+ static int sbsa_uart_probe(struct platform_device *pdev)
+ {
+ 	struct uart_amba_port *uap;
+@@ -3074,7 +3096,9 @@ static int sbsa_uart_probe(struct platform_device *pdev)
+ 		baudrate = 115200;
+ 	}
+ 
+-	portnr = pl011_find_free_port();
++	portnr = sbsa_uart_acpi_line(&pdev->dev);
++	if (portnr < 0)
++		portnr = pl011_find_free_port();
+ 	if (portnr < 0)
+ 		return portnr;
+ 
+-- 
+Armbian
+

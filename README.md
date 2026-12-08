@@ -56,6 +56,7 @@ The entrypoint `compile.sh` sources `lib/single.sh` and dispatches into the fram
 | `config/boards/` | One file per board; the extension marks its support status (see below) |
 | `config/cli/` | CLI package selections per release |
 | `config/distributions/` | Debian/Ubuntu distribution status and base definitions |
+| `config/its/` | Image Tree Source files for FIT image builds |
 | `patch/` | Kernel, U-Boot and ATF patch sets organized by family/version |
 | `packages/` | In-tree package sources, blobs and BSP material |
 | `extensions/` | Optional build extensions enabled via `ENABLE_EXTENSIONS=` |

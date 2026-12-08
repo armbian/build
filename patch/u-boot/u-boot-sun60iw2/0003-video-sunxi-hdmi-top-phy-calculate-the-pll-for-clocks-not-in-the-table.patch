@@ -1,0 +1,267 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Djair Guilherme da Silva Junior <djair.jr@gmail.com>
+Date: Sun, 6 Dec 2026 12:00:00 +0000
+Subject: [PATCH] video: sunxi-hdmi: top phy: calculate the PLL for clocks that are not in the table
+
+The HDMI top PHY PLL setting was taken from a fixed table (13.5 to 594 MHz) and, for a pixel clock between two entries, the nearest entry was
+used without checking the result. For 85.5 MHz (1366x768, 1360x768) the nearest entry is 74.25 MHz, so the PLL is set for about 74 MHz while the
+mode needs 85.5 MHz. The Linux BSP driver calculates the PLL for the exact clock; this boot loader does not.
+
+Select the PLL like the Allwinner vendor kernel (BSP aiot-linux-v1.4.8) does: use a table entry within 0.1 % of the clock; otherwise calculate
+N, M1 and P0 for the exact clock; only if that fails, use the nearest entry as before. The limits are the ones of the A733 User Manual V1.00
+(PLL_HDMI: M1 1 to 2, P0 1 to 128, N = register field + 1), with the VCO range of the BSP (1.26 to 2.25 GHz; the manual allows up to 2.52 GHz)
+and the register fields of the Allwinner HDMI2.0 DRM developer guide, section 6.5.2 (N in bits 15:8, P0 in bits 22:16, M1 in bit 1).
+
+Add the 85.5 MHz entry for the 26 MHz reference. Verified on an Orange Pi 4 Pro with the Linux BSP driver: for 85.5 MHz it programs
+0xE819AA02, 0x00035000, 0x00000000, 0x30000000 (N = 171, M1 = 2, P0 = 26) and the PLL locks at 85500 KHz (hdmi_source: "top phy ... cal clock
+85500 KHz"). The reference clock (24, 19.2 or 26 MHz) is the one the table selection already used (get_hosc()), set by the board pins DCXO_ST0/1.
+
+Tested with this patch running in U-Boot from SPI NOR (85.5 MHz, 26 MHz reference). Not tested: the 24 MHz and 19.2 MHz references.
+
+Signed-off-by: Djair Guilherme da Silva Junior <djair.jr@gmail.com>
+---
+--- a/drivers/video/drm/sunxi_device/hardware/lowlevel_hdmi20/phy_top.c
++++ b/drivers/video/drm/sunxi_device/hardware/lowlevel_hdmi20/phy_top.c
+@@ -34,6 +34,7 @@
+ 	{ 27000, 0xE8595C00, 0x00035000, 0x80000000, 0x30000000},
+ 	{ 54000, 0xE80C1A00, 0x00035000, 0x80000000, 0x30000000},
+ 	{ 74250, 0xE81F5A00, 0x00035000, 0x80000000, 0x30000000},
++	{ 85500, 0xE819AA02, 0x00035000, 0x00000000, 0x30000000},
+ 	{148500, 0xE80F5A00, 0x00035000, 0x80000000, 0x30000000},
+ 	{185625, 0xE80F5A00, 0x00035000, 0x80000000, 0x30000000},
+ 	{297000, 0xE807B602, 0x00035000, 0x00000000, 0x30000000},
+@@ -54,6 +55,7 @@
+ };
+ 
+ struct top_phy_s {
++	u32  dcxo_khz;
+ 	char *rate_name;
+ 	u32  offset;
+ 	u32  pll_size;
+@@ -164,11 +166,116 @@
+ 	hdmi_trace("top phy pll output gate: %s\n", state ? "enable" : "disable");
+ }
+ 
++#define phy_diff(x, y)            ((x > y) ? (x - y) : (y - x))
++#define phy_diff_range(x, y, r)   (phy_diff(x, y) <= r)
++
++struct phy_pll_cal_s {
++	u32 pll_n;
++	u32 pll_m;
++	u32 pll_p;
++	u64 diff;
++};
++
++/*
++ * PLL_HDMI: P0 1 to 128 (A733 User Manual V1.00, "PLL" table); N = register
++ * field + 1 (Allwinner HDMI2.0 DRM developer guide, section 6.5.2). The VCO
++ * range and the N range are the ones of the BSP (_top_phy_pll_auto_cal). The
++ * reference is top_phy.dcxo_khz, in kHz.
++ */
++#define PLLVCO_MIN_KHZ  1260000
++#define PLLVCO_MAX_KHZ  2250000
++#define PLL_N_MIN       1	/* the VCO minimum already implies N >= 49 */
++#define PLL_N_MAX       255
++#define MAX_RESULT      5
++
++/* Calculate N, M and P0 for the exact pixel clock when it is not in the table. */
++static int _top_phy_pll_auto_cal(u32 pixel_clk, struct top_phy_pll_s *pll_cfg)
++{
++	struct phy_pll_cal_s temp_result[MAX_RESULT];
++	struct phy_pll_cal_s result = { 0 };
++	u64 min_diff = ~0ULL;
++	u64 dcxo = (u64)top_phy.dcxo_khz;
++	u64 target_clk = (u64)pixel_clk;
++	u64 temp_vco = 0, temp_vco_max = 0, temp_clk = 0, temp_diff = 0;
++	u16 temp_m = 0, temp_n = 0, temp_p = 0;
++	u8 has_m1 = 0, has_result = 0, temp_count = 0, i = 0;
++
++	for (temp_m = 1; temp_m <= 2; temp_m++) {
++		for (temp_n = PLL_N_MIN; temp_n <= PLL_N_MAX; temp_n++) {
++			temp_vco = (dcxo * temp_n) / temp_m;
++			if (temp_vco < PLLVCO_MIN_KHZ || temp_vco > PLLVCO_MAX_KHZ)
++				continue;
++
++			for (temp_p = 1; temp_p <= 128; temp_p++) {
++				temp_clk = temp_vco / temp_p;
++				temp_diff = phy_diff(temp_clk, target_clk);
++				if (temp_diff < min_diff)
++					min_diff = temp_diff;
++			}
++		}
++	}
++
++	for (temp_m = 1; temp_m <= 2; temp_m++) {
++		for (temp_n = PLL_N_MIN; temp_n <= PLL_N_MAX; temp_n++) {
++			temp_vco = (dcxo * temp_n) / temp_m;
++			if (temp_vco < PLLVCO_MIN_KHZ || temp_vco > PLLVCO_MAX_KHZ)
++				continue;
++
++			for (temp_p = 1; temp_p <= 128; temp_p++) {
++				temp_clk = temp_vco / temp_p;
++				temp_diff = phy_diff(temp_clk, target_clk);
++				if ((temp_diff == min_diff) && (temp_count < MAX_RESULT)) {
++					temp_result[temp_count].pll_n = temp_n;
++					temp_result[temp_count].pll_m = temp_m;
++					temp_result[temp_count].pll_p = temp_p;
++					temp_result[temp_count].diff  = temp_diff;
++					temp_count++;
++				}
++			}
++		}
++	}
++
++	if (temp_count == 0)
++		return -1;
++
++	for (i = 0; i < temp_count; i++) {
++		if (temp_result[i].pll_m == 1) {
++			has_m1 = 1;
++			break;
++		}
++	}
++
++	for (i = 0; i < temp_count; i++) {
++		if (has_m1 && temp_result[i].pll_m != 1)
++			continue;
++		temp_vco = dcxo * temp_result[i].pll_n;
++		if (temp_vco > temp_vco_max) {
++			temp_vco_max = temp_vco;
++			result = temp_result[i];
++			has_result = 1;
++		}
++	}
++
++	if (!has_result)
++		return -1;
++
++	pll_cfg->ref_clk = pixel_clk;
++	pll_cfg->pll_value  = 0xE8000000;
++	pll_cfg->pll_value |= (result.pll_m - 1) << 1;
++	pll_cfg->pll_value |= (result.pll_n - 1) << 8;
++	pll_cfg->pll_value |= (result.pll_p - 1) << 16;
++	pll_cfg->ldo_value   = 0x00035000;
++	pll_cfg->pll_patern0 = 0x00000000;
++	pll_cfg->pll_patern1 = 0x30000000;
++	return 0;
++}
++
+ int top_phy_config(void)
+ {
+ 	int ret = 0, i = 0;
+ 	struct dw_hdmi_dev_s *hdmi = dw_get_hdmi();
+-	struct top_phy_pll_s *pll_cfg = top_phy.pll_data;
++	struct top_phy_pll_s *pll_table = top_phy.pll_data;
++	struct top_phy_pll_s pll_cfg;
+ 	volatile struct top_phy_regs *phy_reg = top_phy.phy_addr;
+ 	u32 clock = hdmi->pixel_repeat ? hdmi->pixel_clk : hdmi->tmds_clk;
+ 	u32 size = top_phy.pll_size;
+@@ -181,55 +288,63 @@
+ 		return 0;
+ 	}
+ 
+-	/* check min clock */
+-	if (clock < pll_cfg[0].ref_clk) {
+-		index = 0;
+-		goto cfg_pll;
+-	}
+-
+-	if (clock > pll_cfg[size - 1].ref_clk) {
+-		index = size - 1;
+-		goto cfg_pll;
+-	}
++	memset(&pll_cfg, 0x0, sizeof(pll_cfg));
+ 
++	/* 1. a table entry within 0.1 % of the clock */
+ 	for (i = 0; i < size; i++) {
+-		if (clock == pll_cfg[i].ref_clk) {
+-			index = i;
++		if (phy_diff_range(clock, pll_table[i].ref_clk, (clock / 1000))) {
++			pll_cfg = pll_table[i];
+ 			goto cfg_pll;
+ 		}
++	}
+ 
+-		if (clock > pll_cfg[i].ref_clk &&
+-				clock < pll_cfg[i + 1].ref_clk) {
+-			if ((pll_cfg[i + 1].ref_clk - clock) >
+-					(clock - pll_cfg[i].ref_clk))
+-				index = i;
+-			else
+-				index = i + 1;
+-			goto cfg_pll;
++	/* 2. calculate the PLL for the exact clock */
++	if (_top_phy_pll_auto_cal(clock, &pll_cfg) == 0) {
++		hdmi_inf("top phy auto calculate done\n");
++		goto cfg_pll;
++	}
++
++	/* 3. last resort: the nearest table entry */
++	if (!size) {
++		hdmi_err("top phy has no pll setting for %dKHz\n", clock);
++		return -1;
++	}
++	index = 0;
++	if (clock > pll_table[size - 1].ref_clk) {
++		index = size - 1;
++	} else {
++		for (i = 0; i + 1 < size; i++) {
++			if (clock > pll_table[i].ref_clk &&
++					clock < pll_table[i + 1].ref_clk) {
++				index = ((pll_table[i + 1].ref_clk - clock) >
++					(clock - pll_table[i].ref_clk)) ? i : i + 1;
++				break;
++			}
+ 		}
+ 	}
++	pll_cfg = pll_table[index];
+ 
+ cfg_pll:
+ 	phy_reg->reg_0020.sun60i.pll_input_div2 =
+-			((pll_cfg[index].pll_value & 0x00000002) >> 1);
++			((pll_cfg.pll_value & 0x00000002) >> 1);
+ 
+ 	phy_reg->reg_0020.sun60i.pll_lock_model =
+-			((pll_cfg[index].pll_value & 0x00000020) >> 5);
++			((pll_cfg.pll_value & 0x00000020) >> 5);
+ 
+ 	phy_reg->reg_0020.sun60i.pll_unlock_model =
+-			((pll_cfg[index].pll_value & 0x000000C0) >> 6);
++			((pll_cfg.pll_value & 0x000000C0) >> 6);
+ 
+ 	phy_reg->reg_0020.sun60i.pll_n =
+-			((pll_cfg[index].pll_value & 0x0000FF00) >> 8);
++			((pll_cfg.pll_value & 0x0000FF00) >> 8);
+ 
+ 	phy_reg->reg_0020.sun60i.pll_p0 =
+-			((pll_cfg[index].pll_value & 0x007F0000) >> 16);
++			((pll_cfg.pll_value & 0x007F0000) >> 16);
+ 
+-	phy_reg->reg_0028.dwval = pll_cfg[index].ldo_value;
++	phy_reg->reg_0028.dwval = pll_cfg.ldo_value;
+ 
+-	phy_reg->reg_002C.dwval = pll_cfg[index].pll_patern0;
++	phy_reg->reg_002C.dwval = pll_cfg.pll_patern0;
+ 
+-	phy_reg->reg_0030.dwval = pll_cfg[index].pll_patern1;
++	phy_reg->reg_0030.dwval = pll_cfg.pll_patern1;
+ 
+ 	/* check pll open */
+ 	if (!phy_reg->reg_0020.sun60i.pll_en)
+@@ -246,7 +361,7 @@
+ 	hdmi_inf("[top phy]\n");
+ 	hdmi_inf(" - %dKHz, %s clock\n", clock, hdmi->pixel_repeat ? "pixel" : "tmds");
+ 	hdmi_inf("   - pll: 0x%08X, 0x%08X, 0x%08X, 0x%08X\n",
+-		pll_cfg[index].pll_value, pll_cfg[index].ldo_value, pll_cfg[index].pll_patern0, pll_cfg[index].pll_patern1);
++		pll_cfg.pll_value, pll_cfg.ldo_value, pll_cfg.pll_patern0, pll_cfg.pll_patern1);
+ 
+ 	/* wait top phy pll lock */
+ 	ret = dw_hdmi_wait_event_timeout(top_phy_pll_get_lock, 20);
+@@ -307,6 +422,7 @@
+ 		for (j = 0; j < ARRAY_SIZE(sunxi_plat[i]->mpll_table); j++) {
+ 			if (sunxi_plat[i]->mpll_table[j].rate != dcxo_rate)
+ 				continue;
++			top_phy.dcxo_khz  = dcxo_rate / 1000;
+ 			top_phy.rate_name = sunxi_plat[i]->mpll_table[j].name;
+ 			top_phy.pll_data  = sunxi_plat[i]->mpll_table[j].mpll;
+ 			top_phy.pll_size  = sunxi_plat[i]->mpll_table[j].size;

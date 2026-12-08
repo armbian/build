@@ -104,7 +104,8 @@ dtb-$(CONFIG_ARCH_SUNXI) += \
 	sun50i-h616-ws2812.dtbo \
 	sun50i-h616-light.dtbo \
 	sun55i-t527-avaota-a1-disable-lcd.dtbo \
-	sun55i-t527-npu.dtbo
+	sun55i-t527-npu.dtbo \
+	sun55i-a527-usb3.dtbo
 
 scr-$(CONFIG_ARCH_SUNXI) += \
 	sun50i-a64-fixup.scr \
