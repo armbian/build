@@ -37,9 +37,6 @@ function post_family_config__radxa_e20c_mainline() {
 
 	declare -g BOOTSCRIPT="boot-rockchip64-ttyS0.cmd:boot.cmd"
 	declare -g SERIALCON="ttyS0"
-	# The netdev trigger is a module. The LAN and WAN board LEDs need it.
-	declare -g MODULES_EDGE="ledtrig-netdev"
-	declare -g MODULES_BLEEDINGEDGE="ledtrig-netdev"
 }
 
 function post_family_tweaks_bsp__enable_leds_radxa-e20c() {
@@ -81,7 +78,7 @@ function post_family_tweaks_bsp__enable_leds_radxa-e20c() {
 	# $name is then the final interface name.
 	mkdir -p "${destination}"/etc/udev/rules.d/
 	cat <<- 'EOF' > "${destination}"/etc/udev/rules.d/81-radxa-e20c-leds.rules
-		ACTION=="add", SUBSYSTEM=="net", DRIVERS=="rk_gmac-dwmac", RUN+="/bin/sh -c 'echo $name > /sys/class/leds/green:lan/device_name; echo 1 > /sys/class/leds/green:lan/link; echo 1 > /sys/class/leds/green:lan/tx; echo 1 > /sys/class/leds/green:lan/rx'"
-		ACTION=="add", SUBSYSTEM=="net", DRIVERS=="r8169", RUN+="/bin/sh -c 'echo $name > /sys/class/leds/green:wan/device_name; echo 1 > /sys/class/leds/green:wan/link; echo 1 > /sys/class/leds/green:wan/tx; echo 1 > /sys/class/leds/green:wan/rx'"
+		ACTION=="add", SUBSYSTEM=="net", DRIVERS=="rk_gmac-dwmac", RUN{builtin}+="kmod load ledtrig-netdev", RUN+="/bin/sh -c 'echo netdev > /sys/class/leds/green:lan/trigger; echo $name > /sys/class/leds/green:lan/device_name; echo 1 > /sys/class/leds/green:lan/link; echo 1 > /sys/class/leds/green:lan/tx; echo 1 > /sys/class/leds/green:lan/rx'"
+		ACTION=="add", SUBSYSTEM=="net", DRIVERS=="r8169", RUN{builtin}+="kmod load ledtrig-netdev", RUN+="/bin/sh -c 'echo netdev > /sys/class/leds/green:wan/trigger; echo $name > /sys/class/leds/green:wan/device_name; echo 1 > /sys/class/leds/green:wan/link; echo 1 > /sys/class/leds/green:wan/tx; echo 1 > /sys/class/leds/green:wan/rx'"
 	EOF
 }
