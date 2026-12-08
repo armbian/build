@@ -30,6 +30,9 @@ BACKUP="$HOME/.armbian-dotfiles-backup"
 IGNORE=.armbian-dotfiles-ignore
 INCLUDE_FILE=.armbian-dotfiles-include
 TB_FILE=.thunderbird-accounts.js
+# The check of the repository on GitHub. armbian-dotfiles writes both files.
+CHECK_WORKFLOW=.github/workflows/armbian-dotfiles-check.yml
+CHECK_CONFIG=.gitleaks.toml
 # Thunderbird settings of accounts, identities and servers. No paths of this system, no times.
 TB_KEYS='^user_pref\("mail\.(accountmanager\.(accounts|defaultaccount|localfoldersserver)|account\.account[0-9]+\.(identities|server)|identity\.id[0-9]+\.|server\.server[0-9]+\.|smtpservers?"|smtpserver\.smtp[0-9]+\.|smtp\.defaultserver|outgoingservers?"|outgoingserver\.)'
 TB_SKIP='\.(directory|sig_file|sig_file-rel|clientid|serverIDResponse)"|[Tt]ime"|password'
@@ -130,6 +133,7 @@ remote_parts() {
 is_dotfile() {
 	local i
 	[[ $1 != "$IGNORE" && $1 != "$INCLUDE_FILE" && $1 != "$TB_FILE" && $1 != .git/* && $1 != .gitignore ]] || return 1
+	[[ $1 != .github/* && $1 != "$CHECK_CONFIG" ]] || return 1
 	is_secret "$1" && return 1
 	is_ignored "$1" && return 1
 	[[ $1 == .* ]] && return 0
@@ -188,6 +192,8 @@ filter_file() {
 	echo "P /$IGNORE"
 	echo "P /$INCLUDE_FILE"
 	echo "P /$TB_FILE"
+	echo "P /.github/"
+	echo "P /$CHECK_CONFIG"
 	for p in "${EXCLUDE[@]}" "${MACHINE[@]}"; do
 		echo "- $p"
 	done
@@ -431,9 +437,66 @@ prune_ignored() {
 }
 
 # Commit the dotfiles of $HOME. Dry run: list them.
+# GitHub refuses a workflow file from a gh token without the "workflow" scope.
+# Then the check waits, and the push goes on without it.
+checks_can_push() {
+	[[ $(g remote get-url --push origin) == https://github.com/* ]] || return 0
+	command -v gh > /dev/null && gh auth status --hostname github.com 2>&1 | grep -q "'workflow'" && return 0
+	say "The GitHub check of the repository waits. To add it, run: armbian-dotfiles auth"
+	return 1
+}
+
+# The check on GitHub: every push scans all commits for keys, tokens and private
+# files. A failed check sends an email to the owner of the repository.
+checks_write() {
+	[[ $(g remote get-url origin) == *github.com[:/]* ]] || return 0
+	checks_can_push || return 0
+	mkdir -p "$REPO/${CHECK_WORKFLOW%/*}" || return 1
+	cat > "$REPO/$CHECK_CONFIG" <<- 'EOF' || return 1
+		# Written by armbian-dotfiles: it replaces changes to this file.
+		# The default gitleaks rules, without the public key fields of git.
+		[extend]
+		useDefault = true
+
+		[[allowlists]]
+		description = "Public key fields of git"
+		regexTarget = "line"
+		regexes = ['''(?i)^\s*signingkey\s*=''']
+	EOF
+	cat > "$REPO/$CHECK_WORKFLOW" <<- 'EOF' || return 1
+		# Written by armbian-dotfiles: it replaces changes to this file.
+		# Every push: scan all commits for keys, tokens and private files.
+		name: armbian-dotfiles check
+		on:
+		  push:
+		  workflow_dispatch:
+		permissions:
+		  contents: read
+		jobs:
+		  check:
+		    runs-on: ubuntu-latest
+		    steps:
+		      - uses: actions/checkout@v4
+		        with:
+		          fetch-depth: 0
+		      - name: Private files
+		        run: |
+		          bad=$(git log --all --name-only --format= | sort -u | grep -E \
+		            '(^|/)(\.ssh|\.gnupg|\.password-store|\.aws|\.kube)/|(^|/)(\.netrc|\.git-credentials|\.[a-z]*_history)$|(^|/)id_(rsa|dsa|ecdsa|ed25519)(_sk)?$|\.(pem|key|p12|pfx|kdbx)$' || true)
+		          if [ -n "$bad" ]; then
+		            echo "::error::Private files in the repository. Delete them and their history:"
+		            echo "$bad"
+		            exit 1
+		          fi
+		      - name: Keys and tokens
+		        run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 git /repo --redact --no-banner --verbose
+	EOF
+}
+
 commit() {
 	local st p
 	snapshot || die "rsync failed"
+	checks_write || die "Cannot write the GitHub check"
 	prune_ignored || return 1
 	g add -A || return 1
 	# Guard: a file with a token stops the commit.
@@ -444,6 +507,14 @@ commit() {
 		echo "These files look like they have a token or a key:" >&2
 		sed 's/^/  ~\//' <<< "$found" >&2
 		die "Nothing committed. Remove the token, or add the file to $CLONE/$IGNORE."
+	fi
+	# gitleaks, when installed: the same rules as the GitHub check, before the push.
+	if command -v gitleaks > /dev/null; then
+		if ! found=$(gitleaks git "$REPO" --pre-commit --staged --redact --no-banner --verbose 2>&1); then
+			g reset -q
+			echo "$found" >&2
+			die "Nothing committed: gitleaks found keys or tokens. Remove them, or add the file to $CLONE/$IGNORE."
+		fi
 	fi
 	if g diff --cached --quiet; then
 		[[ -n $DRY ]] && echo "Nothing new for the repository."
@@ -688,7 +759,10 @@ gh_ready() {
 		sudo apt-get install -y gh || { sudo apt-get update && sudo apt-get install -y gh; } || die "Cannot install gh"
 	fi
 	gh auth status --hostname github.com > /dev/null 2>&1 ||
-		gh auth login --hostname github.com --git-protocol https --web || die "Sign-in failed"
+		gh auth login --hostname github.com --git-protocol https --web --scopes workflow || die "Sign-in failed"
+	# The scope "workflow" lets the push add the GitHub check of the repository.
+	gh auth status --hostname github.com 2>&1 | grep -q "'workflow'" ||
+		gh auth refresh --hostname github.com --scopes workflow || die "Sign-in failed"
 	gh auth setup-git --hostname github.com || die "gh auth setup-git failed"
 }
 
