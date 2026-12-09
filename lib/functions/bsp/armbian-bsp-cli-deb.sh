@@ -266,6 +266,10 @@ function compile_armbian-bsp-cli() {
 	# fixing permissions (basic), reference: dh_fixperms
 	find "${destination}" -print0 2> /dev/null | xargs -0r chown --no-dereference 0:0
 	find "${destination}" ! -type l -print0 2> /dev/null | xargs -0r chmod 'go=rX,u+rw,a-s'
+	# sudo wants 0440 for sudoers files. git and the line above give 0644.
+	if [[ -d "${destination}"/etc/sudoers.d ]]; then
+		chmod 0440 "${destination}"/etc/sudoers.d/*
+	fi
 
 	if [[ "${SHOW_DEBUG}" == "yes" ]]; then
 		run_tool_batcat --file-name "/etc/armbian-release.sh" "${destination}"/etc/armbian-release
