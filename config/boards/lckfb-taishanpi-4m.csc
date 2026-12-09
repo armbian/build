@@ -5,8 +5,8 @@ BOARDFAMILY="rockchip-rk3588"
 BOARD_MAINTAINER=""
 INTRODUCED="2026"
 BOOTCONFIG="lckfb-tspi-4m-rk3588_defconfig"
-KERNEL_TARGET="vendor"
-KERNEL_TEST_TARGET="vendor"
+KERNEL_TARGET="vendor,edge"
+KERNEL_TEST_TARGET="vendor,edge"
 FULL_DESKTOP="yes"
 BOOT_LOGO="desktop"
 BOOT_FDT_FILE="rockchip/rk3588-lckfb-tspi-4m.dtb"
@@ -17,6 +17,8 @@ OVERLAY_PREFIX_BOARD="lckfb-tspi-4m"
 # The onboard HYM8563 supplies the system clock at boot.
 PACKAGE_LIST_BOARD_REMOVE="fake-hwclock"
 
+# Mainline U-Boot for both branches (vendor and edge); the board is not in
+# the vendor U-Boot.
 function post_family_config__lckfb_taishanpi_4m_use_mainline_uboot() {
 	display_alert "$BOARD" "Using mainline U-Boot for $BOARD / $BRANCH" "info"
 
