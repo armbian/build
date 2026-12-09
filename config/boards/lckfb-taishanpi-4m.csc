@@ -47,6 +47,8 @@ function post_family_config__lckfb_taishanpi_4m_use_mainline_uboot() {
 #   WirePlumber names/priorities for the sound devices
 # - EC20 4G module: call audio over USB audio, linked to the speaker and
 #   microphone only while a call is active
+# - NetworkManager: ignore p2p0, the duplicate Wi-Fi interface of the vendor
+#   kernel
 function post_family_tweaks_bsp__lckfb_taishanpi_4m_board_files() {
 	display_alert "$BOARD" "Installing board support files" "info"
 	local src="${SRC}/packages/bsp/lckfb-tspi-4m" f mode
