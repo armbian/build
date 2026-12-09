@@ -43,4 +43,23 @@ function post_family_config__seeed_vendor_next_uboot() {
 	local uboot_artifacts="idbloader.img u-boot.itb"
 	[[ "${BOOT_SUPPORT_SPI:-no}" == "yes" ]] && uboot_artifacts+=" rkspi_loader.img"
 	declare -g UBOOT_TARGET_MAP="BL31=${RKBIN_DIR}/${BL31_BLOB} ROCKCHIP_TPL=${RKBIN_DIR}/${DDR_BLOB} ${secure_tee_make_var};;${uboot_artifacts}"
+
+	# Official rkbin keeps the INI under RKBOOT/, not the rk35/ layout the
+	# family expects. Define only when no hook exists (the rk-uboot-postprocess
+	# superset, if loaded, wins by later definition).
+	if [[ "${BOOT_SOC}" == "rk3576" ]] && ! declare -F board_uboot_spl_blobs_postprocess >/dev/null; then
+		board_uboot_spl_blobs_postprocess() {
+			local rkboot_ini=rk3576-v5.ini
+			cp "${RKBIN_DIR}/RKBOOT/RK3576MINIALL_V5.ini" "${rkboot_ini}"
+			sed -i \
+				-e "s|FlashBoost=.*$|FlashBoost=${RKBIN_DIR}/bin/rk35/rk3576_boost_v1.03.bin|" \
+				-e "s|FlashData=.*$|FlashData=${RKBIN_DIR}/${DDR_BLOB}|" \
+				-e "s|FlashBoot=.*$|FlashBoot=./spl/u-boot-spl.bin|" \
+				-e "s|Path1=.*rk3576_ddr.*$|Path1=${RKBIN_DIR}/${DDR_BLOB}|" \
+				-e "s|Path1=.*rk3576_usbplug.*$|Path1=${RKBIN_DIR}/bin/rk35/rk3576_usbplug_v1.04.bin|" \
+				-e "s|^IDB_PATH=.*$|IDB_PATH=idbloader.img|" "${rkboot_ini}"
+			run_host_x86_binary_logged "${RKBIN_DIR}/tools/boot_merger" "${rkboot_ini}"
+			rm -f "${rkboot_ini}"
+		}
+	fi
 }
