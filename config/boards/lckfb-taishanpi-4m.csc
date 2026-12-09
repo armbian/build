@@ -49,6 +49,8 @@ function post_family_config__lckfb_taishanpi_4m_use_mainline_uboot() {
 #   microphone only while a call is active
 # - NetworkManager: ignore p2p0, the duplicate Wi-Fi interface of the vendor
 #   kernel
+# - lckfb-touch-calibrate: touchscreen calibration for the DSI screens, with
+#   a desktop entry; writes a libinput calibration udev rule through pkexec
 function post_family_tweaks_bsp__lckfb_taishanpi_4m_board_files() {
 	display_alert "$BOARD" "Installing board support files" "info"
 	local src="${SRC}/packages/bsp/lckfb-tspi-4m" f mode
@@ -65,6 +67,9 @@ function post_customize_image__lckfb_taishanpi_4m_board_services() {
 	# Desktop images: a font with Chinese, Japanese and Korean glyphs, for
 	# web pages, file names and the text messages of the 4G module
 	[[ "${BUILD_DESKTOP}" == "yes" ]] && chroot_sdcard_apt_get_install fonts-noto-cjk
+	# Desktop images: what lckfb-touch-calibrate needs to draw its targets
+	# (GTK 4 with cairo) and to save the calibration (pkexec)
+	[[ "${BUILD_DESKTOP}" == "yes" ]] && chroot_sdcard_apt_get_install python3-gi python3-gi-cairo gir1.2-gtk-4.0 pkexec
 	# GNOME images: a dialer and an SMS app for the 4G module, and a camera
 	# app on the vendor kernel, where the MIPI cameras work
 	if [[ "${BUILD_DESKTOP}" == "yes" && "${DESKTOP_ENVIRONMENT}" == "gnome" ]]; then
