@@ -39,5 +39,8 @@ function post_family_config__seeed_vendor_next_uboot() {
 	if [[ "${RK_OPTEE_BOOT_ENABLE:-no}" == "yes" || "${RK_SECURE_UBOOT_ENABLE:-no}" == "yes" ]]; then
 		secure_tee_make_var="TEE=tee.bin"
 	fi
-	declare -g UBOOT_TARGET_MAP="BL31=${RKBIN_DIR}/${BL31_BLOB} ROCKCHIP_TPL=${RKBIN_DIR}/${DDR_BLOB} ${secure_tee_make_var};;idbloader.img u-boot.itb rkspi_loader.img"
+	# rkspi_loader.img only exists for BOOT_SUPPORT_SPI boards
+	local uboot_artifacts="idbloader.img u-boot.itb"
+	[[ "${BOOT_SUPPORT_SPI:-no}" == "yes" ]] && uboot_artifacts+=" rkspi_loader.img"
+	declare -g UBOOT_TARGET_MAP="BL31=${RKBIN_DIR}/${BL31_BLOB} ROCKCHIP_TPL=${RKBIN_DIR}/${DDR_BLOB} ${secure_tee_make_var};;${uboot_artifacts}"
 }
