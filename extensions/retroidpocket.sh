@@ -230,9 +230,13 @@ function post_family_tweaks_bsp__retroidpocket_audio_quantum() {
 
 # The initrd boots the ADSP. The ADSP looks up its audio domain over QRTR at boot.
 # Without qrtr_smd and qcom_pd_mapper in the initrd, the lookup fails and the sound card does not register.
-# udev in the initrd loads the modules when their devices appear.
+# The remoteproc driver starts the DSP just after it adds the PD mapper device.
+# Load the modules before qcom_q6v5_pas, so the PD mapper is ready when the DSP boots.
 function post_family_tweaks_bsp__retroidpocket_dsp_modules_in_initrd() {
 	display_alert "Adding to bsp-cli" "${BOARD}: QRTR and PD mapper modules in initrd" "info"
+	add_file_from_stdin_to_bsp_destination "/etc/modprobe.d/retroidpocket-dsp.conf" <<- 'DSP_SOFTDEP'
+		softdep qcom_q6v5_pas pre: qrtr qrtr_smd qcom_pd_mapper
+	DSP_SOFTDEP
 	declare file_added_to_bsp_destination
 	add_file_from_stdin_to_bsp_destination "/etc/initramfs-tools/hooks/retroidpocket-dsp" <<- 'DSP_HOOK'
 		#!/bin/sh
