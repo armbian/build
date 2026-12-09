@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Panzhifeng-seeed <zhifeng.pan@seeed.cc>
+Date: Thu, 6 Nov 2026 00:00:00 +0800
+Subject: [PATCH] rockchip: bootdev: anchor env to the OS boot disk
+
+Anchor ENV_IS_IN_BLK to the OS boot disk, or the env blob strands on
+the loader NOR and the env-armed rescue boot never triggers.
+
+- rk_board_scan_bootdev(): probe the production boot_targets order and
+  take the first device with media (capacity check: empty slots still
+  bind a block device).
+- Skip the "mtd 2" ATAGS medium so the OS-device scan still runs after
+  a SPI NOR boot.
+
+Signed-off-by: Panzhifeng-seeed <zhifeng.pan@seeed.cc>
+---
+--- a/arch/arm/mach-rockchip/bootdev.c
++++ b/arch/arm/mach-rockchip/bootdev.c
+@@ -35,14 +35,40 @@
+ void env_import_board(void)
+ {
+ 	env_set("devtype", g_devtype);
+ 	env_set("devnum", g_devnum);
+ }
+
++static int bootdev_do_probe(const char *devtype, const char *devnum);
++
+ __weak int rk_board_scan_bootdev(char **devtype, char **devnum)
+ {
++	/* Production boot order: anchor env to the disk bootflow lands
++	 * on. Capacity check: empty slots still bind a block device. */
++	static const char *const scan_order[][2] = {
++		{ "mmc", "1" }, { "nvme", "0" },
++		{ "nvme", "1" }, { "scsi", "0" },
++		{ "mmc", "0" },
++	};
++	int i;
++
++	for (i = 0; i < (int)ARRAY_SIZE(scan_order); i++) {
++		struct blk_desc *desc;
++
++		if (bootdev_do_probe(scan_order[i][0], scan_order[i][1]))
++			continue;
++
++		desc = blk_get_devnum_by_uclass_idname(scan_order[i][0],
++			simple_strtoul(scan_order[i][1], NULL, 10));
++		if (desc && desc->lba > 0) {
++			*devtype = (char *)scan_order[i][0];
++			*devnum = (char *)scan_order[i][1];
++			return 0;
++		}
++	}
++
+ 	*devtype = "mmc";
+ 	*devnum = "0";
+ 	printf("No bootdev scan list, try eMMC!\n");
+
+ 	return 0;
+ }
+@@ -129,9 +155,16 @@
+ 	/* atags */
+ #ifdef CONFIG_ROCKCHIP_PRELOADER_ATAGS
+ 	if (!param_parse_atags_bootdev(&devtype, &devnum)) {
+-		if (!bootdev_do_probe(devtype, devnum)) {
++		/*
++		 * SPI NOR contains the bootloader, not the operating system.
++		 * When SPL reports mtd 2, continue to the OS-device scan so
++		 * that SD, NVMe and eMMC remain available as boot targets.
++		 */
++		if (!strcmp(devtype, "mtd") && !strcmp(devnum, "2")) {
++			printf("Booted from SPI NOR; scanning OS boot devices\n");
++		} else if (!bootdev_do_probe(devtype, devnum)) {
+ 			src = "atags";
+ 			goto finish;
+ 		}
+ 	}
+ #endif
