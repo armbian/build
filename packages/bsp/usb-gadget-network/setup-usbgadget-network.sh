@@ -16,7 +16,19 @@ setup_usb_network_configfs() {
 	fi
 
 	if [ -e "$CONFIGFS/g1" ]; then
-		echo "  $CONFIGFS/g1 already exists, skipping configfs usb gadget"
+		# The initramfs can create g1 before the UDC is usable (the Type-C
+		# driver may still be setting the data role), so the bind there fails.
+		# Bind it here instead of leaving the gadget unattached.
+		if [ -z "$(cat "$CONFIGFS/g1/UDC")" ]; then
+			for _ in $(seq 1 15); do
+				udc="$(ls /sys/class/udc)"
+				[ -n "$udc" ] && echo "$udc" > "$CONFIGFS/g1/UDC" 2> /dev/null && break
+				sleep 1
+			done
+			echo "  $CONFIGFS/g1 already exists, bound to UDC [$(cat "$CONFIGFS/g1/UDC")]"
+		else
+			echo "  $CONFIGFS/g1 already exists, skipping configfs usb gadget"
+		fi
 		return
 	fi
 
