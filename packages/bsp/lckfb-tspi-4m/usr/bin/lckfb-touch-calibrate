@@ -1,0 +1,218 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Touchscreen calibration for the LCKFB MIPI DSI screens.
+#
+# Shows four targets full screen on the monitor the touchscreen is mapped
+# to, records where each tap lands, and computes the libinput calibration
+# matrix that moves the taps onto the targets. The matrix is written as a
+# udev rule (LIBINPUT_CALIBRATION_MATRIX) through pkexec, so it applies to
+# every session after the next login, or now with --apply on X11.
+#
+# The new matrix is composed with the one already in use, so running the
+# tool again refines the result instead of starting over.
+
+import shlex
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_foreign("cairo")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+RULE = "/etc/udev/rules.d/99-lckfb-touch-calibration.rules"
+MARGIN = 0.1
+TARGETS = [(MARGIN, MARGIN), (1 - MARGIN, MARGIN), (1 - MARGIN, 1 - MARGIN), (MARGIN, 1 - MARGIN)]
+LABELS = ["top left", "top right", "bottom right", "bottom left"]
+
+
+def find_touchscreen():
+    """Return (name, current matrix) of the first touchscreen."""
+    try:
+        out = subprocess.run(["udevadm", "info", "--export-db"], capture_output=True, text=True).stdout
+    except OSError:
+        return None, None
+    for block in out.split("\n\n"):
+        if "ID_INPUT_TOUCHSCREEN=1" not in block or "DEVNAME=/dev/input/event" not in block:
+            continue
+        name = matrix = None
+        for line in block.splitlines():
+            if line.startswith("E: NAME="):
+                name = line.split("=", 1)[1].strip('"')
+            if line.startswith("E: LIBINPUT_CALIBRATION_MATRIX="):
+                matrix = [float(v) for v in line.split("=", 1)[1].split()]
+        if name is None:
+            for line in block.splitlines():
+                if line.startswith("P: "):
+                    path = "/sys" + line[3:] + "/device/name"
+                    try:
+                        name = open(path).read().strip()
+                    except OSError:
+                        pass
+        return name, matrix or [1, 0, 0, 0, 1, 0]
+    return None, None
+
+
+def solve_affine(src, dst):
+    """Least squares affine A (2x3) with A*[x y 1] = dst for each src point."""
+    # Normal equations for each output row, 3x3 system.
+    ata = [[0.0] * 3 for _ in range(3)]
+    atb = [[0.0, 0.0] for _ in range(3)]
+    for (x, y), (u, v) in zip(src, dst):
+        row = (x, y, 1.0)
+        for i in range(3):
+            for j in range(3):
+                ata[i][j] += row[i] * row[j]
+            atb[i][0] += row[i] * u
+            atb[i][1] += row[i] * v
+    # Gauss Jordan on [ata | atb]
+    m = [ata[i] + atb[i] for i in range(3)]
+    for c in range(3):
+        p = max(range(c, 3), key=lambda r: abs(m[r][c]))
+        if abs(m[p][c]) < 1e-9:
+            raise ValueError("taps are degenerate")
+        m[c], m[p] = m[p], m[c]
+        d = m[c][c]
+        m[c] = [v / d for v in m[c]]
+        for r in range(3):
+            if r != c:
+                f = m[r][c]
+                m[r] = [a - f * b for a, b in zip(m[r], m[c])]
+    a = [m[i][3] for i in range(3)]
+    b = [m[i][4] for i in range(3)]
+    return [a[0], a[1], a[2], b[0], b[1], b[2]]
+
+
+def compose(a, m):
+    """a * m for 2x3 affine matrices (implicit last row 0 0 1)."""
+    return [
+        a[0] * m[0] + a[1] * m[3], a[0] * m[1] + a[1] * m[4], a[0] * m[2] + a[1] * m[5] + a[2],
+        a[3] * m[0] + a[4] * m[3], a[3] * m[1] + a[4] * m[4], a[3] * m[2] + a[4] * m[5] + a[5],
+    ]
+
+
+class Calibrator(Gtk.ApplicationWindow):
+    def __init__(self, app, name, matrix):
+        super().__init__(application=app, title="Touchscreen calibration")
+        self.name, self.matrix = name, matrix
+        self.taps = []
+        self.result = None
+        self.area = Gtk.DrawingArea()
+        self.area.set_draw_func(self.draw)
+        self.set_child(self.area)
+        click = Gtk.GestureClick()
+        click.set_touch_only(False)
+        click.connect("released", self.on_tap)
+        self.area.add_controller(click)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        self.add_controller(keys)
+        mon = self.dsi_monitor()
+        if mon is not None:
+            self.fullscreen_on_monitor(mon)
+        else:
+            self.fullscreen()
+
+    @staticmethod
+    def dsi_monitor():
+        """The MIPI DSI monitor, where the touchscreen sits."""
+        monitors = Gdk.Display.get_default().get_monitors()
+        for i in range(monitors.get_n_items()):
+            mon = monitors.get_item(i)
+            if (mon.get_connector() or "").startswith("DSI"):
+                return mon
+        return None
+
+    def on_key(self, _c, keyval, _code, _state):
+        if keyval == Gdk.KEY_Escape:
+            self.get_application().quit()
+        if keyval in (Gdk.KEY_r, Gdk.KEY_R):
+            self.taps, self.result = [], None
+            self.area.queue_draw()
+        return True
+
+    def on_tap(self, _g, _n, x, y):
+        if self.result is not None:
+            if self.result == "saved":
+                self.get_application().quit()
+            return
+        w, h = self.area.get_width(), self.area.get_height()
+        self.taps.append((x / w, y / h))
+        if len(self.taps) == len(TARGETS):
+            self.finish()
+        self.area.queue_draw()
+
+    def finish(self):
+        try:
+            corr = solve_affine(self.taps, TARGETS)
+        except ValueError:
+            self.taps, self.result = [], None
+            return
+        new = compose(corr, self.matrix)
+        text = " ".join(f"{v:.6f}" for v in new)
+        rule = (
+            "# Written by lckfb-touch-calibrate\n"
+            f'ACTION=="add|change", KERNEL=="event*", ATTRS{{name}}=="{self.name}", '
+            f'ENV{{LIBINPUT_CALIBRATION_MATRIX}}="{text}"\n'
+        )
+        cmd = (
+            f"printf %s {shlex.quote(rule)} > {RULE} && "
+            "udevadm control --reload && udevadm trigger --subsystem-match=input --action=change"
+        )
+        ok = subprocess.run(["pkexec", "sh", "-c", cmd]).returncode == 0
+        self.result = "saved" if ok else "failed"
+        self.matrix_text = text
+
+    def draw(self, _a, cr, w, h):
+        cr.set_source_rgb(0.1, 0.1, 0.12)
+        cr.paint()
+        cr.set_source_rgb(1, 1, 1)
+        cr.select_font_face("Sans")
+        cr.set_font_size(max(18, h // 30))
+
+        def text(t, y):
+            ext = cr.text_extents(t)
+            cr.move_to((w - ext.width) / 2, y)
+            cr.show_text(t)
+
+        if self.result == "saved":
+            text("Saved. Log out and back in (or reboot) to use it.", h / 2)
+            text("Tap anywhere to close.", h / 2 + h / 15)
+            return
+        if self.result == "failed":
+            text("Could not save the calibration. Press R to retry, Esc to quit.", h / 2)
+            return
+        i = len(self.taps)
+        tx, ty = TARGETS[i][0] * w, TARGETS[i][1] * h
+        cr.set_source_rgb(1, 0.3, 0.2)
+        cr.set_line_width(3)
+        r = min(w, h) / 20
+        cr.move_to(tx - r, ty)
+        cr.line_to(tx + r, ty)
+        cr.move_to(tx, ty - r)
+        cr.line_to(tx, ty + r)
+        cr.stroke()
+        cr.arc(tx, ty, r / 2, 0, 6.2832)
+        cr.stroke()
+        cr.set_source_rgb(1, 1, 1)
+        text(f"Tap the target ({LABELS[i]}), {i + 1} of {len(TARGETS)}", h / 2)
+        text("Esc: quit   R: restart", h / 2 + h / 15)
+
+
+def main():
+    name, matrix = find_touchscreen()
+    if name is None:
+        print("lckfb-touch-calibrate: no touchscreen found", file=sys.stderr)
+        return 1
+    if "--reset" in sys.argv:
+        cmd = f"rm -f {RULE} && udevadm control --reload && udevadm trigger --subsystem-match=input --action=change"
+        return subprocess.run(["pkexec", "sh", "-c", cmd]).returncode
+    app = Gtk.Application(application_id="org.armbian.LckfbTouchCalibrate")
+    app.connect("activate", lambda a: Calibrator(a, name, matrix).present())
+    return app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
