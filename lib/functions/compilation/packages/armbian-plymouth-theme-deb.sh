@@ -70,6 +70,8 @@ compile_armbian-plymouth-theme() {
 
 	run_host_command_logged install -Dm755 "${SRC}"/packages/plymouth-theme-armbian/initramfs-hook \
 		"${tmp_dir}/${plymouth_theme_armbian_dir}"/usr/share/initramfs-tools/hooks/armbian-plymouth-theme
+	run_host_command_logged install -Dm755 "${SRC}"/packages/plymouth-theme-armbian/initramfs-hook-cryptroot \
+		"${tmp_dir}/${plymouth_theme_armbian_dir}"/usr/share/initramfs-tools/hooks/armbian-plymouth-cryptroot
 
 	dpkg_deb_build "${tmp_dir}/${plymouth_theme_armbian_dir}" "armbian-plymouth-theme"
 
