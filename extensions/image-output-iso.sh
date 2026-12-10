@@ -215,7 +215,9 @@ function pre_umount_final_image__800_build_image_output_iso() {
 	# hold the font and wallpaper. Escaped here so the shell leaves it alone.
 	# Desktop images with Plymouth boot silently from grub to the splash, like the
 	# installed image (see the grub extension). Esc still shows the boot log.
-	declare iso_cmdline="boot=live components systemd.gpt_auto=0"
+	# Empty cryptopts= turns off the initrd cryptroot script. A crypt image's initrd
+	# otherwise waits for the installed LUKS root, which does not exist on the ISO.
+	declare iso_cmdline="boot=live components systemd.gpt_auto=0 cryptopts="
 	if [[ "${BUILD_DESKTOP}" == "yes" && "${PLYMOUTH}" == "yes" ]]; then
 		iso_cmdline+=" quiet splash loglevel=3 vt.global_cursor_default=0 plymouth.ignore-serial-consoles"
 	else
@@ -227,15 +229,6 @@ function pre_umount_final_image__800_build_image_output_iso() {
 		set default=0
 		set timeout=${ISO_TIMEOUT}
 		set timeout_style=hidden
-		# Use serial only when com0 exists. grub probes the ports itself; in an
-		# 'if' condition it does not print the error. Without this, the failed
-		# 'terminal_output gfxterm serial' leaves gfxterm off.
-		insmod serial
-		set armbian_serial=0
-		if serial --unit=0 --speed=115200; then
-		    terminal_input --append serial
-		    set armbian_serial=1
-		fi
 		if loadfont \$prefix/fonts/unicode.pf2 ; then
 		    # UEFI: not all_video. Its video_bochs sets the QEMU standard VGA behind the
 		    # firmware, and a kernel with only the EFI framebuffer shows garbage.
@@ -253,9 +246,15 @@ function pre_umount_final_image__800_build_image_output_iso() {
 		else
 		    terminal_output console
 		fi
-		if [ "\$armbian_serial" = "1" ]; then
+		# Use serial only when com0 exists. Without this, the failed
+		# 'terminal_output gfxterm serial' leaves gfxterm off. grub prints the
+		# probe error also in an 'if' condition: clear removes it from the screen.
+		insmod serial
+		if serial --unit=0 --speed=115200; then
+		    terminal_input --append serial
 		    terminal_output --append serial
 		fi
+		clear
 		menuentry "Armbian ${version} (live)" {
 		    set gfxpayload=keep
 		    search --no-floppy --set=root --file /live/vmlinuz
