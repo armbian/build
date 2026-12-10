@@ -51,6 +51,8 @@ function post_family_config__lckfb_taishanpi_4m_use_mainline_uboot() {
 #   kernel
 # - lckfb-touch-calibrate: touchscreen calibration for the DSI screens, with
 #   a desktop entry; writes a libinput calibration udev rule through pkexec
+# - environment.d: GDK_DISABLE=vulkan, since GTK 4 aborts on the Mali Vulkan
+#   driver when it shows camera or video frames
 function post_family_tweaks_bsp__lckfb_taishanpi_4m_board_files() {
 	display_alert "$BOARD" "Installing board support files" "info"
 	local src="${SRC}/packages/bsp/lckfb-tspi-4m" f mode
