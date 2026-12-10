@@ -1,0 +1,1185 @@
+From 92791d1e2d10cfc2acd633083f39dbba8f252daf Mon Sep 17 00:00:00 2001
+From: Stefan Dej <meteyou@gmail.com>
+Date: Tue, 8 Dec 2026 22:38:12 +0100
+Subject: [PATCH 6/7] media: cedrus: jpeg: fixes for the JPEG decoder
+
+Follow-up fixes for the JPEG decoder on H616/H618:
+
+- require requests for the stateless codecs only (JPEG is used
+  without the request API)
+- keep the source buffers kernel-mapped only where needed
+- validate the bitstream before programming the hardware
+- fall back to the standard Huffman tables when a frame has none
+  (MJPEG from UVC webcams)
+- read imported (DMABUF) source buffers in a CPU access window
+- parse the header from a cached copy of the source buffer and upload
+  the tables without a barrier per word (frame setup on H618 about
+  250 us -> 77 us)
+- restrict the capture formats and the frame size limits
+- implement the stateful drain (V4L2_DEC_CMD_STOP/START with
+  V4L2_BUF_FLAG_LAST, V4L2_EVENT_EOS), so that clients such as
+  GStreamer v4l2jpegdec reach the end of the stream
+
+Tested with real UVC webcam MJPEG frames on H618 and H616.
+
+Signed-off-by: Stefan Dej <meteyou@gmail.com>
+---
+ drivers/staging/media/sunxi/cedrus/cedrus.c   |   1 +
+ drivers/staging/media/sunxi/cedrus/cedrus.h   |  13 +
+ .../staging/media/sunxi/cedrus/cedrus_dec.c   |  53 +-
+ .../staging/media/sunxi/cedrus/cedrus_dec.h   |   3 +
+ .../staging/media/sunxi/cedrus/cedrus_hw.c    |   8 +-
+ .../staging/media/sunxi/cedrus/cedrus_jpeg.c  | 560 ++++++++++++------
+ .../staging/media/sunxi/cedrus/cedrus_video.c | 207 ++++++-
+ 7 files changed, 631 insertions(+), 214 deletions(-)
+
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.c b/drivers/staging/media/sunxi/cedrus/cedrus.c
+index 82f546a..b2215c5 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.c
+@@ -373,6 +373,7 @@ static int cedrus_open(struct file *file)
+ 	v4l2_fh_init(&ctx->fh, video_devdata(file));
+ 	ctx->dev = dev;
+ 	ctx->bit_depth = 8;
++	spin_lock_init(&ctx->drain_lock);
+ 
+ 	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(dev->m2m_dev, ctx,
+ 					    &cedrus_queue_init);
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.h b/drivers/staging/media/sunxi/cedrus/cedrus.h
+index dfb8fdd..a2c38d4 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
+@@ -38,6 +38,10 @@
+ #define CEDRUS_CAPABILITY_CACHE_HINTS	BIT(7)
+ #define CEDRUS_CAPABILITY_JPEG_DEC	BIT(8)
+ 
++/* Largest JPEG frame the decoder accepts (limit from the original RFC). */
++#define CEDRUS_JPEG_MAX_WIDTH		2048U
++#define CEDRUS_JPEG_MAX_HEIGHT		2048U
++
+ enum cedrus_irq_status {
+ 	CEDRUS_IRQ_NONE,
+ 	CEDRUS_IRQ_ERROR,
+@@ -128,6 +132,8 @@ struct cedrus_ctx {
+ 	bool				is_encoder;
+ 	struct cedrus_enc_ctx		*enc;
+ 	unsigned int			bit_depth;
++	/* Serializes the m2m drain state with job completion. */
++	spinlock_t			drain_lock;
+ 
+ 	struct v4l2_ctrl_handler	hdl;
+ 	struct v4l2_ctrl		**ctrls;
+@@ -162,6 +168,7 @@ struct cedrus_ctx {
+ 		} vp8;
+ 		struct {
+ 			unsigned int	subsampling;
++			u8		*header_buf;
+ 		} jpeg;
+ 	} codec;
+ };
+@@ -244,6 +251,12 @@ static inline void cedrus_write(struct cedrus_dev *dev, u32 reg, u32 val)
+ 	writel(val, dev->base + reg);
+ }
+ 
++static inline void cedrus_write_relaxed(struct cedrus_dev *dev, u32 reg,
++					u32 val)
++{
++	writel_relaxed(val, dev->base + reg);
++}
++
+ static inline u32 cedrus_read(struct cedrus_dev *dev, u32 reg)
+ {
+ 	return readl(dev->base + reg);
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_dec.c b/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
+index fc7ba68..ddd9eec 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
+@@ -23,6 +23,50 @@
+ #include "cedrus_enc.h"
+ #include "cedrus_hw.h"
+ 
++static const struct v4l2_event cedrus_dec_eos_event = {
++	.type = V4L2_EVENT_EOS,
++};
++
++void cedrus_dec_queue_eos(struct cedrus_ctx *ctx)
++{
++	v4l2_event_queue_fh(&ctx->fh, &cedrus_dec_eos_event);
++}
++
++/*
++ * The last-buffer check and the buffer removal must be atomic with
++ * respect to DECODER_CMD STOP, otherwise STOP can pick the in-flight
++ * source buffer as the last one after the check and the drain never
++ * completes. Only JPEG drains; the source format cannot change while
++ * a job runs.
++ */
++void cedrus_dec_job_finish(struct cedrus_ctx *ctx, enum vb2_buffer_state state)
++{
++	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
++	struct vb2_v4l2_buffer *src_buf, *dst_buf;
++	unsigned long flags;
++
++	if (ctx->src_fmt.pixelformat != V4L2_PIX_FMT_JPEG) {
++		v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev, m2m_ctx,
++						 state);
++		return;
++	}
++
++	spin_lock_irqsave(&ctx->drain_lock, flags);
++
++	src_buf = v4l2_m2m_next_src_buf(m2m_ctx);
++	dst_buf = v4l2_m2m_next_dst_buf(m2m_ctx);
++
++	if (v4l2_m2m_is_last_draining_src_buf(m2m_ctx, src_buf)) {
++		dst_buf->flags |= V4L2_BUF_FLAG_LAST;
++		v4l2_m2m_mark_stopped(m2m_ctx);
++		cedrus_dec_queue_eos(ctx);
++	}
++
++	v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev, m2m_ctx, state);
++
++	spin_unlock_irqrestore(&ctx->drain_lock, flags);
++}
++
+ void cedrus_device_run(void *priv)
+ {
+ 	struct cedrus_ctx *ctx = priv;
+@@ -102,8 +146,9 @@ void cedrus_device_run(void *priv)
+ 
+ 	error = ctx->current_codec->setup(ctx, &run);
+ 	if (error)
+-		v4l2_err(&ctx->dev->v4l2_dev,
+-			 "Failed to setup decoding job: %d\n", error);
++		dev_err_ratelimited(dev->dev,
++				    "Failed to setup decoding job: %d\n",
++				    error);
+ 
+ 	/* Complete request(s) controls if needed. */
+ 
+@@ -118,8 +163,6 @@ void cedrus_device_run(void *priv)
+ 
+ 		ctx->current_codec->trigger(ctx);
+ 	} else {
+-		v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev,
+-						 ctx->fh.m2m_ctx,
+-						 VB2_BUF_STATE_ERROR);
++		cedrus_dec_job_finish(ctx, VB2_BUF_STATE_ERROR);
+ 	}
+ }
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_dec.h b/drivers/staging/media/sunxi/cedrus/cedrus_dec.h
+index d1ae790..b2610f9 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_dec.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_dec.h
+@@ -17,5 +17,8 @@
+ #define _CEDRUS_DEC_H_
+ 
+ void cedrus_device_run(void *priv);
++void cedrus_dec_queue_eos(struct cedrus_ctx *ctx);
++void cedrus_dec_job_finish(struct cedrus_ctx *ctx,
++			   enum vb2_buffer_state state);
+ 
+ #endif
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+index 17bfabf..4640205 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+@@ -28,6 +28,7 @@
+ #include <media/v4l2-mem2mem.h>
+ 
+ #include "cedrus.h"
++#include "cedrus_dec.h"
+ #include "cedrus_enc.h"
+ #include "cedrus_hw.h"
+ #include "cedrus_regs.h"
+@@ -194,8 +195,7 @@ static irqreturn_t cedrus_irq(int irq, void *data)
+ 	else
+ 		state = VB2_BUF_STATE_DONE;
+ 
+-	v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx,
+-					 state);
++	cedrus_dec_job_finish(ctx, state);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -217,9 +217,7 @@ void cedrus_watchdog(struct work_struct *work)
+ 	if (ctx->is_encoder)
+ 		cedrus_enc_job_done(ctx, VB2_BUF_STATE_ERROR);
+ 	else
+-		v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev,
+-						 ctx->fh.m2m_ctx,
+-						 VB2_BUF_STATE_ERROR);
++		cedrus_dec_job_finish(ctx, VB2_BUF_STATE_ERROR);
+ }
+ 
+ int cedrus_hw_suspend(struct device *device)
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c b/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
+index 960986a..175920d 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
+@@ -5,6 +5,10 @@
+  * Copyright (C) 2022 Emmanuel Gil Peyrot <linkmauve@linkmauve.fr>
+  */
+ 
++#include <linux/dma-buf.h>
++#include <linux/slab.h>
++#include <linux/unaligned.h>
++
+ #include <media/videobuf2-dma-contig.h>
+ #include <media/v4l2-jpeg.h>
+ 
+@@ -46,259 +50,343 @@ static void cedrus_jpeg_irq_disable(struct cedrus_ctx *ctx)
+ 	cedrus_write(dev, VE_DEC_MPEG_CTRL, reg);
+ }
+ 
+-static int cedrus_write_table_header(struct cedrus_dev *dev,
+-                                     struct v4l2_jpeg_reference *table)
++/* Each Huffman table has 64 words (256 symbols) of VE SRAM. */
++#define CEDRUS_JPEG_MAX_HUFFVAL		256
++
++/* Holds the marker segments up to SOS of typical camera frames. */
++#define CEDRUS_JPEG_HEADER_SIZE		SZ_1K
++
++struct cedrus_jpeg_huffman {
++	u8 bits[16];
++	const u8 *values;
++	unsigned int num_values;
++};
++
++struct cedrus_jpeg_tables {
++	/* luma DC, luma AC, chroma DC, chroma AC, in VE SRAM order */
++	struct cedrus_jpeg_huffman huffman[4];
++	const u8 *luma_qt;
++	const u8 *chroma_qt;
++};
++
++/*
++ * Standard tables from ITU-T T.81 Annex K, indexed like the parsed tables
++ * (class << 1 | destination). Motion JPEG streams from many UVC cameras
++ * omit the DHT segment and rely on these.
++ */
++static const struct {
++	const u8 *start;
++	size_t length;
++} cedrus_jpeg_default_huffman[V4L2_JPEG_MAX_TABLES] = {
++	{ v4l2_jpeg_ref_table_luma_dc_ht, V4L2_JPEG_REF_HT_DC_LEN },
++	{ v4l2_jpeg_ref_table_chroma_dc_ht, V4L2_JPEG_REF_HT_DC_LEN },
++	{ v4l2_jpeg_ref_table_luma_ac_ht, V4L2_JPEG_REF_HT_AC_LEN },
++	{ v4l2_jpeg_ref_table_chroma_ac_ht, V4L2_JPEG_REF_HT_AC_LEN },
++};
++
++/*
++ * v4l2_jpeg_parse_header() only checks that a DHT segment fits in the
++ * buffer: the number of symbols is not limited and the code tree is not
++ * checked. Reject tables that do not fit in the SRAM or that describe an
++ * oversubscribed code tree.
++ */
++static int cedrus_jpeg_check_huffman(const struct v4l2_jpeg_header *hdr,
++				     unsigned int index,
++				     struct cedrus_jpeg_huffman *huffman)
+ {
+-	u16 start_codes[16], code;
+-	u8 offsets[16], *ptr;
+-	unsigned int count;
+-	u32 *ptr32;
+-	int i;
++	const struct v4l2_jpeg_reference *ref = &hdr->huffman_tables[index];
++	unsigned int i, code = 0, num_values = 0;
++	const u8 *start = ref->start;
++	size_t length = ref->length;
++
++	if (!start) {
++		start = cedrus_jpeg_default_huffman[index].start;
++		length = cedrus_jpeg_default_huffman[index].length;
++	}
+ 
+-	ptr = table->start;
+-	if (!ptr)
++	if (length < 16)
+ 		return -EINVAL;
+ 
+-	count = 0;
+-	code = 0;
++	memcpy(huffman->bits, start, 16);
++
+ 	for (i = 0; i < 16; i++) {
+-		offsets[i] = count;
+-		start_codes[i] = code;
+-		count += ptr[i];
+-		code += ptr[i];
+-		code *= 2;
++		num_values += huffman->bits[i];
++		code += huffman->bits[i];
++		if (code > BIT(i + 1))
++			return -EINVAL;
++		code <<= 1;
+ 	}
+ 
+-	for (i = 15; i >= 0 && !ptr[i]; i--)
+-		start_codes[i] = 0xffff;
+-
+-	ptr32 = (u32*)start_codes;
+-	for (i = 0; i < 8; i++)
+-		cedrus_write(dev, VE_DEC_MPEG_SRAM_RW_DATA, ptr32[i]);
+-
+-	ptr32 = (u32*)offsets;
+-	for (i = 0; i < 4; i++)
+-		cedrus_write(dev, VE_DEC_MPEG_SRAM_RW_DATA, ptr32[i]);
++	if (!num_values || num_values > CEDRUS_JPEG_MAX_HUFFVAL ||
++	    length != 16 + num_values)
++		return -EINVAL;
+ 
+-	for (i = 0; i < 4; i++)
+-		cedrus_write(dev, VE_DEC_MPEG_SRAM_RW_DATA, 0);
++	huffman->values = start + 16;
++	huffman->num_values = num_values;
+ 
+ 	return 0;
+ }
+ 
+-static int cedrus_jpeg_write_dh_tables(struct cedrus_dev *dev,
+-                                       struct v4l2_jpeg_header *hdr)
++static int cedrus_jpeg_check_header(struct cedrus_ctx *ctx,
++				    const struct v4l2_jpeg_header *hdr,
++				    struct cedrus_jpeg_tables *tables,
++				    u32 *subsampling)
+ {
+-	struct v4l2_jpeg_reference *tables[4], *table;
+-	struct v4l2_jpeg_scan_component_spec *comp;
+-	unsigned int i, j, ret;
+-	size_t length;
+-	u32 *ptr, val;
+-
+-	cedrus_write(dev, VE_DEC_MPEG_SRAM_RW_OFFSET, 0);
+-
+-	j = 0;
+-	for (i = 0; i < 2; i++) {
+-		comp = &hdr->scan->component[i];
++	const struct v4l2_jpeg_frame_component_spec *frame = hdr->frame.component;
++	const struct v4l2_jpeg_scan_component_spec *scan = hdr->scan->component;
++	const struct v4l2_jpeg_reference *qt;
++	struct device *dev = ctx->dev->dev;
++	unsigned int i, index;
++	int ret;
++
++	if (hdr->frame.width > CEDRUS_JPEG_MAX_WIDTH ||
++	    hdr->frame.height > CEDRUS_JPEG_MAX_HEIGHT) {
++		dev_err_ratelimited(dev, "JPEG: unsupported resolution %ux%u (max %ux%u)\n",
++				    hdr->frame.width, hdr->frame.height,
++				    CEDRUS_JPEG_MAX_WIDTH, CEDRUS_JPEG_MAX_HEIGHT);
++		return -EINVAL;
++	}
+ 
+-		tables[j++] = &hdr->huffman_tables[comp->dc_entropy_coding_table_selector];
+-		tables[j++] = &hdr->huffman_tables[comp->ac_entropy_coding_table_selector + 2];
++	if (hdr->frame.width != ctx->src_fmt.width ||
++	    hdr->frame.height != ctx->src_fmt.height) {
++		dev_err_ratelimited(dev, "JPEG: resolution %ux%u does not match the configured %ux%u\n",
++				    hdr->frame.width, hdr->frame.height,
++				    ctx->src_fmt.width, ctx->src_fmt.height);
++		return -EINVAL;
+ 	}
+ 
+-	for (i = 0; i < 4; i++) {
+-		ret = cedrus_write_table_header(dev, tables[i]);
+-		if (ret)
+-			return ret;
++	if (hdr->frame.precision != 8 || hdr->frame.num_components != 3) {
++		dev_err_ratelimited(dev, "JPEG: unsupported precision %u or component count %u\n",
++				    hdr->frame.precision, hdr->frame.num_components);
++		return -EINVAL;
+ 	}
+ 
+-	for (i = 0; i < 192; i++)
+-		cedrus_write(dev, VE_DEC_MPEG_SRAM_RW_DATA, 0);
++	index = frame[0].horizontal_sampling_factor << 20 |
++		frame[0].vertical_sampling_factor << 16 |
++		frame[1].horizontal_sampling_factor << 12 |
++		frame[1].vertical_sampling_factor << 8 |
++		frame[2].horizontal_sampling_factor << 4 |
++		frame[2].vertical_sampling_factor;
++
++	switch (index) {
++	case 0x221111:
++		*subsampling = VE_DEC_MPEG_TRIGGER_CHROMA_FMT_420;
++		break;
++	case 0x211111:
++		*subsampling = VE_DEC_MPEG_TRIGGER_CHROMA_FMT_422;
++		break;
++	case 0x111111:
++		*subsampling = VE_DEC_MPEG_TRIGGER_CHROMA_FMT_444;
++		break;
++	case 0x121111:
++		/* Not produced by v4l2_jpeg_parse_header() as of 6.18. */
++		*subsampling = VE_DEC_MPEG_TRIGGER_CHROMA_FMT_422T;
++		break;
++	default:
++		dev_err_ratelimited(dev, "JPEG: unsupported subsampling %06x\n",
++				    index);
++		return -EINVAL;
++	}
+ 
+-	for (i = 0; i < 4; i++) {
+-		table = tables[i];
+-		ptr = (u32*)&table->start[16];
+-		length = table->length - 16;
++	/*
++	 * The table selectors come straight from the bitstream and are not
++	 * range checked by the parser. Only interleaved three-component
++	 * scans in frame component order are supported, and the engine has
++	 * a single set of chroma tables, so Cb and Cr must share them.
++	 */
++	if (hdr->scan->num_components != 3)
++		goto err_tables;
++
++	for (i = 0; i < 3; i++) {
++		if (scan[i].component_selector != frame[i].component_identifier ||
++		    frame[i].quantization_table_selector >= V4L2_JPEG_MAX_TABLES ||
++		    scan[i].dc_entropy_coding_table_selector > 1 ||
++		    scan[i].ac_entropy_coding_table_selector > 1)
++			goto err_tables;
++	}
+ 
+-		for (j = 0; j < length / 4; j++)
+-			cedrus_write(dev, VE_DEC_MPEG_SRAM_RW_DATA, ptr[j]);
++	if (frame[2].quantization_table_selector != frame[1].quantization_table_selector ||
++	    scan[2].dc_entropy_coding_table_selector != scan[1].dc_entropy_coding_table_selector ||
++	    scan[2].ac_entropy_coding_table_selector != scan[1].ac_entropy_coding_table_selector)
++		goto err_tables;
+ 
+-		if (length & 3) {
+-			val = 0;
+-			for (j = 0; j < (length & 3); j++)
+-				val = (val << 8) | table->start[15 + length - j];
+-			cedrus_write(dev, VE_DEC_MPEG_SRAM_RW_DATA, val);
+-		}
++	for (i = 0; i < 2; i++) {
++		qt = &hdr->quantization_tables[frame[i].quantization_table_selector];
++		if (!qt->start || qt->length != 64)
++			goto err_tables;
++
++		if (i == 0)
++			tables->luma_qt = qt->start;
++		else
++			tables->chroma_qt = qt->start;
++
++		ret = cedrus_jpeg_check_huffman(hdr,
++						scan[i].dc_entropy_coding_table_selector,
++						&tables->huffman[2 * i]);
++		if (ret)
++			goto err_tables;
+ 
+-		for (j = 0; j < 64 - DIV_ROUND_UP(length, 4); j++)
+-			cedrus_write(dev, VE_DEC_MPEG_SRAM_RW_DATA, 0);
++		ret = cedrus_jpeg_check_huffman(hdr,
++						scan[i].ac_entropy_coding_table_selector + 2,
++						&tables->huffman[2 * i + 1]);
++		if (ret)
++			goto err_tables;
+ 	}
+ 
+ 	return 0;
++
++err_tables:
++	dev_err_ratelimited(dev, "JPEG: invalid or unsupported scan or table layout\n");
++	return -EINVAL;
+ }
+ 
+-static int cedrus_write_quantization_matrix(struct cedrus_dev *dev, u32 flags,
+-                                            struct v4l2_jpeg_reference *table)
++/* Pack up to four bytes into a little-endian SRAM word. */
++static u32 cedrus_jpeg_pack_le32(const u8 *p, unsigned int n)
+ {
+-	const u8 *matrix;
+-	u32 reg, val;
+-	int i;
++	u32 val = 0;
++	unsigned int i;
+ 
+-	matrix = table->start;
+-	if (!matrix)
+-		return -EINVAL;
++	for (i = 0; i < n; i++)
++		val |= (u32)p[i] << (8 * i);
+ 
+-	for (i = 0; i < 64; i++) {
+-		/* determine if values are 8 or 16 bits */
+-		val = *matrix++;
+-		if (table->length > 64)
+-			val = (val << 8) | *matrix++;
++	return val;
++}
+ 
+-		reg = VE_DEC_MPEG_IQMINPUT_WEIGHT(i, val);
+-		reg |= flags;
++static void cedrus_jpeg_write_huffman_header(struct cedrus_dev *dev,
++					     const struct cedrus_jpeg_huffman *huffman)
++{
++	const u8 *bits = huffman->bits;
++	unsigned int count = 0, code = 0;
++	u16 start_codes[16];
++	u8 offsets[16];
++	int i;
+ 
+-		cedrus_write(dev, VE_DEC_MPEG_IQMINPUT, reg);
++	for (i = 0; i < 16; i++) {
++		offsets[i] = count;
++		start_codes[i] = code;
++		count += bits[i];
++		code = (code + bits[i]) << 1;
+ 	}
+ 
+-	return 0;
++	for (i = 15; i >= 0 && !bits[i]; i--)
++		start_codes[i] = 0xffff;
++
++	for (i = 0; i < 16; i += 2)
++		cedrus_write_relaxed(dev, VE_DEC_MPEG_SRAM_RW_DATA,
++				     start_codes[i] | (u32)start_codes[i + 1] << 16);
++
++	for (i = 0; i < 16; i += 4)
++		cedrus_write_relaxed(dev, VE_DEC_MPEG_SRAM_RW_DATA,
++				     get_unaligned_le32(&offsets[i]));
++
++	for (i = 0; i < 4; i++)
++		cedrus_write_relaxed(dev, VE_DEC_MPEG_SRAM_RW_DATA, 0);
+ }
+ 
+-static int cedrus_jpeg_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
++static void cedrus_jpeg_write_huffman_values(struct cedrus_dev *dev,
++					     const struct cedrus_jpeg_huffman *huffman)
+ {
+-	struct cedrus_dev *dev = ctx->dev;
+-	dma_addr_t src_buf_addr, dst_luma_addr, dst_chroma_addr;
+-	struct v4l2_jpeg_scan_header scan_header;
+-	struct v4l2_jpeg_reference quantization_tables[4] = { };
+-	struct v4l2_jpeg_reference huffman_tables[4] = { };
+-	struct v4l2_jpeg_header header = {
+-		.scan = &scan_header,
+-		.quantization_tables = quantization_tables,
+-		.huffman_tables = huffman_tables,
+-	};
+-	struct vb2_buffer *src_buf = &run->src->vb2_buf;
+-	struct v4l2_jpeg_frame_component_spec *components;
+-	u32 reg, subsampling;
+-	unsigned long size;
+-	int ret, index;
+-	u8 hmax, vmax;
+-	u16 width, height;
+-	void *vaddr;
++	const u8 *values = huffman->values;
++	unsigned int n = huffman->num_values;
++	unsigned int i;
+ 
+-	size = vb2_get_plane_payload(src_buf, 0);
+-	vaddr = vb2_plane_vaddr(src_buf, 0);
+-	if (!vaddr) {
+-		v4l2_err(&dev->v4l2_dev,
+-		         "source buffer has no kernel mapping\n");
+-		return -EINVAL;
+-	}
+-	ret = v4l2_jpeg_parse_header(vaddr, size, &header);
+-	if (ret < 0) {
+-		v4l2_err(&dev->v4l2_dev,
+-		         "failed to parse JPEG header: %d\n", ret);
+-		return -EINVAL;
+-	}
++	for (i = 0; i + 4 <= n; i += 4)
++		cedrus_write_relaxed(dev, VE_DEC_MPEG_SRAM_RW_DATA,
++				     get_unaligned_le32(&values[i]));
+ 
+-	width = header.frame.width;
+-	height = header.frame.height;
+-	if (width > 2048 || height > 2048) {
+-		v4l2_err(&dev->v4l2_dev,
+-		         "unsupported JPEG of resolution %ux%u (max 2048x2048)\n",
+-		         width, height);
+-		return -EINVAL;
+-	}
++	if (i < n)
++		cedrus_write_relaxed(dev, VE_DEC_MPEG_SRAM_RW_DATA,
++				     cedrus_jpeg_pack_le32(&values[i], n - i));
+ 
+-	if (width != ctx->src_fmt.width || height != ctx->src_fmt.height) {
+-		v4l2_err(&dev->v4l2_dev,
+-		         "resolution %ux%u does not match the configured %ux%u\n",
+-		         width, height, ctx->src_fmt.width,
+-		         ctx->src_fmt.height);
+-		return -EINVAL;
+-	}
++	for (i = DIV_ROUND_UP(n, 4); i < CEDRUS_JPEG_MAX_HUFFVAL / 4; i++)
++		cedrus_write_relaxed(dev, VE_DEC_MPEG_SRAM_RW_DATA, 0);
++}
+ 
+-	if (header.frame.precision != 8) {
+-		v4l2_err(&dev->v4l2_dev,
+-		         "unsupported JPEG with %u bits of precision (8 required)\n",
+-		         header.frame.precision);
+-		return -EINVAL;
+-	}
++static void cedrus_jpeg_write_huffman_tables(struct cedrus_dev *dev,
++					     const struct cedrus_jpeg_tables *tables)
++{
++	unsigned int i;
+ 
+-	if (header.frame.num_components != 3) {
+-		v4l2_err(&dev->v4l2_dev,
+-		         "unsupported JPEG with %u components (3 required)\n",
+-		         header.frame.num_components);
+-		return -EINVAL;
+-	}
++	cedrus_write(dev, VE_DEC_MPEG_SRAM_RW_OFFSET, 0);
+ 
+-	components = header.frame.component;
+-	index = components[0].horizontal_sampling_factor << 20 |
+-		components[0].vertical_sampling_factor << 16 |
+-		components[1].horizontal_sampling_factor << 12 |
+-		components[1].vertical_sampling_factor << 8 |
+-		components[2].horizontal_sampling_factor << 4 |
+-		components[2].vertical_sampling_factor;
++	for (i = 0; i < 4; i++)
++		cedrus_jpeg_write_huffman_header(dev, &tables->huffman[i]);
+ 
+-	switch (index) {
+-	case 0x221111:
+-		subsampling = VE_DEC_MPEG_TRIGGER_CHROMA_FMT_420;
+-		break;
+-	case 0x211111:
+-		subsampling = VE_DEC_MPEG_TRIGGER_CHROMA_FMT_422;
+-		break;
+-	case 0x111111:
+-		subsampling = VE_DEC_MPEG_TRIGGER_CHROMA_FMT_444;
+-		break;
+-	case 0x121111:
+-		subsampling = VE_DEC_MPEG_TRIGGER_CHROMA_FMT_422T;
+-		break;
+-	default:
+-		v4l2_err(&dev->v4l2_dev, "unsupported subsampling %d\n", index);
+-		return -EINVAL;
+-	}
++	for (i = 0; i < 192; i++)
++		cedrus_write_relaxed(dev, VE_DEC_MPEG_SRAM_RW_DATA, 0);
++
++	for (i = 0; i < 4; i++)
++		cedrus_jpeg_write_huffman_values(dev, &tables->huffman[i]);
++}
++
++static void cedrus_jpeg_write_quantization_matrix(struct cedrus_dev *dev,
++						  u32 flags, const u8 *matrix)
++{
++	unsigned int i;
++
++	for (i = 0; i < 64; i++)
++		cedrus_write_relaxed(dev, VE_DEC_MPEG_IQMINPUT,
++				     VE_DEC_MPEG_IQMINPUT_WEIGHT(i, matrix[i]) | flags);
++}
++
++static int cedrus_jpeg_program(struct cedrus_ctx *ctx, struct cedrus_run *run,
++			       const struct v4l2_jpeg_header *header,
++			       unsigned long size)
++{
++	struct cedrus_dev *dev = ctx->dev;
++	dma_addr_t src_buf_addr, dst_luma_addr, dst_chroma_addr;
++	struct vb2_buffer *src_buf = &run->src->vb2_buf;
++	const struct v4l2_jpeg_frame_component_spec *components;
++	struct cedrus_jpeg_tables tables;
++	unsigned int i, hmax, vmax;
++	u32 reg, subsampling;
++	int ret;
++
++	/* Validate everything before the engine is touched. */
++	ret = cedrus_jpeg_check_header(ctx, header, &tables, &subsampling);
++	if (ret)
++		return ret;
+ 
+ 	ctx->codec.jpeg.subsampling = subsampling;
+ 
+ 	/* Activate MPEG engine and select JPEG subengine. */
+-	cedrus_engine_enable(ctx);
++	ret = cedrus_engine_enable(ctx);
++	if (ret)
++		return ret;
+ 
+ 	reg = VE_DEC_MPEG_TRIGGER_JPEG | subsampling;
+ 	cedrus_write(dev, VE_DEC_MPEG_TRIGGER, reg);
+ 
+ 	/* Set restart interval. */
+-	cedrus_write(dev, VE_DEC_MPEG_JPEG_RES_INT, header.restart_interval);
++	cedrus_write(dev, VE_DEC_MPEG_JPEG_RES_INT, header->restart_interval);
+ 
+ 	/* Set resolution in blocks. */
++	components = header->frame.component;
+ 	hmax = components[0].horizontal_sampling_factor;
+ 	vmax = components[0].vertical_sampling_factor;
+-	for (index = 1; index < 3; index++) {
+-		if (hmax < components[index].horizontal_sampling_factor)
+-			hmax = components[index].horizontal_sampling_factor;
+-		if (vmax < components[index].vertical_sampling_factor)
+-			vmax = components[index].vertical_sampling_factor;
++	for (i = 1; i < 3; i++) {
++		hmax = max_t(unsigned int, hmax,
++			     components[i].horizontal_sampling_factor);
++		vmax = max_t(unsigned int, vmax,
++			     components[i].vertical_sampling_factor);
+ 	}
+ 
+-	reg = VE_DEC_MPEG_JPEG_SIZE_WIDTH(DIV_ROUND_UP(width, 8 * hmax));
+-	reg |= VE_DEC_MPEG_JPEG_SIZE_HEIGHT(DIV_ROUND_UP(height, 8 * vmax));
++	reg = VE_DEC_MPEG_JPEG_SIZE_WIDTH(DIV_ROUND_UP(header->frame.width,
++						       8 * hmax));
++	reg |= VE_DEC_MPEG_JPEG_SIZE_HEIGHT(DIV_ROUND_UP(header->frame.height,
++							 8 * vmax));
+ 	cedrus_write(dev, VE_DEC_MPEG_JPEG_SIZE, reg);
+ 
+-	/* Set intra quantisation matrix. */
+-	index = components[0].quantization_table_selector;
+-	ret = cedrus_write_quantization_matrix(dev,
+-	                                       VE_DEC_MPEG_IQMINPUT_FLAG_INTRA,
+-	                                       &quantization_tables[index]);
+-	if (ret)
+-		return ret;
++	/* Set intra (luma) and non-intra (chroma) quantisation matrices. */
++	cedrus_jpeg_write_quantization_matrix(dev,
++					      VE_DEC_MPEG_IQMINPUT_FLAG_INTRA,
++					      tables.luma_qt);
++	cedrus_jpeg_write_quantization_matrix(dev,
++					      VE_DEC_MPEG_IQMINPUT_FLAG_NON_INTRA,
++					      tables.chroma_qt);
+ 
+-	/* Set non-intra quantisation matrix. */
+-	index = components[1].quantization_table_selector;
+-	ret = cedrus_write_quantization_matrix(dev,
+-	                                       VE_DEC_MPEG_IQMINPUT_FLAG_NON_INTRA,
+-	                                       &quantization_tables[index]);
+-	if (ret)
+-		return ret;
+-
+-	/* Set Diffie-Huffman tables. */
+-	ret = cedrus_jpeg_write_dh_tables(dev, &header);
+-	if (ret)
+-		return ret;
++	/* Set Huffman tables. */
++	cedrus_jpeg_write_huffman_tables(dev, &tables);
+ 
+ 	/* Destination luma and chroma buffers. */
+ 
+@@ -314,7 +402,7 @@ static int cedrus_jpeg_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
+ 
+ 	/* Source offset and length in bits. */
+ 
+-	cedrus_write(dev, VE_DEC_MPEG_VLD_OFFSET, 8 * header.ecs_offset);
++	cedrus_write(dev, VE_DEC_MPEG_VLD_OFFSET, 8 * header->ecs_offset);
+ 
+ 	reg = size * 8;
+ 	cedrus_write(dev, VE_DEC_MPEG_VLD_LEN, reg);
+@@ -346,6 +434,90 @@ static int cedrus_jpeg_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
+ 	return 0;
+ }
+ 
++static int cedrus_jpeg_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
++{
++	struct vb2_buffer *src_buf = &run->src->vb2_buf;
++	struct v4l2_jpeg_scan_header scan_header = { };
++	struct v4l2_jpeg_reference quantization_tables[4] = { };
++	struct v4l2_jpeg_reference huffman_tables[4] = { };
++	struct v4l2_jpeg_header header = {
++		.scan = &scan_header,
++		.quantization_tables = quantization_tables,
++		.huffman_tables = huffman_tables,
++	};
++	u8 *buf = ctx->codec.jpeg.header_buf;
++	struct dma_buf *dbuf = NULL;
++	unsigned long size, len;
++	void *vaddr;
++	int ret;
++
++	size = vb2_get_plane_payload(src_buf, 0);
++	vaddr = vb2_plane_vaddr(src_buf, 0);
++	if (!vaddr) {
++		dev_err_ratelimited(ctx->dev->dev,
++				    "JPEG: source buffer has no kernel mapping\n");
++		return -EINVAL;
++	}
++
++	/*
++	 * vb2 does no CPU cache maintenance for imported buffers, so the
++	 * header and tables of an imported source buffer must be read
++	 * inside a CPU access window of the exporter.
++	 */
++	if (src_buf->memory == VB2_MEMORY_DMABUF) {
++		dbuf = src_buf->planes[0].dbuf;
++		ret = dma_buf_begin_cpu_access(dbuf, DMA_FROM_DEVICE);
++		if (ret)
++			return ret;
++	}
++
++	/*
++	 * The kernel mapping of coherent source buffers is uncached, and
++	 * the parser and the table uploads read it byte by byte. Parse a
++	 * cached copy of the start of the buffer instead. Headers that do
++	 * not fit in the copy are parsed in place; their tables are then
++	 * read from the source buffer while the engine is programmed.
++	 */
++	len = min_t(unsigned long, size, CEDRUS_JPEG_HEADER_SIZE);
++	memcpy(buf, vaddr, len);
++
++	ret = v4l2_jpeg_parse_header(buf, len, &header);
++	if (ret < 0 && len < size) {
++		ret = v4l2_jpeg_parse_header(vaddr, size, &header);
++	} else if (dbuf) {
++		dma_buf_end_cpu_access(dbuf, DMA_FROM_DEVICE);
++		dbuf = NULL;
++	}
++
++	if (ret < 0) {
++		dev_err_ratelimited(ctx->dev->dev,
++				    "JPEG: failed to parse header: %d\n", ret);
++		ret = -EINVAL;
++	} else {
++		ret = cedrus_jpeg_program(ctx, run, &header, size);
++	}
++
++	if (dbuf)
++		dma_buf_end_cpu_access(dbuf, DMA_FROM_DEVICE);
++
++	return ret;
++}
++
++static int cedrus_jpeg_start(struct cedrus_ctx *ctx)
++{
++	ctx->codec.jpeg.header_buf = kmalloc(CEDRUS_JPEG_HEADER_SIZE, GFP_KERNEL);
++	if (!ctx->codec.jpeg.header_buf)
++		return -ENOMEM;
++
++	return 0;
++}
++
++static void cedrus_jpeg_stop(struct cedrus_ctx *ctx)
++{
++	kfree(ctx->codec.jpeg.header_buf);
++	ctx->codec.jpeg.header_buf = NULL;
++}
++
+ static void cedrus_jpeg_trigger(struct cedrus_ctx *ctx)
+ {
+ 	struct cedrus_dev *dev = ctx->dev;
+@@ -363,5 +535,9 @@ struct cedrus_dec_ops cedrus_dec_ops_jpeg = {
+ 	.irq_disable = cedrus_jpeg_irq_disable,
+ 	.irq_status  = cedrus_jpeg_irq_status,
+ 	.setup       = cedrus_jpeg_setup,
++	.start       = cedrus_jpeg_start,
++	.stop        = cedrus_jpeg_stop,
+ 	.trigger     = cedrus_jpeg_trigger,
+ };
++
++MODULE_IMPORT_NS("DMA_BUF");
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_video.c b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
+index e6e4a0e..7708afb 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_video.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
+@@ -104,6 +104,23 @@ static struct cedrus_format cedrus_formats[] = {
+ 
+ #define CEDRUS_FORMATS_COUNT	ARRAY_SIZE(cedrus_formats)
+ 
++/*
++ * The JPEG engine writes its output through the secondary (rotation/scale)
++ * output, which is only set up for NV12, and for the tiled format on the
++ * variants without untiled output.
++ */
++static bool cedrus_check_jpeg_dst_format(struct cedrus_ctx *ctx,
++					 u32 pixelformat)
++{
++	if (ctx->src_fmt.pixelformat != V4L2_PIX_FMT_JPEG)
++		return true;
++
++	if (cedrus_is_capable(ctx, CEDRUS_CAPABILITY_UNTILED))
++		return pixelformat == V4L2_PIX_FMT_NV12;
++
++	return pixelformat == V4L2_PIX_FMT_NV12_32L32;
++}
++
+ static struct cedrus_format *cedrus_find_format(struct cedrus_ctx *ctx,
+ 						u32 pixelformat, u32 directions)
+ {
+@@ -125,6 +142,10 @@ static struct cedrus_format *cedrus_find_format(struct cedrus_ctx *ctx,
+ 		    fmt->src_format != ctx->src_fmt.pixelformat)
+ 			continue;
+ 
++		if ((directions & CEDRUS_DECODE_DST) &&
++		    !cedrus_check_jpeg_dst_format(ctx, fmt->pixelformat))
++			continue;
++
+ 		if (fmt->pixelformat == pixelformat)
+ 			break;
+ 
+@@ -251,6 +272,11 @@ static int cedrus_enum_fmt(struct file *file, struct v4l2_fmtdesc *f,
+ 		if (!(cedrus_formats[i].directions & direction))
+ 			continue;
+ 
++		if (direction == CEDRUS_DECODE_DST &&
++		    !cedrus_check_jpeg_dst_format(ctx,
++						  cedrus_formats[i].pixelformat))
++			continue;
++
+ 		if (index == f->index)
+ 			break;
+ 
+@@ -338,6 +364,12 @@ static int cedrus_try_fmt_vid_out_p(struct cedrus_ctx *ctx,
+ 	pix_fmt->pixelformat = fmt->pixelformat;
+ 	cedrus_prepare_format(pix_fmt);
+ 
++	/* The JPEG engine is limited to 2048x2048, see cedrus_jpeg.c. */
++	if (pix_fmt->pixelformat == V4L2_PIX_FMT_JPEG) {
++		pix_fmt->width = min(pix_fmt->width, CEDRUS_JPEG_MAX_WIDTH);
++		pix_fmt->height = min(pix_fmt->height, CEDRUS_JPEG_MAX_HEIGHT);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -387,6 +419,23 @@ static int cedrus_s_fmt_vid_out_p(struct cedrus_ctx *ctx,
+ 
+ 	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT);
+ 
++	/*
++	 * The stateless codecs take their per-frame parameters from the
++	 * controls of a request, so a buffer queued without a request
++	 * would be decoded with stale parameters. Only the JPEG decoder
++	 * parses everything it needs from the bitstream.
++	 */
++	vq->requires_requests = ctx->src_fmt.pixelformat != V4L2_PIX_FMT_JPEG;
++
++	/*
++	 * The JPEG decoder parses the bitstream through the kernel mapping
++	 * of the source buffer; no other codec reads its input on the CPU.
++	 */
++	if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_JPEG)
++		vq->dma_attrs &= ~DMA_ATTR_NO_KERNEL_MAPPING;
++	else
++		vq->dma_attrs |= DMA_ATTR_NO_KERNEL_MAPPING;
++
+ 	switch (ctx->src_fmt.pixelformat) {
+ 	case V4L2_PIX_FMT_H264_SLICE:
+ 	case V4L2_PIX_FMT_HEVC_SLICE:
+@@ -462,6 +511,88 @@ static int cedrus_s_fmt_vid_out(struct file *file, void *priv,
+ 	return cedrus_s_fmt_vid_out_p(cedrus_file2ctx(file), &f->fmt.pix);
+ }
+ 
++/*
++ * The m2m helpers complete the next capture buffer as the LAST one when a
++ * drain ends without a pending source buffer. Return it empty instead of
++ * with the payload set at buf_prepare time.
++ */
++static void cedrus_clear_next_dst_payload(struct cedrus_ctx *ctx)
++{
++	struct vb2_v4l2_buffer *dst_buf;
++
++	dst_buf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
++	if (dst_buf)
++		vb2_set_plane_payload(&dst_buf->vb2_buf, 0, 0);
++}
++
++/*
++ * JPEG is decoded statefully, one frame per source buffer, and drains with
++ * the stateful decoder commands. The other codecs are stateless.
++ */
++static int cedrus_try_decoder_cmd(struct file *file, void *priv,
++				  struct v4l2_decoder_cmd *dc)
++{
++	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
++
++	if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_JPEG)
++		return v4l2_m2m_ioctl_try_decoder_cmd(file, priv, dc);
++
++	return v4l2_m2m_ioctl_stateless_try_decoder_cmd(file, priv, dc);
++}
++
++static int cedrus_decoder_cmd(struct file *file, void *priv,
++			      struct v4l2_decoder_cmd *dc)
++{
++	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
++	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
++	unsigned long flags;
++	bool stopped;
++	int ret;
++
++	if (ctx->src_fmt.pixelformat != V4L2_PIX_FMT_JPEG)
++		return v4l2_m2m_ioctl_stateless_decoder_cmd(file, priv, dc);
++
++	ret = v4l2_m2m_ioctl_try_decoder_cmd(file, priv, dc);
++	if (ret)
++		return ret;
++
++	if (!vb2_is_streaming(v4l2_m2m_get_src_vq(m2m_ctx)) ||
++	    !vb2_is_streaming(v4l2_m2m_get_dst_vq(m2m_ctx)))
++		return 0;
++
++	spin_lock_irqsave(&ctx->drain_lock, flags);
++
++	stopped = v4l2_m2m_has_stopped(m2m_ctx);
++
++	if (dc->cmd == V4L2_DEC_CMD_STOP && !stopped &&
++	    !m2m_ctx->is_draining && !v4l2_m2m_num_src_bufs_ready(m2m_ctx))
++		cedrus_clear_next_dst_payload(ctx);
++
++	ret = v4l2_m2m_decoder_cmd(file, m2m_ctx, dc);
++
++	if (!ret && !stopped && v4l2_m2m_has_stopped(m2m_ctx))
++		cedrus_dec_queue_eos(ctx);
++
++	if (!ret && dc->cmd == V4L2_DEC_CMD_START)
++		vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(m2m_ctx));
++
++	spin_unlock_irqrestore(&ctx->drain_lock, flags);
++
++	if (!ret && dc->cmd == V4L2_DEC_CMD_START)
++		v4l2_m2m_try_schedule(m2m_ctx);
++
++	return ret;
++}
++
++static int cedrus_subscribe_event(struct v4l2_fh *fh,
++				  const struct v4l2_event_subscription *sub)
++{
++	if (sub->type == V4L2_EVENT_EOS)
++		return v4l2_event_subscribe(fh, sub, 0, NULL);
++
++	return v4l2_ctrl_subscribe_event(fh, sub);
++}
++
+ const struct v4l2_ioctl_ops cedrus_ioctl_ops = {
+ 	.vidioc_querycap		= cedrus_querycap,
+ 
+@@ -486,10 +617,10 @@ const struct v4l2_ioctl_ops cedrus_ioctl_ops = {
+ 	.vidioc_streamon		= v4l2_m2m_ioctl_streamon,
+ 	.vidioc_streamoff		= v4l2_m2m_ioctl_streamoff,
+ 
+-	.vidioc_try_decoder_cmd		= v4l2_m2m_ioctl_stateless_try_decoder_cmd,
+-	.vidioc_decoder_cmd		= v4l2_m2m_ioctl_stateless_decoder_cmd,
++	.vidioc_try_decoder_cmd		= cedrus_try_decoder_cmd,
++	.vidioc_decoder_cmd		= cedrus_decoder_cmd,
+ 
+-	.vidioc_subscribe_event		= v4l2_ctrl_subscribe_event,
++	.vidioc_subscribe_event		= cedrus_subscribe_event,
+ 	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
+ };
+ 
+@@ -572,9 +703,23 @@ static int cedrus_buf_prepare(struct vb2_buffer *vb)
+ static int cedrus_start_streaming(struct vb2_queue *vq, unsigned int count)
+ {
+ 	struct cedrus_ctx *ctx = vb2_get_drv_priv(vq);
++	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
+ 	struct cedrus_dev *dev = ctx->dev;
++	unsigned long flags;
+ 	int ret = 0;
+ 
++	spin_lock_irqsave(&ctx->drain_lock, flags);
++
++	v4l2_m2m_update_start_streaming_state(m2m_ctx, vq);
++
++	/* Restarting the OUTPUT queue after a drain resumes decoding. */
++	if (V4L2_TYPE_IS_OUTPUT(vq->type) && v4l2_m2m_has_stopped(m2m_ctx)) {
++		v4l2_m2m_clear_state(m2m_ctx);
++		vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(m2m_ctx));
++	}
++
++	spin_unlock_irqrestore(&ctx->drain_lock, flags);
++
+ 	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
+ 		ret = pm_runtime_resume_and_get(dev->dev);
+ 		if (ret < 0)
+@@ -600,7 +745,10 @@ err_cleanup:
+ static void cedrus_stop_streaming(struct vb2_queue *vq)
+ {
+ 	struct cedrus_ctx *ctx = vb2_get_drv_priv(vq);
++	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
+ 	struct cedrus_dev *dev = ctx->dev;
++	unsigned long flags;
++	bool stopped;
+ 
+ 	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
+ 		if (ctx->current_codec->stop)
+@@ -610,14 +758,55 @@ static void cedrus_stop_streaming(struct vb2_queue *vq)
+ 	}
+ 
+ 	cedrus_queue_cleanup(vq, VB2_BUF_STATE_ERROR);
++
++	spin_lock_irqsave(&ctx->drain_lock, flags);
++
++	stopped = v4l2_m2m_has_stopped(m2m_ctx);
++
++	/* Stopping OUTPUT while draining returns the next capture buffer. */
++	if (V4L2_TYPE_IS_OUTPUT(vq->type) && m2m_ctx->is_draining)
++		cedrus_clear_next_dst_payload(ctx);
++
++	v4l2_m2m_update_stop_streaming_state(m2m_ctx, vq);
++
++	if (V4L2_TYPE_IS_OUTPUT(vq->type) && !stopped &&
++	    v4l2_m2m_has_stopped(m2m_ctx))
++		cedrus_dec_queue_eos(ctx);
++
++	spin_unlock_irqrestore(&ctx->drain_lock, flags);
+ }
+ 
+ static void cedrus_buf_queue(struct vb2_buffer *vb)
+ {
+ 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+ 	struct cedrus_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
++	unsigned long flags;
+ 
+-	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, vbuf);
++	/* The source format cannot change while buffers are allocated. */
++	if (ctx->src_fmt.pixelformat != V4L2_PIX_FMT_JPEG) {
++		v4l2_m2m_buf_queue(m2m_ctx, vbuf);
++		return;
++	}
++
++	spin_lock_irqsave(&ctx->drain_lock, flags);
++
++	/*
++	 * A drain that ended without a capture buffer to flag completes
++	 * with the next one, returned empty.
++	 */
++	if (V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) &&
++	    vb2_is_streaming(vb->vb2_queue) &&
++	    v4l2_m2m_dst_buf_is_last(m2m_ctx)) {
++		vb2_set_plane_payload(vb, 0, 0);
++		vbuf->field = V4L2_FIELD_NONE;
++		v4l2_m2m_last_buffer_done(m2m_ctx, vbuf);
++		cedrus_dec_queue_eos(ctx);
++	} else {
++		v4l2_m2m_buf_queue(m2m_ctx, vbuf);
++	}
++
++	spin_unlock_irqrestore(&ctx->drain_lock, flags);
+ }
+ 
+ static void cedrus_buf_request_complete(struct vb2_buffer *vb)
+@@ -645,6 +834,7 @@ int cedrus_queue_init(void *priv, struct vb2_queue *src_vq,
+ 
+ 	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+ 	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
++	src_vq->dma_attrs = DMA_ATTR_NO_KERNEL_MAPPING;
+ 	src_vq->drv_priv = ctx;
+ 	src_vq->buf_struct_size = sizeof(struct cedrus_buffer);
+ 	src_vq->ops = &cedrus_qops;
+@@ -653,14 +843,7 @@ int cedrus_queue_init(void *priv, struct vb2_queue *src_vq,
+ 	src_vq->lock = &ctx->dev->dev_mutex;
+ 	src_vq->dev = ctx->dev->dev;
+ 	src_vq->supports_requests = true;
+-	src_vq->requires_requests = false;
+-	/*
+-	 * The JPEG decoder parses the compressed bitstream in kernel space,
+-	 * so the source buffers must stay kernel-mapped when it is
+-	 * available.  No other codec reads its input from the kernel.
+-	 */
+-	if (!cedrus_is_capable(ctx, CEDRUS_CAPABILITY_JPEG_DEC))
+-		src_vq->dma_attrs = DMA_ATTR_NO_KERNEL_MAPPING;
++	src_vq->requires_requests = true;
+ 
+ 	ret = vb2_queue_init(src_vq);
+ 	if (ret)
+-- 
+2.43.0
+
