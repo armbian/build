@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:00:00 +0000
+Subject: drm/cix: linlon-dp: resume the DRM clients when resume
+ discards the saved state
+
+linlondp_pm_suspend_capture() calls drm_mode_config_helper_suspend(),
+which suspends the in-kernel DRM clients (fbdev/fbcon) with
+drm_client_dev_suspend(). The matching drm_client_dev_resume() is only
+called by drm_mode_config_helper_resume(). When the resume check finds
+a different or unreadable monitor (for example one that is switched off
+or asleep with HPD low), linlondp_pm_discard_and_hotplug() drops the
+saved state instead and only un-suspends fbcon by hand.
+
+The fbdev client stays marked suspended after that. drm_client_hotplug()
+then records every later hotplug as pending and returns, so the console
+never reprobes: connector status in sysfs stays stale and a monitor
+that comes back is never lit up by fbcon. At the next suspend
+drm_client_dev_suspend() skips the client as already suspended; on my
+board, a capture with drm.debug=0x14 after 33 suspends shows no client
+suspend line at all.
+
+Call drm_client_dev_resume() on the discard path, which un-suspends
+fbcon through the fbdev client and replays a pending hotplug.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ drivers/gpu/drm/cix/linlon-dp/linlondp_pm.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/cix/linlon-dp/linlondp_pm.c b/drivers/gpu/drm/cix/linlon-dp/linlondp_pm.c
+index 2b266090e..06aeec4eb 100644
+--- a/drivers/gpu/drm/cix/linlon-dp/linlondp_pm.c
++++ b/drivers/gpu/drm/cix/linlon-dp/linlondp_pm.c
+@@ -12,6 +12,7 @@
+ #include <linux/slab.h>
+ 
+ #include <drm/drm_atomic.h>
++#include <drm/drm_client_event.h>
+ #include <drm/drm_connector.h>
+ #include <drm/drm_device.h>
+ #include <drm/drm_edid.h>
+@@ -202,7 +203,16 @@ void linlondp_pm_discard_and_hotplug(struct device *dev,
+ 	drm_mode_config_reset(drm);
+ 	mutex_unlock(&drm->mode_config.mutex);
+ 
+-	drm_fb_helper_set_suspend_unlocked(drm->fb_helper, 0);
++	/*
++	 * drm_mode_config_helper_suspend() suspended the in-kernel clients
++	 * (fbdev/fbcon). Only drm_mode_config_helper_resume() resumes them,
++	 * and this path skips it, so resume them here. Un-suspending fbcon
++	 * alone is not enough: a client still marked suspended keeps every
++	 * later hotplug event pending, so the console never reprobes or
++	 * lights up a monitor that comes back, and the next suspend skips
++	 * it as already suspended.
++	 */
++	drm_client_dev_resume(drm);
+ 	if (drm->mode_config.poll_enabled)
+ 		drm_kms_helper_poll_enable(drm);
+ 	drm_kms_helper_hotplug_event(drm);

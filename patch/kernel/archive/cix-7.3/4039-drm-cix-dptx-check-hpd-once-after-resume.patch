@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:00:00 +0000
+Subject: drm/cix: dptx: check HPD once after resume
+
+trilin_dp_pm_prepare() marks the connector status unknown, and HPD
+changes while the controller is off give no interrupt at resume. If HPD
+is already high when the controller resumes, or a monitor left during
+sleep, nothing runs the HPD work, so the connector state is only
+corrected by the next real plug event.
+
+Queue the HPD work once from trilin_dp_pm_complete(), as the boot path
+already does. Wait one second first: a DP-to-HDMI bridge raises HPD
+about 80 ms after it leaves power down, and an earlier check would
+report a short unplug. An HPD interrupt in that window finds the work
+pending and is handled by the same run.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ drivers/gpu/drm/cix/dptx/trilin_dptx.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/drivers/gpu/drm/cix/dptx/trilin_dptx.c b/drivers/gpu/drm/cix/dptx/trilin_dptx.c
+index 6de8a60..c52905c 100644
+--- a/drivers/gpu/drm/cix/dptx/trilin_dptx.c
++++ b/drivers/gpu/drm/cix/dptx/trilin_dptx.c
+@@ -3141,6 +3141,8 @@ int trilin_dp_pm_prepare(struct trilin_dp *dp)
+ 	return 0;
+ }
+ 
++#define DP_RESUME_HPD_CHECK_MS 1000
++
+ int trilin_dp_pm_complete(struct trilin_dp *dp)
+ {
+ 	struct trilin_dpsub *dpsub = dp->dpsub;
+@@ -3156,6 +3158,17 @@ int trilin_dp_pm_complete(struct trilin_dp *dp)
+ 	trilin_dp_mst_resume(dp);
+ 	dp->state &= ~DPTX_STATE_SUSPENDED;
+ 
++	/*
++	 * HPD changes while we slept give no interrupt at resume. Run the
++	 * HPD work once, as probe does, so a sink that left or came back
++	 * during sleep is detected and reported. Wait a second first: a
++	 * DP-to-HDMI bridge raises HPD only some 100 ms after it leaves
++	 * power down. An HPD interrupt in that window finds this work
++	 * pending and is handled by the same run.
++	 */
++	queue_delayed_work(system_freezable_wq, &dp->hpd_event_work,
++			   msecs_to_jiffies(DP_RESUME_HPD_CHECK_MS));
++
+ 	/* Re-enable polling after IRQ and MST are back; redundant if resume already
+ 	 * called drm_kms_helper_poll_enable() (idempotent).
+ 	 */
