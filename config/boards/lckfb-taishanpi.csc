@@ -49,6 +49,7 @@ function post_family_tweaks_bsp__lckfb_taishanpi_1m_board_files() {
 
 function post_customize_image__lckfb_taishanpi_1m_board_services() {
 	chroot_sdcard systemctl --no-reload enable lckfb-tspi-1m-screen.service
+	chroot_sdcard systemctl --no-reload enable lckfb-tspi-1m-speaker.service
 }
 
 # GNOME images: Phosh, the GNOME-based phone shell, as a second session
