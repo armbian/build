@@ -206,8 +206,15 @@ function image_output_iso_luks_wrap() {
 	cmd=(cryptsetup open --key-file "${key}" "${img}" "${map}") && run_host_command_logged "${cmd[*]@Q}" || return
 	# The payload offset can be larger than 16 MiB (--offset in CRYPTROOT_PARAMETERS).
 	# The data segment follows the container size: grow the container by the gap.
-	declare -i gap
-	gap=$(($(stat -c %s "${plain}") - $(blockdev --getsize64 "/dev/mapper/${map}")))
+	declare plain_size map_size
+	plain_size=$(stat -c %s "${plain}")
+	map_size=$(blockdev --getsize64 "/dev/mapper/${map}")
+	if [[ ! "${plain_size}" =~ ^[0-9]+$ || ! "${map_size}" =~ ^[0-9]+$ ]]; then
+		cryptsetup close "${map}"
+		display_alert "Root image" "cannot read the size of ${plain} or of the LUKS mapping" "err"
+		return 1
+	fi
+	declare -i gap=$((plain_size - map_size))
 	if ((gap > 0)); then
 		cmd=(cryptsetup close "${map}") && run_host_command_logged "${cmd[*]@Q}" || return
 		cmd=(truncate -s "+${gap}" "${img}") && run_host_command_logged "${cmd[*]@Q}" || return
