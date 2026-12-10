@@ -1,0 +1,141 @@
+#!/bin/sh
+# LCKFB TaishanPi 1M: detect which official MIPI DSI screen is attached
+# and enable the matching device tree overlay.
+#
+# The touch connector next to the MIPI DSI connector is wired to I2C1,
+# which the base device tree enables. The 3.1in screen has a Hynitron
+# CST128-A (at 0x38 once its firmware runs, 0x1a while in its
+# bootloader), the 10.1in screen a Goodix GT9271
+# (0x5d, or 0x14 depending on the INT level when it left reset).
+#
+# Only the dsi-* entry of "overlays=" in armbianEnv.txt is changed, and
+# only to an overlay that exists for the running kernel. If the result
+# differs from the current setting, the file is updated and the board
+# reboots once. Set SCREEN_AUTODETECT=no in
+# /etc/default/lckfb-tspi-1m-screen to choose the overlay by hand.
+
+ENV=/boot/armbianEnv.txt
+STATE=/var/lib/lckfb-tspi-1m-screen
+# automatic reboots in a row without the result settling
+REBOOTS=/var/lib/lckfb-tspi-1m-screen.reboots
+MAX_REBOOTS=2
+PREFIX=lckfb-tspi-1m
+# I2C1 controller
+I2C_NODE=fe5a0000.i2c
+SCREEN_AUTODETECT=yes
+[ -r /etc/default/lckfb-tspi-1m-screen ] && . /etc/default/lckfb-tspi-1m-screen
+[ "$SCREEN_AUTODETECT" = yes ] || exit 0
+# Booted through UEFI firmware: the device tree comes from the firmware and
+# the overlays in armbianEnv.txt are not applied.
+[ -d /sys/firmware/efi ] && exit 0
+[ -w "$ENV" ] || exit 0
+command -v i2ctransfer > /dev/null || exit 0
+
+# Bus numbers depend on the kernel; find I2C1 by its controller.
+bus=""
+for d in /sys/bus/i2c/devices/i2c-*; do
+	case "$(readlink -f "$d")" in
+		*/"$I2C_NODE"/*) bus=${d##*/i2c-} && break ;;
+	esac
+done
+
+probe() {
+	[ -n "$bus" ] || return 1
+	for a in 0x5d 0x14; do
+		# Goodix product id register 0x8140 ("911")
+		if i2ctransfer -f -y "$bus" w2@$a 0x81 0x40 r4 > /dev/null 2>&1; then
+			echo "dsi-c41409463"
+			return 0
+		fi
+	done
+	# 0x58 is the GP7101 that sets the 3.1in screen's backlight: it sits
+	# on the screen side and answers whenever the screen is connected.
+	# The CST128-A touch firmware at 0x38 only answers reliably at
+	# 400 kHz, and the bus runs at 100 kHz until the overlay is loaded,
+	# so it is a second choice; 0x1a is its bootloader.
+	for a in 0x58 0x38 0x1a; do
+		if i2ctransfer -f -y "$bus" r1@$a > /dev/null 2>&1; then
+			echo "dsi-c42388916"
+			return 0
+		fi
+	done
+	return 1
+}
+
+overlay_exists() {
+	for d in /boot/dtb/rockchip/overlay /boot/dtb-*/rockchip/overlay; do
+		[ -f "$d/$PREFIX-$1.dtbo" ] && return 0
+	done
+	return 1
+}
+
+detect() {
+	want=""
+	w=$(probe) || return 0
+	if overlay_exists "$w"; then
+		want=$w
+	else
+		echo "lckfb-tspi-1m-screen: found '$w', but there is no overlay for it"
+	fi
+}
+
+cur=$(sed -n 's/^overlays=//p' "$ENV" | tail -n1)
+others=""
+have=""
+for o in $cur; do
+	case "$o" in
+		dsi-*) have="$o" ;;
+		*) others="$others $o" ;;
+	esac
+done
+
+# Finding nothing removes a configured overlay, and with it a working
+# display. One failed I2C transfer early in boot must not be enough for
+# that, so ask again before believing it.
+detect
+if [ -z "$want" ] && [ -n "$have" ]; then
+	for try in 1 2 3; do
+		sleep 1
+		detect
+		[ -n "$want" ] && break
+	done
+fi
+echo "lckfb-tspi-1m-screen: detected '${want:-none}', configured '${have:-none}'"
+[ "$want" = "$have" ] && { rm -f "$STATE" "$REBOOTS"; exit 0; }
+
+# Detection that flips between results on every boot (a loose cable, say)
+# must not keep the board rebooting: stop after a few reboots in a row.
+n=$(cat "$REBOOTS" 2>/dev/null || echo 0)
+case "$n" in *[!0-9]* | "") n=0 ;; esac
+if [ "$n" -ge "$MAX_REBOOTS" ]; then
+	echo "lckfb-tspi-1m-screen: $n reboots in a row without a stable result, leaving it alone"
+	exit 0
+fi
+
+# Reboot at most once for the same decision, so a screen the detection
+# gets wrong cannot cause a reboot loop.
+if [ -f "$STATE" ] && [ "$(cat "$STATE")" = "$want" ]; then
+	echo "lckfb-tspi-1m-screen: already tried '${want:-none}', leaving it alone"
+	exit 0
+fi
+
+new=$(echo "$others ${want}" | xargs)
+# Record the decision only once the file really says so.
+if grep -q '^overlays=' "$ENV"; then
+	sed -i "s/^overlays=.*/overlays=$new/" "$ENV"
+else
+	echo "overlays=$new" >> "$ENV"
+fi
+if [ "$(sed -n 's/^overlays=//p' "$ENV" | tail -n1)" != "$new" ]; then
+	echo "lckfb-tspi-1m-screen: could not update $ENV, not rebooting"
+	exit 1
+fi
+mkdir -p "$(dirname "$STATE")"
+echo "$want" > "$STATE"
+if ! echo $((n + 1)) > "$REBOOTS"; then
+	echo "lckfb-tspi-1m-screen: could not record the reboot count in $REBOOTS, not rebooting"
+	exit 1
+fi
+sync
+echo "lckfb-tspi-1m-screen: overlays set to '$new', rebooting"
+systemctl --no-block reboot
