@@ -138,41 +138,6 @@ function pre_install_kernel_debs__add_realpath_to_initramfs() {
 	chmod 0755 "${SDCARD}/etc/initramfs-tools/hooks/armbian-cryptroot-realpath"
 }
 
-# The boot splash shows "Unlocking encrypted disk" when the initrd unlocks the
-# root. A normal boot shows no such line. The text console keeps the cryptsetup text.
-# Before the kernel installation, else it is not in the first initrd.
-function pre_install_kernel_debs__add_cryptroot_splash_message() {
-	mkdir -p "${SDCARD}/etc/initramfs-tools/hooks"
-	cat <<- 'EOF' > "${SDCARD}/etc/initramfs-tools/hooks/armbian-cryptroot-message"
-		#!/bin/sh
-		# Installed by build/extensions/fs-cryptroot-support.sh.
-		# The splash shows "Unlocking encrypted disk" in place of the
-		# cryptsetup text with the disk UUID. Edits the initrd copy only.
-		PREREQ=""
-		prereqs() { echo "$PREREQ"; }
-		case "$1" in
-		prereqs)
-			prereqs
-			exit 0
-			;;
-		esac
-		f="${DESTDIR}/scripts/local-top/cryptroot"
-		[ -f "$f" ] || exit 0
-		grep -q armbian_unlock_message "$f" && exit 0
-		sed -i \
-			-e '/^\. \/lib\/cryptsetup\/functions$/a\
-		armbian_unlock_message() {\
-		    [ -x /bin/plymouth ] && plymouth --ping || return 1\
-		    plymouth message --text="Unlocking encrypted disk"\
-		}' \
-			-e 's/^\([[:space:]]*\)\(cryptsetup_message "Waiting for encrypted source device \)/\1armbian_unlock_message || \2/' \
-			-e 's/^\([[:space:]]*\)crypttab_foreach_entry setup_mapping$/\1armbian_unlock_message || :\n&/' \
-			"$f"
-		exit 0
-	EOF
-	chmod 0755 "${SDCARD}/etc/initramfs-tools/hooks/armbian-cryptroot-message"
-}
-
 function pre_install_kernel_debs__adjust_dropbear_configuration() {
 	# Adjust initramfs dropbear configuration
 	# Needs to be done before kernel installation, else it won't be in the initrd image
