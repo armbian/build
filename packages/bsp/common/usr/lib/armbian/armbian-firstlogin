@@ -20,6 +20,9 @@
 # so power-loss or mid-run failure reruns firstlogin on next boot.
 FIRSTLOGIN_SUCCESS=0
 _firstlogin_cleanup() {
+	# locale-gen runs in the background (set_timezone_and_locales). The login after
+	# this setup needs the locale.
+	[[ -n "${LOCALE_GEN_PID:-}" ]] && wait "${LOCALE_GEN_PID}" 2> /dev/null
 	if [ "$FIRSTLOGIN_SUCCESS" = "1" ]; then
 		rm -f /root/.not_logged_in_yet
 		sync -f /root 2>/dev/null || sync
@@ -426,17 +429,13 @@ geolocate() {
 # picks the packages for /etc/default/locale. Without a network, or with an
 # armbian-config that does not have the command, the setup continues.
 install_translations() {
-	local lang=${1%%[.@]*} conf
-	[[ "${desktop_dm:-none}" != none && -n "$lang" && "$lang" != C && "$lang" != POSIX && "$lang" != en_* ]] || return 0
-	command -v armbian-config > /dev/null || return 0
-	echo "Installing translations: ${lang}"
-	# At first boot, unattended-upgrades can hold the dpkg lock: wait for it.
-	conf=$(mktemp) && echo 'DPkg::Lock::Timeout "300";' > "$conf"
-	# stdin from /dev/null: an error message must not wait for Enter.
-	APT_CONFIG="$conf" DIALOG=read DEBIAN_FRONTEND=noninteractive \
-		armbian-config --api module_desktops translations < /dev/null 2>&1 | logger -t armbian-firstlogin
-	((PIPESTATUS[0] == 0)) || echo "Warning: translations not installed, the setup continues"
-	rm -f "$conf"
+	# The translations of the system language, then the removal of the preloaded
+	# translations of other languages: a service, in the background after this
+	# setup. Not in a live session: the installed system runs it at its first boot.
+	[[ "${desktop_dm:-none}" != none ]] || return 0
+	[[ -f /lib/systemd/system/armbian-desktop-translations.service ]] || return 0
+	systemctl enable --quiet armbian-desktop-translations.service 2> /dev/null || return 0
+	systemctl start --no-block armbian-desktop-translations.service 2> /dev/null || true
 	return 0
 }
 
@@ -611,9 +610,11 @@ set_timezone_and_locales() {
 		fi
 	fi
 
-	# Grab IP once again if not found
-	sleep 3
-	[[ -z "$PUBLIC_IP" && -n "$WIFI_DEVICE" ]] && PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
+	# Grab IP once again if not found: a new wireless connection needs a moment.
+	if [[ -z "$PUBLIC_IP" && -n "$WIFI_DEVICE" ]]; then
+		sleep 3
+		PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
+	fi
 
 	# Geolocation. A failed lookup yields no usable values.
 	IFS='|' read -r TZDATA CCODE < <(geolocate)
@@ -720,7 +721,9 @@ set_timezone_and_locales() {
 			return 1
 		fi
 		echo -e "Generating locales: \x1B[92m${LOCALES}\x1B[0m"
-		locale-gen "${LOCALES}" > /dev/null 2>&1
+		# In the background: the rest of the setup runs meanwhile. The EXIT trap waits.
+		locale-gen "${LOCALES}" > /dev/null 2>&1 &
+		LOCALE_GEN_PID=$!
 		# /etc/default/locale sets the language for all sessions.
 		install_translations "${LOCALES}"
 
