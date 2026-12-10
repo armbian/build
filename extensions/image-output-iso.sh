@@ -165,7 +165,10 @@ function image_output_iso_rootfs() {
 		btrfs filesystem resize "${new_mib}M" "${mnt}" > /dev/null 2>&1 || true
 	done
 	dev_size=$(btrfs filesystem usage -b "${mnt}" | awk '/Device size:/ { print $3 }')
-	cmd=(umount "${mnt}") && run_host_command_logged "${cmd[*]@Q}" || return
+	# A busy mount: detach it, so the work directory cleanup can delete the image,
+	# and stop. The image may be incomplete.
+	cmd=(umount "${mnt}")
+	run_host_command_logged "${cmd[*]@Q}" || { umount -l "${mnt}"; return 1; }
 	[[ "${rc}" -eq 0 ]] || return "${rc}"
 	cmd=(truncate -s "${dev_size}" "${plain}") && run_host_command_logged "${cmd[*]@Q}" || return
 	cmd=(btrfs check --readonly "${plain}") && run_host_command_logged "${cmd[*]@Q}" || return
@@ -183,8 +186,13 @@ function image_output_iso_rootfs() {
 # $1: btrfs image, $2: container to write, $3: key file.
 function image_output_iso_luks_wrap() {
 	declare plain="$1" img="$2" key="$3" map="armbian-iso-${RANDOM}" uuid=""
-	declare -a cmd params
-	read -r -a params <<< "${CRYPTROOT_PARAMETERS:---pbkdf pbkdf2}"
+	declare -a cmd params=()
+	# As the root of the image: the family cipher first, CRYPTROOT_PARAMETERS can override it.
+	[[ -n "${CRYPTROOT_CIPHER}" ]] && params+=(--cipher "${CRYPTROOT_CIPHER}")
+	[[ -n "${CRYPTROOT_KEY_SIZE}" ]] && params+=(--key-size "${CRYPTROOT_KEY_SIZE}")
+	declare -a extra
+	read -r -a extra <<< "${CRYPTROOT_PARAMETERS:---pbkdf pbkdf2}"
+	params+=("${extra[@]}")
 	# The LUKS UUID of the image: its initramfs names it. A clone then boots
 	# with that initramfs. crypttab_bak: the crypttab of the image, saved by the caller.
 	[[ -f "${crypttab_bak:-}" ]] && uuid=$(awk '!/^[[:space:]]*#/ && $2 ~ /^UUID=/ { sub(/^UUID=/, "", $2); print $2; exit }' "${crypttab_bak}")
@@ -196,6 +204,15 @@ function image_output_iso_luks_wrap() {
 	cmd=(truncate -s "$(($(stat -c %s "${plain}") + 16 * 1048576))" "${img}") && run_host_command_logged "${cmd[*]@Q}" || return
 	cmd=(cryptsetup luksFormat -q --type luks2 "${params[@]}" --key-file "${key}" "${img}") && run_host_command_logged "${cmd[*]@Q}" || return
 	cmd=(cryptsetup open --key-file "${key}" "${img}" "${map}") && run_host_command_logged "${cmd[*]@Q}" || return
+	# The payload offset can be larger than 16 MiB (--offset in CRYPTROOT_PARAMETERS).
+	# The data segment follows the container size: grow the container by the gap.
+	declare -i gap
+	gap=$(($(stat -c %s "${plain}") - $(blockdev --getsize64 "/dev/mapper/${map}")))
+	if ((gap > 0)); then
+		cmd=(cryptsetup close "${map}") && run_host_command_logged "${cmd[*]@Q}" || return
+		cmd=(truncate -s "+${gap}" "${img}") && run_host_command_logged "${cmd[*]@Q}" || return
+		cmd=(cryptsetup open --key-file "${key}" "${img}" "${map}") && run_host_command_logged "${cmd[*]@Q}" || return
+	fi
 	declare rc=0
 	cmd=(dd if="${plain}" of="/dev/mapper/${map}" bs=16M conv=fsync status=none) && run_host_command_logged "${cmd[*]@Q}" || rc=$?
 	cmd=(cryptsetup close "${map}") && run_host_command_logged "${cmd[*]@Q}" || return
