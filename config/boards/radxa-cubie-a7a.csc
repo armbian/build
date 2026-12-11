@@ -138,23 +138,32 @@ function post_family_tweaks__cubie_a7a_mesa_gpu() {
 	mkdir -p "${SDCARD}/etc/environment.d"
 	printf 'MESA_LOADER_DRIVER_OVERRIDE=zink\nGALLIUM_DRIVER=zink\nPVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1\n' > "${SDCARD}/etc/environment.d/50-powervr-zink.conf"
 
-	# Mesa 25+ (PowerVR Vulkan) is in *-backports on bookworm and trixie;
-	# newer releases carry a new enough Mesa in their main suite.
-	local apt_suite="${RELEASE}"
-	case "${RELEASE}" in
-		bookworm | trixie)
-			apt_suite="${RELEASE}-backports"
-			if ! grep -Rqs "${apt_suite}" "${SDCARD}/etc/apt/sources.list" "${SDCARD}/etc/apt/sources.list.d/" 2>/dev/null; then
-				echo "deb http://deb.debian.org/debian ${apt_suite} main" > "${SDCARD}/etc/apt/sources.list.d/${apt_suite}.list"
-			fi
-			;;
-	esac
+	# Mesa 25+ (PowerVR Vulkan) is in the backports pocket of the supported
+	# Debian and Ubuntu releases; unstable has no backports. Armbian's sources
+	# already list it, so add it only when a rewritten source list lost it.
+	local apt_suite="${RELEASE}-backports"
+	[[ "${RELEASE}" == "sid" ]] && apt_suite="${RELEASE}"
+	if ! grep -Rqs "${apt_suite}" "${SDCARD}/etc/apt/sources.list" "${SDCARD}/etc/apt/sources.list.d/" 2>/dev/null; then
+		local apt_mirror="${DEBIAN_MIRROR}" apt_components="main"
+		if [[ "${DISTRIBUTION}" == "Ubuntu" ]]; then
+			apt_mirror="${UBUNTU_MIRROR}"
+			apt_components="main restricted universe multiverse"
+		fi
+		echo "deb http://${apt_mirror} ${apt_suite} ${apt_components}" > "${SDCARD}/etc/apt/sources.list.d/${apt_suite}.list"
+	fi
 	local packages="mesa-vulkan-drivers libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libgbm1 libvulkan1"
 	[[ "${BUILD_DESKTOP}" == "yes" ]] && packages+=" vulkan-tools mesa-utils"
 	local try
 	for try in 1 2 3; do
-		chroot_sdcard "apt-get update" && \
-			chroot_sdcard "DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing -t ${apt_suite} ${packages}" && return 0
+		if chroot_sdcard "apt-get update" && \
+			chroot_sdcard "DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing -t ${apt_suite} ${packages}"; then
+			# Older releases can still resolve Mesa < 25; the GPU then falls back
+			# to software rendering instead of failing the build.
+			if [[ ! -f "${SDCARD}/usr/share/vulkan/icd.d/powervr_mesa_icd.json" ]]; then
+				display_alert "Mesa has no PowerVR Vulkan driver" "${RELEASE} Mesa is older than 25; GPU acceleration is unavailable" "warn"
+			fi
+			return 0
+		fi
 		display_alert "Mesa install failed, retrying" "attempt ${try}/3 (suite: ${apt_suite})" "warn"
 		sleep 5
 	done
