@@ -1142,6 +1142,36 @@ set_user_icon() {
     chmod 0644 "$ICON_DST" "$META"
 }
 
+# The language and keyboard of user $1 for the desktop. GNOME (AccountsService)
+# reads them from here. Without them, the first session has the language of the
+# display manager, which started before this setup.
+set_user_language() {
+	local U="$1" lang layout meta
+	[[ -n "$U" ]] && id "$U" > /dev/null 2>&1 || return 0
+	lang=$(sed -n 's/^LANG=//p' "$(readlink -f /etc/default/locale)" 2> /dev/null | tr -d '"' | tail -n 1)
+	[[ -n "$lang" && "$lang" != C* && "$lang" != POSIX ]] || return 0
+	# The first layout of the list, with its variant: "si", "us+intl".
+	layout=$(
+		. /etc/default/keyboard 2> /dev/null
+		l=${XKBLAYOUT%%,*} v=${XKBVARIANT%%,*}
+		[[ -n "$l" ]] && echo "${l}${v:++${v}}"
+	)
+	meta="/var/lib/AccountsService/users/$U"
+	mkdir -p /var/lib/AccountsService/users || return 0
+	# Keep the other [User] keys (the icon). Languages: newer AccountsService.
+	{
+		echo "[User]"
+		[[ -f "$meta" ]] && awk '/^\[/ { s = $0; next } s == "[User]" && NF && !/^(Language|Languages|FormatsLocale)=/' "$meta"
+		echo "Language=${lang}"
+		echo "Languages=${lang%%.*};"
+		echo "FormatsLocale=${lang}"
+		[[ -n "$layout" ]] && printf '\n[InputSource0]\nxkb=%s\n' "$layout"
+	} > "$meta.tmp" && atomic_write "$meta.tmp" "$meta" 644 || return 0
+	# A running daemon keeps the old values: read the file again.
+	systemctl try-restart accounts-daemon.service > /dev/null 2>&1
+	return 0
+}
+
 
 if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 
@@ -1581,6 +1611,7 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 	trap '' 2
 	set_timezone_and_locales || exit 1
 	[[ "${keyboard_done}" == 1 ]] || set_keyboard || exit 1
+	set_user_language "${RealUserName}"
 	trap - INT
 
 	if [[ ${USER_SHELL} == zsh ]]; then
