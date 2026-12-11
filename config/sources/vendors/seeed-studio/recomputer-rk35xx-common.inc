@@ -4,6 +4,13 @@
 # Shared vendor-next U-Boot hooks
 source "${SRC}/config/sources/vendors/seeed-studio/u-boot-vendor-next.inc"
 
+# Open-KMD GPU overlay; stack implies SoC (BOOT_SOC is family-config time, not
+# yet loaded). rk3576: 6.1 has no such overlay, vendor-next only; rk3588: all vendor.
+case "${RECOMPUTER_GPU_STACK}" in
+	panfrost) [[ "${BRANCH}" == "vendor-next" ]] && DEFAULT_OVERLAYS="rockchip-rk3576-panfrost-gpu" ;;
+	panthor) [[ "${BRANCH}" == vendor* ]] && DEFAULT_OVERLAYS="rockchip-rk3588-panthor-gpu" ;;
+esac
+
 # Seeed APT repository configuration
 SEEED_APT_REPO_URL="https://seeed-studio.github.io/seeed_armbian_extension"
 SEEED_DEFAULT_ENABLE="${SEEED_DEFAULT_ENABLE:-"yes"}" # default all Seeed vendor features on unless explicitly disabled
