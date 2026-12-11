@@ -1,23 +1,12 @@
-# Allwinner A733 (sun60iw2) octa-core, 2-16GB LPDDR5, GbE, PCIe 3.0,
-# USB 3.1, WiFi6/BT (USB AIC8800), HDMI, microSD, eMMC/UFS combo slot.
-#
-# The vendor branch is the primary target: it is the only branch with the
-# Allwinner UFS host driver (CONFIG_AW_UFS) needed by the onboard UFS module.
-# The edge target is kept for mainline testing; it has no UFS support.
-# The board ships with Radxa U-Boot in SPI NOR, which boots via
-# /boot/extlinux/extlinux.conf; SRC_EXTLINUX makes the image bootable with
-# both that bootloader and Armbian's own U-Boot.
-#
-# UFS image (opt-in): add ENABLE_EXTENSIONS=ufs to the build command to get a
-# 4096-byte-sector image for the eMMC/UFS combo slot. It cannot be written to
-# an SD card, so it is not built by default.
+# Allwinner A733 (sun60iw2) SBC with GbE, WiFi6/BT, HDMI, PCIe, eMMC/UFS
+
 BOARD_NAME="Cubie A7A"
 BOARD_VENDOR="radxa"
 BOARDFAMILY="sun60iw2"
 BOARD_MAINTAINER="v8wzge"
 INTRODUCED="2026"
-KERNEL_TARGET="vendor edge"
-KERNEL_TEST_TARGET="vendor edge"
+KERNEL_TARGET="vendor,edge"
+KERNEL_TEST_TARGET="vendor,edge"
 IMAGE_PARTITION_TABLE="msdos"
 HAS_VIDEO_OUTPUT="no" # no desktop image; HDMI console/DRM still comes up
 
@@ -135,49 +124,6 @@ function kernel_make_config__cubie_a7a_precreate_dtbs_dirs() {
 	mkdir -p "${dest}/allwinner/overlay"
 }
 
-# The shared vendor config is console/minimal oriented. Enable the on-SoC
-# blocks the Cubie A7A exposes but other sun60iw2 boards never needed.
-function custom_kernel_config__cubie_a7a_enable_hardware() {
-	[[ -f .config ]] || return 0
-
-	# Audio: AC101B base codec; AC101 is enabled for the overlay variant.
-	kernel_config_set_y SND_SOC_AC101B
-
-	# NPU in-tree.
-	kernel_config_set_y AW_NNA_VIP
-	kernel_config_set_y NNA_VIP2
-
-	# CPU DVFS, thermal sensor, PM domains and the arisc mailbox stack.
-	kernel_config_set_y AW_CPUFREQ_DT
-	kernel_config_set_y AW_THERMAL
-	kernel_config_set_y AW_PM_DOMAINS
-	kernel_config_set_y AW_MSGBOX
-	kernel_config_set_y AW_HWSPINLOCK
-
-	# PCIe 3.0 x1, PWM (fan and 40-pin), GPADC and efuse/SID.
-	kernel_config_set_y AW_PCIE_RC
-	kernel_config_set_y AW_PWM
-	kernel_config_set_y AW_GPADC
-	kernel_config_set_y AW_SID
-
-	# SPI NOR boot flash access and the crypto engine.
-	kernel_config_set_m SPIF_SUNXI
-	kernel_config_set_y AW_SPI_NG_ATOMIC_XFER
-	kernel_config_set_y CRYPTO_DEV_ALLWINNER
-
-	# HDMI output (DE/TCON/HDMI) on top of the DRM display core.
-	kernel_config_set_y AW_DRM_DE
-	kernel_config_set_y AW_DRM_TCON
-	kernel_config_set_y AW_DRM_TCON_TOP
-	kernel_config_set_y AW_DRM_TCON_TV
-	kernel_config_set_y AW_DRM_HDMI_TX
-	kernel_config_set_y AW_DRM_HDMI20
-
-	if [[ "${A7A_GPU_STACK}" != "proprietary" ]]; then
-		# In-tree Imagination PowerVR driver (module "powervr").
-		kernel_config_set_m AW_DRM_POWERVR
-	fi
-}
 
 # Open-source GPU userspace: RGX firmware (not in linux-firmware), Zink env,
 # and the latest Mesa from trixie-backports.
