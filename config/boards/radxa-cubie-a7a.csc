@@ -124,16 +124,12 @@ function kernel_make_config__cubie_a7a_precreate_dtbs_dirs() {
 }
 
 
-# Open-source GPU: RGX firmware (not in linux-firmware) is always installed
-# for the in-tree driver. Mesa userspace goes only into non-minimal images;
-# minimal images can install it on demand.
+# Open-source GPU: the RGX firmware comes from the armbian-firmware package.
+# Mesa userspace goes only into non-minimal images; minimal images can
+# install it on demand.
 function post_family_tweaks__cubie_a7a_mesa_gpu() {
 	[[ "${BRANCH}" == "vendor" ]] || return 0
 	[[ "${A7A_GPU_STACK}" == "proprietary" ]] && return 0
-
-	local fw_dir="${SDCARD}/usr/lib/firmware/powervr"
-	mkdir -p "${fw_dir}"
-	run_host_command_logged cp -v "${SRC}/packages/blobs/firmware/powervr/rogue_36.56.104.183_v1.fw" "${fw_dir}/"
 
 	[[ "${BUILD_MINIMAL}" == "yes" ]] && return 0
 
