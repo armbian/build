@@ -5,8 +5,8 @@ declare -g BOARDFAMILY="rockchip64"
 declare -g BOARD_MAINTAINER="xdub"
 declare -g INTRODUCED="2026"
 
-declare -g KERNEL_TARGET="current"
-declare -g KERNEL_TEST_TARGET="current"
+declare -g KERNEL_TARGET="edge"
+declare -g KERNEL_TEST_TARGET="edge"
 
 declare -g FULL_DESKTOP="yes"
 declare -g BOOT_LOGO="desktop"
@@ -51,6 +51,12 @@ function post_family_config__gameforce_ace_virtual_keyboard() {
 	esac
 	display_alert "$BOARD" "adding ${vkbd_pkg} (virtual keyboard)" "info"
 	add_packages_to_image "${vkbd_pkg}"
+}
+
+function post_family_tweaks_bsp__gameforce_ace() {
+	display_alert "$BOARD" "adding board specific BSP files to deb" "info"
+	cp -rv "${SRC}/packages/bsp/${BOARD}/"* "${destination}/"
+	return 0
 }
 
 function post_family_tweaks__gameforce_ace() {
