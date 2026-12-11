@@ -37,7 +37,8 @@ function artifact_armbian-zsh_prepare_version() {
 
 	# get the hashes of the lib/ bash sources involved...
 	declare hash_files="undetermined"
-	calculate_hash_for_bash_deb_artifact "compilation/packages/armbian-zsh-deb.sh"
+	# The skel .zshrc gets a copy of .bash_aliases: rebuild when it changes.
+	calculate_hash_for_bash_deb_artifact "compilation/packages/armbian-zsh-deb.sh" "${SRC}/packages/bsp/common/etc/skel/.bash_aliases"
 	declare bash_hash="${hash_files}"
 	declare bash_hash_short="${bash_hash:0:${short_hash_size}}"
 

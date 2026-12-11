@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# @description Keeps kernel rebuilds incremental: puts back the mtime of every kernel source file whose content the checkout, clean and re-patching left unchanged, so make only rebuilds what really changed. Enabled by default; opt out with `KERNEL_PRESERVE_MTIMES=no`.
+# @description Keeps kernel rebuilds incremental: puts back the mtime of every kernel source file whose content the checkout, clean and re-patching left unchanged, so make only rebuilds what really changed. Enabled by default, except with `PATCHES_TO_GIT=yes`; opt out with `KERNEL_PRESERVE_MTIMES=no`.
 
 #
 # SPDX-License-Identifier: GPL-2.0
@@ -21,6 +21,10 @@
 
 function kernel_pre_prepare_git__kernel_preserve_mtimes_snapshot() {
 	[[ -d "${kernel_work_dir}/.git" || -f "${kernel_work_dir}/.git" ]] || return 0 # first build: nothing to preserve
+	if [[ ! -d "${WORKDIR}" ]]; then # the snapshot lives in WORKDIR; a command that doesn't create it must not fail here
+		display_alert "Kernel source mtimes" "no WORKDIR (${WORKDIR}); not preserving mtimes" "warn"
+		return 0
+	fi
 	LOG_SECTION="kernel_preserve_mtimes_snapshot" do_with_logging kernel_preserve_mtimes_run snapshot
 }
 

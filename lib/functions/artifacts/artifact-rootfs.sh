@@ -7,14 +7,9 @@
 # This file is a part of the Armbian Build Framework
 # https://github.com/armbian/build/
 
-function artifact_rootfs_config_dump() {
-	artifact_input_variables[ARCH]="${ARCH}"
-	artifact_input_variables[RELEASE]="${RELEASE}"
-	artifact_input_variables[SELECTED_CONFIGURATION]="${SELECTED_CONFIGURATION}" # should be represented below anyway
-	artifact_input_variables[BUILD_MINIMAL]="${BUILD_MINIMAL}"
-	artifact_input_variables[DESKTOP_ENVIRONMENT]="${DESKTOP_ENVIRONMENT:-"no_DESKTOP_ENVIRONMENT_set"}"
-	artifact_input_variables[DESKTOP_TIER]="${DESKTOP_TIER:-"no_DESKTOP_TIER_set"}"
-
+# Sets CONFIGNG_DESKTOPS_HASH once per build: the latest commit touching configng's
+# desktop definitions. The image build calls it too, not only the config dump.
+function artifact_rootfs_configng_desktops_hash() {
 	# Track the latest commit touching configng's desktop definitions.
 	# Any change to YAML, parser, or module code in tools/modules/desktops/
 	# invalidates the desktop rootfs cache — the package list, browser
@@ -23,36 +18,50 @@ function artifact_rootfs_config_dump() {
 	# only invoked at build time for desktop installs
 	# (`module_desktops install mode=build`); for CLI builds the .deb
 	# is just installed and its contents don't affect the rootfs.
-	if [[ "${BUILD_DESKTOP}" == "yes" ]]; then
-		declare configng_desktops_hash="undetermined"
-		local configng_dir="${SRC}/cache/sources/armbian-configng"
-		if [[ -d "${configng_dir}/.git" ]]; then
-			# Best-effort knob for cache-invalidation, not a build blocker - if
-			# git can't read this clone (torn checkout, stale files, broken HEAD,
-			# permissions) we warn and fall through to "unknown" rather than
-			# aborting an hour-long build. create-cache.sh skips the fingerprint
-			# fold on "unknown" / "undetermined", so the image still builds, it
-			# just doesn't get the configng-aware cache bust.
-			#
-			# Two subtleties, both load-bearing under compile.sh's `set -e`:
-			#   (1) `if cmd; then` — NOT a bare `var=$(cmd)`, which under errexit
-			#       aborts the build on git failure before the fallback runs.
-			#   (2) stderr to a file, never merged into the SHA — `git log` can
-			#       exit 0 yet still print hint:/advice:/fsmonitor lines that would
-			#       pollute the cache key (create-cache.sh folds in the first 8
-			#       chars). The warn surfaces git's message from the file.
-			declare git_out git_rc git_err
-			git_err="$(mktemp 2> /dev/null)" || git_err=/dev/null
-			if git_out="$(git -C "${configng_dir}" log -1 --format=%H -- tools/modules/desktops/ 2> "${git_err}")"; then
-				configng_desktops_hash="${git_out}"
-			else
-				git_rc=$?
-				display_alert "configng_desktops hash: git log failed (rc=${git_rc}) in ${configng_dir}" "$(< "${git_err}" 2> /dev/null)" "warn"
-				configng_desktops_hash="unknown"
-			fi
-			[[ "${git_err}" != /dev/null ]] && rm -f "${git_err}"
+	[[ -n "${CONFIGNG_DESKTOPS_HASH:-}" ]] && return 0
+	declare -g CONFIGNG_DESKTOPS_HASH="undetermined"
+	declare configng_desktops_hash="undetermined"
+	local configng_dir="${SRC}/cache/sources/armbian-configng"
+	if [[ -d "${configng_dir}/.git" ]]; then
+		# Best-effort knob for cache-invalidation, not a build blocker - if
+		# git can't read this clone (torn checkout, stale files, broken HEAD,
+		# permissions) we warn and fall through to "unknown" rather than
+		# aborting an hour-long build. create-cache.sh skips the fingerprint
+		# fold on "unknown" / "undetermined", so the image still builds, it
+		# just doesn't get the configng-aware cache bust.
+		#
+		# Two subtleties, both load-bearing under compile.sh's `set -e`:
+		#   (1) `if cmd; then` — NOT a bare `var=$(cmd)`, which under errexit
+		#       aborts the build on git failure before the fallback runs.
+		#   (2) stderr to a file, never merged into the SHA — `git log` can
+		#       exit 0 yet still print hint:/advice:/fsmonitor lines that would
+		#       pollute the cache key (create-cache.sh folds in the first 8
+		#       chars). The warn surfaces git's message from the file.
+		declare git_out git_rc git_err
+		git_err="$(mktemp 2> /dev/null)" || git_err=/dev/null
+		if git_out="$(git -C "${configng_dir}" log -1 --format=%H -- tools/modules/desktops/ 2> "${git_err}")"; then
+			configng_desktops_hash="${git_out}"
+		else
+			git_rc=$?
+			display_alert "configng_desktops hash: git log failed (rc=${git_rc}) in ${configng_dir}" "$(< "${git_err}" 2> /dev/null)" "warn"
+			configng_desktops_hash="unknown"
 		fi
-		artifact_input_variables[CONFIGNG_DESKTOPS_HASH]="${configng_desktops_hash}"
+		[[ "${git_err}" != /dev/null ]] && rm -f "${git_err}"
+	fi
+	CONFIGNG_DESKTOPS_HASH="${configng_desktops_hash}"
+}
+
+function artifact_rootfs_config_dump() {
+	artifact_input_variables[ARCH]="${ARCH}"
+	artifact_input_variables[RELEASE]="${RELEASE}"
+	artifact_input_variables[SELECTED_CONFIGURATION]="${SELECTED_CONFIGURATION}" # should be represented below anyway
+	artifact_input_variables[BUILD_MINIMAL]="${BUILD_MINIMAL}"
+	artifact_input_variables[DESKTOP_ENVIRONMENT]="${DESKTOP_ENVIRONMENT:-"no_DESKTOP_ENVIRONMENT_set"}"
+	artifact_input_variables[DESKTOP_TIER]="${DESKTOP_TIER:-"no_DESKTOP_TIER_set"}"
+
+	if [[ "${BUILD_DESKTOP}" == "yes" ]]; then
+		artifact_rootfs_configng_desktops_hash
+		artifact_input_variables[CONFIGNG_DESKTOPS_HASH]="${CONFIGNG_DESKTOPS_HASH}"
 	fi
 
 	# Hash of the packages added/removed by extensions
@@ -69,6 +78,7 @@ function artifact_rootfs_prepare_version() {
 
 	declare -g rootfs_cache_id="none_yet"
 
+	[[ "${BUILD_DESKTOP}" == "yes" ]] && artifact_rootfs_configng_desktops_hash
 	calculate_rootfs_cache_id # sets rootfs_cache_id
 
 	display_alert "rootfs version" "packages_hash: '${packages_hash:-}' cache_type: '${cache_type:-}' rootfs_cache_id: '${rootfs_cache_id}'" "info"
@@ -84,7 +94,7 @@ function artifact_rootfs_prepare_version() {
 	if [[ "${DESKTOP_ENVIRONMENT}" != "" ]]; then
 		reasons+=("desktop_environment \"${DESKTOP_ENVIRONMENT}\"")
 		reasons+=("desktop_tier \"${DESKTOP_TIER}\"")
-		reasons+=("configng_desktops \"${artifact_input_variables[CONFIGNG_DESKTOPS_HASH]:-none}\"")
+		reasons+=("configng_desktops \"${CONFIGNG_DESKTOPS_HASH:-none}\"")
 	fi
 
 	# we use YYYYMM to make a new rootfs cache version per-month, even if nothing else changes.

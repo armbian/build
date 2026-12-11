@@ -14,7 +14,7 @@ function post_install_kernel_debs__install_s9082c_dkms_package() {
 
 	[[ "${INSTALL_HEADERS}" != "yes" ]] || [[ "${KERNEL_HAS_WORKING_HEADERS}" != "yes" ]] || [[ "${KERNELSOURCE}" == "none" ]] && return 0
 
-	local s9082c_ver="1.0.1"
+	local s9082c_ver="1.1.1"
 	local s9082c_url="https://github.com/armbian/s9082c-linux-driver/archive/refs/tags/v${s9082c_ver}.tar.gz"
 	if [[ "${GITHUB_MIRROR}" == "ghproxy" ]]; then
 		local ghproxy_header="https://ghfast.top/"

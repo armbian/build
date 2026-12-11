@@ -63,14 +63,18 @@ function custom_kernel_config__enable_rtl88x2cs_driver() {
 	opts_m+=("CONFIG_RTL8822CS")
 }
 
-# ODROID-HC4, Khadas VIM3 and VIM3L, Banana Pi M2S and CM4IO enable PCIe in their
-# device tree. Without the port services their root port has no driver: nothing
-# moves it to D3hot for suspend, and AER stays unserviced.
-function custom_kernel_config__meson64_pcie_port_services() {
+# Drivers that boards of the family need for what their device trees describe.
+function custom_kernel_config__meson64_board_drivers() {
+	# ODROID-HC4, Khadas VIM3 and VIM3L, Banana Pi M2S and CM4IO enable PCIe in their
+	# device tree. Without the port services their root port has no driver: nothing
+	# moves it to D3hot for suspend, and AER stays unserviced.
 	opts_y+=(
 		CONFIG_PCIEPORTBUS
 		CONFIG_PCIEAER
 	)
+	# ODROID-N2, N2+, C2 and C4 give their USB hub a reset GPIO and a supply.
+	# Only onboard_usb_dev drives them.
+	opts_y+=(CONFIG_USB_ONBOARD_DEV)
 }
 
 # this helper function includes postprocess for s400 and its variants.

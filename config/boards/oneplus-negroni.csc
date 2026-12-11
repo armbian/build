@@ -2,6 +2,7 @@
 # Generate a boot v4 image and an ext4 rootfs image for the stock Qcom ABL
 declare -g BOARD_NAME="Negroni"
 declare -g BOARD_VENDOR="oneplus"
+declare -g BOARD_MAINTAINER=""
 declare -g BOARDFAMILY="sm8450-negroni"
 declare -g INTRODUCED="2022"
 declare -g KERNEL_TARGET="edge"

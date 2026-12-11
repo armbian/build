@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:32:54 +0000
+Subject: drm/panthor: keep the noirq system sleep to Sky1
+
+The Sky1 bring-up replaced DEFINE_RUNTIME_DEV_PM_OPS() with noirq
+system-sleep callbacks for every panthor GPU. In the noirq phase the
+device interrupts are off. Suspending a GPU that is still busy waits for
+firmware and job interrupts that cannot arrive there.
+
+Only Sky1 needs the noirq phase, to redo its reset and Q-channel setup
+after its power domain comes back. Run the noirq callbacks on Sky1 only,
+and give every other GPU pm_runtime_force_suspend() and
+pm_runtime_force_resume() in the normal phase again, as before the
+bring-up. Sky1 keeps exactly the sequence it has now.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ drivers/gpu/drm/panthor/panthor_device.c | 35 ++++++++++
+ drivers/gpu/drm/panthor/panthor_device.h |  2 +
+ drivers/gpu/drm/panthor/panthor_drv.c    | 11 +--
+ 3 files changed, 43 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/gpu/drm/panthor/panthor_device.c b/drivers/gpu/drm/panthor/panthor_device.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/panthor/panthor_device.c
++++ b/drivers/gpu/drm/panthor/panthor_device.c
+@@ -672,8 +672,40 @@ int panthor_device_suspend(struct device *dev)
+ 	return 0;
+ }
+ 
++/*
++ * System sleep. Sky1 loses the GPU reset and Q-channel state with its power
++ * domain, so it suspends and resumes in the noirq phase and redoes that part
++ * of the power-on sequence there. Every other GPU keeps the plain
++ * pm_runtime_force_{suspend,resume}() in the normal phase, where its
++ * interrupts still work.
++ */
++int panthor_device_pm_suspend(struct device *dev)
++{
++	struct panthor_device *ptdev = dev_get_drvdata(dev);
++
++	if (panthor_is_sky1(ptdev))
++		return 0;
++
++	return pm_runtime_force_suspend(dev);
++}
++
++int panthor_device_pm_resume(struct device *dev)
++{
++	struct panthor_device *ptdev = dev_get_drvdata(dev);
++
++	if (panthor_is_sky1(ptdev))
++		return 0;
++
++	return pm_runtime_force_resume(dev);
++}
++
+ int panthor_device_suspend_noirq(struct device *dev)
+ {
++	struct panthor_device *ptdev = dev_get_drvdata(dev);
++
++	if (!panthor_is_sky1(ptdev))
++		return 0;
++
+ 	return pm_runtime_force_suspend(dev);
+ }
+ 
+@@ -682,6 +714,9 @@ int panthor_device_resume_noirq(struct device *dev)
+ 	struct panthor_device *ptdev = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	if (!panthor_is_sky1(ptdev))
++		return 0;
++
+ 	if (panthor_device_is_initialized(ptdev)) {
+ 		ret = sky1_hw_power_on(ptdev);
+ 		if (ret)
+diff --git a/drivers/gpu/drm/panthor/panthor_device.h b/drivers/gpu/drm/panthor/panthor_device.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/panthor/panthor_device.h
++++ b/drivers/gpu/drm/panthor/panthor_device.h
+@@ -404,6 +404,8 @@ struct panthor_file {
+ 
+ int panthor_device_init(struct panthor_device *ptdev);
+ void panthor_device_unplug(struct panthor_device *ptdev);
++int panthor_device_pm_suspend(struct device *dev);
++int panthor_device_pm_resume(struct device *dev);
+ int panthor_device_suspend_noirq(struct device *dev);
+ int panthor_device_resume_noirq(struct device *dev);
+ 
+diff --git a/drivers/gpu/drm/panthor/panthor_drv.c b/drivers/gpu/drm/panthor/panthor_drv.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/panthor/panthor_drv.c
++++ b/drivers/gpu/drm/panthor/panthor_drv.c
+@@ -1899,13 +1899,14 @@ MODULE_DEVICE_TABLE(acpi, panthor_acpi_match);
+ #endif
+ 
+ /*
+- * System sleep: noirq runs pm_runtime_force_{suspend,resume} (see
+- * panthor_device_{suspend,resume}_noirq). Sky1 reset/qchannel is done in
+- * resume_noirq before clocks are re-enabled via runtime resume.
++ * System sleep: Sky1 runs pm_runtime_force_{suspend,resume}() in the noirq
++ * phase and redoes its reset and Q-channel setup there; every other GPU
++ * runs them in the normal phase, as DEFINE_RUNTIME_DEV_PM_OPS() did.
+  */
+ static const struct dev_pm_ops panthor_pm_ops = {
+-	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(panthor_device_suspend_noirq,
+-				      panthor_device_resume_noirq)
++	SYSTEM_SLEEP_PM_OPS(panthor_device_pm_suspend, panthor_device_pm_resume)
++	NOIRQ_SYSTEM_SLEEP_PM_OPS(panthor_device_suspend_noirq,
++				  panthor_device_resume_noirq)
+ 	RUNTIME_PM_OPS(panthor_device_suspend, panthor_device_resume, NULL)
+ };
+ 
+-- 
+Armbian
+

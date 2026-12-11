@@ -29,7 +29,7 @@
 # Source repos and refs (pinned to match Yocto)
 # For local testing: set ASK_REPO="file:///path/to/ASK" — the Docker mount hook below handles it
 declare -g ASK_REPO="https://github.com/we-are-mono/ASK.git"
-declare -g ASK_BRANCH="commit:27eed72e926bf54b41cb055c51a0487630f797f9" # mono-1.6.1 (peeled commit)
+declare -g ASK_BRANCH="commit:ff512e35bd66f7c9c8d5ea000f8f463e60b02d73" # mono-1.7.2 (peeled commit)
 
 # NXP DPAA/FMan/QBMan SDK source. Mainline does not carry these drivers, so the
 # kernel base (kernel.org stable, set in the ls1046a family config) is overlaid with

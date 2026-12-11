@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# @description Installs the NVIDIA proprietary driver and builds its kernel module via DKMS, blacklisting `nouveau`. Auto-detects the highest `nvidia-dkms-<N>` in the chroot's apt index (or uses `NVIDIA_DRIVER_VERSION`/Debian `nvidia-kernel-dkms`), forces `INSTALL_HEADERS=yes`, and ships an `armbian-nvidia-autodetect` service: on GPU-less hosts it blacklists the driver at boot and removes it at the next shutdown. Skipped on minimal images and on kernels without a working headers package.
+# @description Installs the NVIDIA proprietary driver and builds its kernel module via DKMS, blacklisting `nouveau`. Auto-detects the highest `nvidia-dkms-<N>` in the chroot's apt index (or uses `NVIDIA_DRIVER_VERSION`/Debian `nvidia-kernel-dkms`), forces `INSTALL_HEADERS=yes`, and ships an `armbian-nvidia-autodetect` service: on GPU-less hosts it blacklists the driver at boot and removes it at the next shutdown. Keeps the driver out of the initramfs. Skipped on minimal images and on kernels without a working headers package.
 
 function extension_finish_config__build_nvidia_kernel_module() {
 	# Deny on minimal CLI images
@@ -51,6 +51,29 @@ function post_repo_customize_image__build_nvidia_kernel_module() {
 		blacklist nvidia_uvm
 	EOF
 
+	# Keep the driver out of the initramfs: about 130 MB with its firmware.
+	# The driver loads from the root file system, before the display manager.
+	# The hook of nvidia-kernel-common adds it also when it is blacklisted.
+	mkdir -p "${SDCARD}/etc/initramfs-tools/hooks"
+	cat <<- 'EOF' > "${SDCARD}/etc/initramfs-tools/hooks/zz-armbian-no-nvidia"
+		#!/bin/sh
+		# Installed by build/extensions/nvidia.sh: no NVIDIA driver in the initramfs.
+		PREREQ="framebuffer-nvidia"
+		prereqs() { echo "$PREREQ"; }
+		case "$1" in
+		prereqs)
+			prereqs
+			exit 0
+			;;
+		esac
+		# New initramfs-tools: hooks queue the modules. mkinitramfs copies them after the hooks.
+		[ -f "${__MODULES_TO_ADD:-}" ] && sed -i '/^nvidia/d' "${__MODULES_TO_ADD}"
+		# Old initramfs-tools: hooks copy the modules at once.
+		find "${DESTDIR}" -path '*/updates/dkms/nvidia*' -name '*.ko*' -delete
+		rm -rf "${DESTDIR}/usr/lib/firmware/nvidia" "${DESTDIR}/lib/firmware/nvidia"
+	EOF
+	chmod 0755 "${SDCARD}/etc/initramfs-tools/hooks/zz-armbian-no-nvidia"
+
 	# Resolve which nvidia-dkms / nvidia-driver package(s) to install.
 	# Four cases:
 	#   1. Operator pinned NVIDIA_DRIVER_VERSION (env/config) → trust it.
@@ -91,7 +114,7 @@ function post_repo_customize_image__build_nvidia_kernel_module() {
 			| grep -E '^nvidia-dkms-[0-9]+\$' \
 			| sed 's/nvidia-dkms-//' \
 			| sort -nr | head -1 || true")
-		if chroot_sdcard "apt-cache pkgnames nvidia-open 2>/dev/null | grep -qx nvidia-open"; then
+		if chroot_sdcard "apt-cache pkgnames nvidia-open 2>/dev/null | grep -x nvidia-open >/dev/null"; then
 			# One package pulls the driver and the open kernel module.
 			# Turing and newer only. Older GPUs are not supported: the user
 			# installs a legacy driver (board-instructions/uefi-x86.md).
@@ -102,7 +125,7 @@ function post_repo_customize_image__build_nvidia_kernel_module() {
 			nvidia_dkms_pkg="nvidia-dkms-${NVIDIA_DRIVER_VERSION}"
 			nvidia_driver_pkg="nvidia-driver-${NVIDIA_DRIVER_VERSION}"
 			display_alert "Auto-detected nvidia-dkms for ${DISTRIBUTION}/${RELEASE}" "${NVIDIA_DRIVER_VERSION}" "info"
-		elif chroot_sdcard "apt-cache pkgnames nvidia-kernel-dkms 2>/dev/null | grep -qx nvidia-kernel-dkms"; then
+		elif chroot_sdcard "apt-cache pkgnames nvidia-kernel-dkms 2>/dev/null | grep -x nvidia-kernel-dkms >/dev/null"; then
 			# Debian (non-free): one driver branch per release, no numbered packages.
 			nvidia_dkms_pkg="nvidia-kernel-dkms"
 			nvidia_driver_pkg="nvidia-driver"
@@ -153,8 +176,8 @@ function post_family_tweaks__build_nvidia_kernel_module_autodetect() {
 
 # -----------------------------------------------------------------------------
 # Runtime: the driver is installed by default. On a host without NVIDIA
-# hardware, the boot only blacklists the modules. The package removal takes
-# about a minute, so it runs at the next shutdown or reboot, not at boot.
+# hardware, the boot only blacklists the modules. The DKMS removal runs after
+# the display manager starts. The package removal runs at the next shutdown.
 # A live system (boot=live) keeps the packages: the removal frees nothing there.
 # -----------------------------------------------------------------------------
 function install_armbian_nvidia_autodetect_helper() {
@@ -166,8 +189,8 @@ function install_armbian_nvidia_autodetect_helper() {
 		#!/bin/sh
 		# armbian-nvidia-autodetect: installed by build/extensions/nvidia.sh.
 		# start: NVIDIA GPU (PCI vendor 10de) present: enable the driver.
-		#        Else blacklist the driver, remove it from DKMS and mark its
-		#        packages for removal.
+		#        Else blacklist the driver and mark its packages for removal.
+		# dkms:  after the display manager, remove the driver from DKMS.
 		# stop:  at shutdown, remove the marked packages.
 
 		BLACKLIST=/etc/modprobe.d/armbian-nvidia-disabled.conf
@@ -189,12 +212,32 @@ function install_armbian_nvidia_autodetect_helper() {
 
 		# Driver packages with files on the system, also partly removed ones:
 		# NVIDIA repository, Ubuntu numbered and Debian names.
+		# Autoremove keeps the OpenCL ICD and its dependencies: ocl-icd-libopencl1 suggests it.
 		installed() {
 			dpkg-query -W -f='${db:Status-Abbrev} ${binary:Package}\n' \
 				'nvidia-dkms-*' 'nvidia-driver-*' nvidia-driver nvidia-kernel-dkms \
 				nvidia-open-kernel-dkms nvidia-open nvidia-kernel-open-dkms \
-				nvidia-settings nvidia-common 2> /dev/null |
+				nvidia-settings nvidia-common 'libnvidia-compute*' nvidia-persistenced \
+				nvidia-opencl-icd 2> /dev/null |
 				awk 'substr($1, 2, 1) != "n" {print $2}' | tr '\n' ' '
+		}
+
+		# Packages that apt purges with the driver packages: their unused dependencies too.
+		# -y: apt rejects a plan that removes a held package. "failed": no plan.
+		plan() {
+			# shellcheck disable=SC2086 # word splitting is intended
+			sim=$(LC_ALL=C apt-get -s -y autoremove --purge $1 2> /dev/null) || { echo failed; return; }
+			printf '%s\n' "$sim" | awk '$1 == "Purg" {print $2}'
+		}
+
+		# Packages of the user in the purge list $1 that the request $2 does not name.
+		protected() {
+			apt-mark showmanual 2> /dev/null | awk -v list="$1" -v pkgs="$2" '
+				BEGIN {
+					n = split(pkgs, p, " "); for (i = 1; i <= n; i++) { sub(/:.*/, "", p[i]); req[p[i]] = 1 }
+					n = split(list, l, "\n"); for (i = 1; i <= n; i++) { sub(/:.*/, "", l[i]); purge[l[i]] = 1 }
+				}
+				{ sub(/:.*/, "", $1); if (($1 in purge) && !($1 in req)) print $1 }' | tr '\n' ' '
 		}
 
 		case "${1:-start}" in
@@ -226,14 +269,19 @@ function install_armbian_nvidia_autodetect_helper() {
 				if [ -n "$(installed)" ]; then
 					mkdir -p "${MARK%/*}"
 					: > "$MARK"
-					# Kernel upgrades before the shutdown then do not rebuild the driver.
-					for src in /var/lib/dkms/nvidia*/*/source; do
-						[ -e "$src" ] || continue
-						ver=${src%/source}
-						mod=${ver%/*}
-						dkms remove "${mod##*/}/${ver##*/}" --all > /dev/null 2>&1 || true
-					done
+					systemctl --no-block start armbian-nvidia-dkms.service 2> /dev/null || true
 				fi
+				;;
+			dkms)
+				# Kernel upgrades before the shutdown then do not rebuild the driver.
+				# A separate unit runs this after the desktop starts: it takes seconds.
+				[ -f "$MARK" ] || exit 0
+				for src in /var/lib/dkms/nvidia*/*/source; do
+					[ -e "$src" ] || continue
+					ver=${src%/source}
+					mod=${ver%/*}
+					dkms remove "${mod##*/}/${ver##*/}" --all > /dev/null 2>&1 || true
+				done
 				;;
 			stop)
 				[ -f "$MARK" ] || exit 0
@@ -242,12 +290,44 @@ function install_armbian_nvidia_autodetect_helper() {
 				splash display-message "Removing NVIDIA drivers, please wait ..."
 				# A power cut during an earlier removal leaves dpkg interrupted.
 				dpkg --configure -a > /dev/null 2>&1 || true
+				# Apt gives the packages and their unused dependencies. Apt rebuilds
+				# the initramfs after each phase, so use one dpkg run.
+				# No triggers: the initramfs has no NVIDIA driver (see the hook).
+				# The rebuild waits for the next package job.
 				# The purge can be done already: autoremove then cleans up.
+				list=$(plan "$pkgs")
+				# Apt also purges packages of the user that need a driver library, for
+				# example nvidia-cuda-dev. Then keep the libraries and these packages.
+				user=$(protected "$list" "$pkgs")
+				if [ "$list" != failed ] && [ -n "$user" ]; then
+					log "keeping the NVIDIA libraries for ${user% }"
+					# shellcheck disable=SC2086 # word splitting is intended
+					pkgs=$(printf '%s\n' $pkgs | grep -v '^libnvidia-compute' | tr '\n' ' ')
+					list=$(plan "$pkgs")
+					# Another provider can still take a package of the user with it
+					# (nvidia-opencl-icd for python3-pyopencl). Then keep all packages:
+					# the next shutdown checks again.
+					user=$(protected "$list" "$pkgs")
+					if [ "$list" != failed ] && [ -n "$user" ]; then
+						log "keeping the NVIDIA packages for ${user% }"
+						list=kept
+					fi
+				fi
 				# shellcheck disable=SC2086 # word splitting is intended
-				if { [ -z "$pkgs" ] || DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o DPkg::Lock::Timeout=60 purge $pkgs > /dev/null 2>&1; } &&
-					DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o DPkg::Lock::Timeout=60 autoremove --purge > /dev/null 2>&1; then
-					rm -f "$MARK"
-					log "removed"
+				if [ "$list" = kept ]; then
+					:
+				elif [ "$list" != failed ] && { [ -z "$list" ] ||
+					DEBIAN_FRONTEND=noninteractive dpkg --purge --no-triggers $list > /dev/null 2>&1; }; then
+					# Run the other triggers now (ldconfig, icon cache): they are fast.
+					pending=$(dpkg-query -W -f '${Package} ${db:Status-Status}\n' |
+						awk '$2 == "triggers-pending" && $1 != "initramfs-tools" {print $1}')
+					# shellcheck disable=SC2086 # word splitting is intended
+					if [ -z "$pending" ] || dpkg --triggers-only $pending > /dev/null 2>&1; then
+						rm -f "$MARK"
+						log "removed"
+					else
+						log "triggers failed; they run again at the next shutdown"
+					fi
 				else
 					log "removal failed; it runs again at the next shutdown"
 				fi
@@ -277,6 +357,20 @@ function install_armbian_nvidia_autodetect_helper() {
 		[Install]
 		WantedBy=multi-user.target
 	AUTODETECT_SERVICE
+
+	# Started by "armbian-nvidia-autodetect start". Not enabled.
+	cat <<- 'DKMS_SERVICE' > "${SDCARD}/etc/systemd/system/armbian-nvidia-dkms.service"
+		[Unit]
+		Description=Remove the unused NVIDIA driver from DKMS
+		Documentation=https://github.com/armbian/build/blob/main/extensions/nvidia.sh
+		After=armbian-nvidia-autodetect.service display-manager.service
+
+		[Service]
+		Type=oneshot
+		ExecStart=/usr/lib/armbian/armbian-nvidia-autodetect dkms
+		Nice=10
+		IOSchedulingClass=idle
+	DKMS_SERVICE
 
 	chroot_sdcard "systemctl enable armbian-nvidia-autodetect.service" ||
 		display_alert "Could not enable armbian-nvidia-autodetect.service in chroot" "${EXTENSION}" "warn"

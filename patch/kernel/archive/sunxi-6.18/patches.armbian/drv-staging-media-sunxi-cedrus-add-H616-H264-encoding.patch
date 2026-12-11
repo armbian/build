@@ -1,0 +1,3157 @@
+From 92dbbe843f3770db654a4930f886025db4cbf055 Mon Sep 17 00:00:00 2001
+From: Klebiano <klebiano@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 22:54:23 -0300
+Subject: [PATCH] drv:staging:media:sunxi:cedrus: add H616/H618 H.264 hardware
+ encoder
+
+Add stateful V4L2 M2M H.264 encoding (NV12 -> H264) directly on top of
+mainline sunxi-cedrus while leaving all existing stateless decoders,
+AFBC H.265 support, and sun55i-a523 support untouched:
+
+- Add cedrus_enc.h and cedrus_enc_h264.c implementing the stateful
+  V4L2 M2M H.264 encoder (/dev/video1) based on Bootlin's
+  cedrus/h264-encoding work with silicon-verified H616/H618 fixes
+- Share dev->m2m_dev so encoder and decoder hardware jobs serialize
+  cleanly on the single Video Engine
+- Add sun50i_h616_cedrus_variant (enc_addr_shift=8, enc_size_8px=true)
+  and enable CEDRUS_CAPABILITY_H264_ENC on H616/H618 and V3s
+- Cap DMA mask to 32-bit when H.264 encoding is supported (4 GiB boards)
+
+Ref: https://github.com/armbian/build/issues/11634
+Ref: https://github.com/Klebiano/sunxi-cedrus-h616-enc
+
+Signed-off-by: Klebiano <klebiano@users.noreply.github.com>
+---
+ drivers/staging/media/sunxi/cedrus/Makefile   |    2 +-
+ drivers/staging/media/sunxi/cedrus/cedrus.c   |   28 +-
+ drivers/staging/media/sunxi/cedrus/cedrus.h   |   19 +
+ .../staging/media/sunxi/cedrus/cedrus_dec.c   |    6 +
+ .../staging/media/sunxi/cedrus/cedrus_enc.h   |  166 ++
+ .../media/sunxi/cedrus/cedrus_enc_h264.c      | 2454 +++++++++++++++++
+ .../staging/media/sunxi/cedrus/cedrus_hw.c    |   14 +
+ .../staging/media/sunxi/cedrus/cedrus_regs.h  |  222 ++
+ 8 files changed, 2908 insertions(+), 3 deletions(-)
+ create mode 100644 drivers/staging/media/sunxi/cedrus/cedrus_enc.h
+ create mode 100644 drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+
+diff --git a/drivers/staging/media/sunxi/cedrus/Makefile b/drivers/staging/media/sunxi/cedrus/Makefile
+index a647b36..619cad9 100644
+--- a/drivers/staging/media/sunxi/cedrus/Makefile
++++ b/drivers/staging/media/sunxi/cedrus/Makefile
+@@ -3,4 +3,4 @@ obj-$(CONFIG_VIDEO_SUNXI_CEDRUS) += sunxi-cedrus.o
+ 
+ sunxi-cedrus-y = cedrus.o cedrus_video.o cedrus_hw.o cedrus_dec.o \
+ 		 cedrus_mpeg2.o cedrus_h264.o cedrus_h265.o \
+-		 cedrus_vp8.o
++		 cedrus_vp8.o cedrus_enc_h264.o
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.c b/drivers/staging/media/sunxi/cedrus/cedrus.c
+index e07225b..e454814 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.c
+@@ -26,6 +26,7 @@
+ #include "cedrus.h"
+ #include "cedrus_video.h"
+ #include "cedrus_dec.h"
++#include "cedrus_enc.h"
+ #include "cedrus_hw.h"
+ 
+ static int cedrus_try_ctrl(struct v4l2_ctrl *ctrl)
+@@ -527,6 +528,13 @@ static int cedrus_probe(struct platform_device *pdev)
+ 		goto err_m2m_mc;
+ 	}
+ 
++	ret = cedrus_enc_register(dev);
++	if (ret)
++		goto err_media_unreg;
++
+ 	return 0;
+ 
++err_media_unreg:
++	media_device_unregister(&dev->mdev);
++
+ err_m2m_mc:
+@@ -552,6 +561,7 @@ static void cedrus_remove(struct platform_device *pdev)
+ 		media_device_cleanup(&dev->mdev);
+ 	}
+ 
++	cedrus_enc_unregister(dev);
+ 	v4l2_m2m_release(dev->m2m_dev);
+ 	video_unregister_device(&dev->vfd);
+ 	v4l2_device_unregister(&dev->v4l2_dev);
+@@ -599,7 +609,8 @@ static const struct cedrus_variant sun8i_h3_cedrus_variant = {
+ 
+ static const struct cedrus_variant sun8i_v3s_cedrus_variant = {
+ 	.capabilities	= CEDRUS_CAPABILITY_UNTILED |
+-			  CEDRUS_CAPABILITY_H264_DEC,
++			  CEDRUS_CAPABILITY_H264_DEC |
++			  CEDRUS_CAPABILITY_H264_ENC,
+ 	.mod_rate	= 297000000,
+ };
+ 
+@@ -654,6 +665,19 @@ static const struct cedrus_variant sun50i_h6_cedrus_variant = {
+  * Start minimal: 8-bit H264/H265/MPEG2 only. VP8 and 10-bit HEVC not
+  * yet validated on this SoC.
+  */
++static const struct cedrus_variant sun50i_h616_cedrus_variant = {
++	.capabilities	= CEDRUS_CAPABILITY_UNTILED |
++			  CEDRUS_CAPABILITY_MPEG2_DEC |
++			  CEDRUS_CAPABILITY_H264_DEC |
++			  CEDRUS_CAPABILITY_H265_DEC |
++			  CEDRUS_CAPABILITY_H265_10_DEC |
++			  CEDRUS_CAPABILITY_VP8_DEC |
++			  CEDRUS_CAPABILITY_H264_ENC,
++	.mod_rate	= 600000000,
++	.enc_addr_shift	= 8,
++	.enc_size_8px	= true,
++};
++
+ static const struct cedrus_variant sun55i_a523_cedrus_variant = {
+ 	.capabilities	= CEDRUS_CAPABILITY_UNTILED |
+ 			  CEDRUS_CAPABILITY_MPEG2_DEC |
+@@ -714,7 +738,7 @@ static const struct of_device_id cedrus_dt_match[] = {
+ 	},
+ 	{
+ 		.compatible = "allwinner,sun50i-h616-video-engine",
+-		.data = &sun50i_h6_cedrus_variant,
++		.data = &sun50i_h616_cedrus_variant,
+ 	},
+ 	{ /* sentinel */ }
+ };
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.h b/drivers/staging/media/sunxi/cedrus/cedrus.h
+index d2e0384..7b5afd9 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
+@@ -34,6 +34,7 @@
+ #define CEDRUS_CAPABILITY_MPEG2_DEC	BIT(3)
+ #define CEDRUS_CAPABILITY_VP8_DEC	BIT(4)
+ #define CEDRUS_CAPABILITY_H265_10_DEC	BIT(5)
++#define CEDRUS_CAPABILITY_H264_ENC	BIT(6)
+ 
+ enum cedrus_irq_status {
+ 	CEDRUS_IRQ_NONE,
+@@ -50,6 +51,8 @@ enum cedrus_h264_pic_type {
+ struct cedrus_control {
+ 	struct v4l2_ctrl_config cfg;
+ 	unsigned int		capabilities;
++	u8			enc_addr_shift;
++	bool			enc_size_8px;
+ };
+ 
+ struct cedrus_h264_run {
+@@ -109,6 +112,7 @@ struct cedrus_buffer {
+ 			dma_addr_t	mv_col_buf_dma;
+ 			ssize_t		mv_col_buf_size;
+ 		} h265;
++		void			*enc;
+ 	} codec;
+ };
+ 
+@@ -119,6 +123,8 @@ struct cedrus_ctx {
+ 	struct v4l2_pix_format		src_fmt;
+ 	struct v4l2_pix_format		dst_fmt;
+ 	struct cedrus_dec_ops		*current_codec;
++	bool				is_encoder;
++	struct cedrus_enc_ctx		*enc;
+ 	unsigned int			bit_depth;
+ 
+ 	struct v4l2_ctrl_handler	hdl;
+@@ -182,11 +188,14 @@ struct cedrus_variant {
+ 	 * those, which would otherwise fail with -ENOENT (no allwinner,sram).
+ 	 */
+ 	bool		quirk_no_sram;
++	u8		enc_addr_shift;
++	bool		enc_size_8px;
+ };
+ 
+ struct cedrus_dev {
+ 	struct v4l2_device	v4l2_dev;
+ 	struct video_device	vfd;
++	struct video_device	enc_vfd;
+ 	struct media_device	mdev;
+ 	struct media_pad	pad[2];
+ 	struct platform_device	*pdev;
+@@ -205,6 +214,8 @@ struct cedrus_dev {
+ 	struct reset_control	*rstc;
+ 
+ 	unsigned int		capabilities;
++	u8			enc_addr_shift;
++	bool			enc_size_8px;
+ 
+ 	struct delayed_work	watchdog_work;
+ };
+@@ -224,6 +235,14 @@ static inline u32 cedrus_read(struct cedrus_dev *dev, u32 reg)
+ 	return readl(dev->base + reg);
+ }
+ 
++static inline int cedrus_poll(struct cedrus_dev *dev, u32 reg, u32 bits)
++{
++	u32 value;
++
++	return readl_poll_timeout_atomic(dev->base + reg, value,
++					 (value & bits) == bits, 10, 1000);
++}
++
+ static inline u32 cedrus_wait_for(struct cedrus_dev *dev, u32 reg, u32 flag)
+ {
+ 	u32 value;
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_dec.c b/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
+index fbbf9e6..0e7711b 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
+@@ -20,11 +20,17 @@
+ 
+ #include "cedrus.h"
+ #include "cedrus_dec.h"
++#include "cedrus_enc.h"
+ #include "cedrus_hw.h"
+ 
+ void cedrus_device_run(void *priv)
+ {
+ 	struct cedrus_ctx *ctx = priv;
++
++	if (ctx->is_encoder) {
++		cedrus_enc_device_run(ctx);
++		return;
++	}
+ 	struct cedrus_dev *dev = ctx->dev;
+ 	struct cedrus_run run = {};
+ 	struct media_request *src_req;
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc.h b/drivers/staging/media/sunxi/cedrus/cedrus_enc.h
+new file mode 100644
+index 0000000..5f83c66
+--- /dev/null
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc.h
+@@ -0,0 +1,168 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Cedrus Video Engine Driver
++ *
++ * Copyright 2023 Bootlin
++ * Author: Paul Kocialkowski <paul.kocialkowski@bootlin.com>
++ */
++
++#ifndef _CEDRUS_ENC_H_
++#define _CEDRUS_ENC_H_
++
++#include <media/v4l2-ctrls.h>
++
++#define CENDRUS_ENC_H264_NALU_TYPE_SLICE_NON_IDR	1
++#define CENDRUS_ENC_H264_NALU_TYPE_SLICE_IDR		5
++#define CENDRUS_ENC_H264_NALU_TYPE_SPS			7
++#define CENDRUS_ENC_H264_NALU_TYPE_PPS			8
++#define CENDRUS_ENC_H264_NALU_TYPE_AUD			9
++
++#define CEDRUS_ENC_H264_SLICE_TYPE_I		2
++#define CEDRUS_ENC_H264_SLICE_TYPE_B		1
++#define CEDRUS_ENC_H264_SLICE_TYPE_P		0
++
++#define CEDRUS_ENC_H264_CONSTRAINT_SET0_FLAG	BIT(7)
++#define CEDRUS_ENC_H264_CONSTRAINT_SET1_FLAG	BIT(6)
++#define CEDRUS_ENC_H264_CONSTRAINT_SET2_FLAG	BIT(5)
++#define CEDRUS_ENC_H264_CONSTRAINT_SET3_FLAG	BIT(4)
++#define CEDRUS_ENC_H264_CONSTRAINT_SET4_FLAG	BIT(3)
++#define CEDRUS_ENC_H264_CONSTRAINT_SET5_FLAG	BIT(2)
++
++enum cedrus_enc_h264_frame_type {
++	CEDRUS_ENC_H264_FRAME_TYPE_IDR,
++	CEDRUS_ENC_H264_FRAME_TYPE_I,
++	CEDRUS_ENC_H264_FRAME_TYPE_P,
++	CEDRUS_ENC_H264_FRAME_TYPE_B,
++};
++
++enum cedrus_enc_h264_step {
++	CEDRUS_ENC_H264_STEP_START,
++	CEDRUS_ENC_H264_STEP_SPS,
++	CEDRUS_ENC_H264_STEP_PPS,
++	CEDRUS_ENC_H264_STEP_SLICE,
++};
++
++struct cedrus_enc_h264_job {
++	unsigned int	nal_ref_idc;
++	unsigned int	frame_type;
++	unsigned int	frame_num;
++	unsigned int	pic_order_cnt_lsb;
++	unsigned int	qp;
++
++	unsigned int	seq_parameter_set_id;
++	unsigned int	pic_parameter_set_id;
++	unsigned int	idr_pic_id;
++
++	unsigned int	profile_idc;
++	unsigned int	level_idc;
++	unsigned int	constraint_set_flags;
++	unsigned int	entropy_coding_mode_flag;
++	unsigned int	chroma_qp_index_offset;
++	unsigned int	disable_deblocking_filter_idc;
++	int		slice_alpha_c0_offset_div2;
++	int		slice_beta_offset_div2;
++
++	unsigned int	cabac_init_idc;
++};
++
++struct cedrus_enc_h264_state {
++	unsigned int	step;
++
++	unsigned int	gop_index;
++	unsigned int	frame_num;
++	unsigned int	pic_order_cnt_lsb;
++
++	unsigned int	qp_init;
++};
++
++struct cedrus_enc_h264_context {
++	struct cedrus_enc_h264_state	state;
++
++	void				*mb_info;
++	dma_addr_t			mb_info_dma;
++	unsigned int			mb_info_size;
++
++	void				*mv_buf;
++	dma_addr_t			mv_buf_dma;
++	unsigned int			mv_buf_size;
++
++	void				*deblk;
++	dma_addr_t			deblk_dma;
++	unsigned int			deblk_size;
++
++	void				*aux_b9c;
++	dma_addr_t			aux_b9c_dma;
++	unsigned int			aux_b9c_size;
++
++	dma_addr_t			subpix_last_dma;
++
++	dma_addr_t			rec_last_dma;
++	unsigned int			rec_last_luma_size;
++
++	unsigned int			width_mbs;
++	unsigned int			height_mbs;
++
++	unsigned int			pic_order_cnt_type;
++	unsigned int			log2_max_pic_order_cnt_lsb;
++	unsigned int			log2_max_frame_num;
++
++	int				prepend_sps_pps_idr;
++	int				profile;
++	int				level;
++	int				vui_sar_enable;
++	int				vui_sar_idc;
++	int				vui_ext_sar_width;
++	int				vui_ext_sar_height;
++	int				entropy_mode;
++	int				chroma_qp_index_offset;
++	int				loop_filter_mode;
++	int				loop_filter_alpha;
++	int				loop_filter_beta;
++	int				qp_min;
++	int				qp_max;
++	int				qp_i;
++	int				qp_p;
++	int				gop_closure;
++	int				gop_size;
++	int				gop_open_i_period;
++	bool				force_key_frame;
++
++	struct v4l2_ctrl		*entropy_mode_ctrl;
++};
++
++struct cedrus_enc_h264_buffer {
++	void		*rec;
++	dma_addr_t	rec_dma;
++	unsigned int	rec_size;
++	unsigned int	rec_luma_size;
++	unsigned int	rec_chroma_size;
++
++	void		*subpix;
++	dma_addr_t	subpix_dma;
++	unsigned int	subpix_size;
++};
++
++struct cedrus_ctx;
++struct cedrus_dev;
++
++struct cedrus_enc_ctx {
++	struct cedrus_enc_h264_context	h264;
++	struct cedrus_enc_h264_job	job;
++	struct v4l2_rect		selection;
++	struct v4l2_fract		timeperframe;
++	struct vb2_v4l2_buffer		*src_buf;
++	struct vb2_v4l2_buffer		*dst_buf;
++	struct v4l2_ctrl		**ctrls;
++	unsigned int			ctrls_count;
++};
++
++int cedrus_enc_register(struct cedrus_dev *dev);
++void cedrus_enc_unregister(struct cedrus_dev *dev);
++void cedrus_enc_device_run(struct cedrus_ctx *ctx);
++irqreturn_t cedrus_enc_irq(struct cedrus_ctx *ctx);
++
++static inline u8 cedrus_enc_h264_nalu_header(u8 type, u8 ref_idc)
++{
++	return (type & GENMASK(4, 0)) | ((ref_idc << 5) & GENMASK(6, 5));
++}
++#endif
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+new file mode 100644
+index 0000000..bb5699e
+--- /dev/null
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+@@ -0,0 +1,2479 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Cedrus Video Engine H.264 Stateful Encoder
++ *
++ * Copyright 2023 Bootlin
++ * Author: Paul Kocialkowski <paul.kocialkowski@bootlin.com>
++ * H616/H618 hardware bring-up and mainline Cedrus integration:
++ * Copyright 2026 Klebiano
++ */
++
++#include <linux/align.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/pm_runtime.h>
++#include <linux/sizes.h>
++#include <linux/types.h>
++#include <linux/version.h>
++#include <linux/videodev2.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-fh.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-mem2mem.h>
++#include <media/videobuf2-dma-contig.h>
++#include <media/videobuf2-v4l2.h>
++
++#include "cedrus.h"
++#include "cedrus_enc.h"
++#include "cedrus_hw.h"
++#include "cedrus_regs.h"
++
++static inline void cedrus_enc_coded_dma(struct cedrus_ctx *ctx,
++					dma_addr_t *addr, unsigned int *size)
++{
++	struct vb2_buffer *vb = &ctx->enc->dst_buf->vb2_buf;
++
++	*addr = vb2_dma_contig_plane_dma_addr(vb, 0);
++	*size = vb2_plane_size(vb, 0);
++}
++
++static inline struct cedrus_enc_h264_buffer *
++cedrus_enc_job_buf(struct cedrus_ctx *ctx)
++{
++	struct cedrus_buffer *buf = vb2_v4l2_to_cedrus_buffer(ctx->enc->src_buf);
++
++	return buf->codec.enc;
++}
++
++static struct v4l2_ctrl *cedrus_enc_ctrl_find(struct cedrus_ctx *ctx, u32 id)
++{
++	unsigned int i;
++
++	for (i = 0; i < ctx->enc->ctrls_count; i++) {
++		if (ctx->enc->ctrls[i] && ctx->enc->ctrls[i]->id == id)
++			return ctx->enc->ctrls[i];
++	}
++
++	return NULL;
++}
++
++static const struct v4l2_ctrl_ops cedrus_enc_ctrl_ops;
++
++/* Helpers */
++
++static u8 cedrus_enc_h264_profile_idc(int profile)
++{
++	switch (profile) {
++	case V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE:
++	case V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE:
++		return 66;
++	case V4L2_MPEG_VIDEO_H264_PROFILE_MAIN:
++		return 77;
++	case V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED:
++		return 88;
++	case V4L2_MPEG_VIDEO_H264_PROFILE_HIGH:
++	case V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH:
++		return 100;
++	case V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_10:
++	case V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_10_INTRA:
++		return 110;
++	case V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_422:
++	case V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_422_INTRA:
++		return 122;
++	case V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_444_PREDICTIVE:
++	case V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_444_INTRA:
++		return 244;
++	case V4L2_MPEG_VIDEO_H264_PROFILE_CAVLC_444_INTRA:
++		return 44;
++	case V4L2_MPEG_VIDEO_H264_PROFILE_SCALABLE_BASELINE:
++		return 83;
++	case V4L2_MPEG_VIDEO_H264_PROFILE_SCALABLE_HIGH:
++	case V4L2_MPEG_VIDEO_H264_PROFILE_SCALABLE_HIGH_INTRA:
++		return 86;
++	case V4L2_MPEG_VIDEO_H264_PROFILE_STEREO_HIGH:
++		return 128;
++	case V4L2_MPEG_VIDEO_H264_PROFILE_MULTIVIEW_HIGH:
++		return 118;
++	default:
++		return 0;
++	}
++}
++
++static bool cedrus_enc_h264_profile_cabac_check(int profile)
++{
++	switch (profile) {
++	case V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE:
++	case V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE:
++	case V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED:
++	case V4L2_MPEG_VIDEO_H264_PROFILE_CAVLC_444_INTRA:
++		return false;
++
++	default:
++		return true;
++	}
++}
++
++static u8 cedrus_enc_h264_level_idc(int level)
++{
++	switch (level) {
++	case V4L2_MPEG_VIDEO_H264_LEVEL_1_0:
++		return 10;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_1B:
++		return 9;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_1_1:
++		return 11;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_1_2:
++		return 12;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_1_3:
++		return 13;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_2_0:
++		return 20;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_2_1:
++		return 21;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_2_2:
++		return 22;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_3_0:
++		return 30;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_3_1:
++		return 31;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_3_2:
++		return 32;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_4_0:
++		return 40;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_4_1:
++		return 41;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_4_2:
++		return 42;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_5_0:
++		return 50;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_5_1:
++		return 51;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_5_2:
++		return 52;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_6_0:
++		return 60;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_6_1:
++		return 61;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_6_2:
++		return 62;
++	default:
++		return 0;
++	}
++}
++
++static u8 cedrus_enc_h264_constraint_set_flags(int profile)
++{
++	switch (profile) {
++	case V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE:
++		return CEDRUS_ENC_H264_CONSTRAINT_SET0_FLAG;
++	case V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE:
++		return CEDRUS_ENC_H264_CONSTRAINT_SET0_FLAG |
++		       CEDRUS_ENC_H264_CONSTRAINT_SET1_FLAG;
++	case V4L2_MPEG_VIDEO_H264_PROFILE_MAIN:
++		return CEDRUS_ENC_H264_CONSTRAINT_SET1_FLAG;
++	case V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH:
++		return CEDRUS_ENC_H264_CONSTRAINT_SET4_FLAG |
++		       CEDRUS_ENC_H264_CONSTRAINT_SET5_FLAG;
++	case V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_10_INTRA:
++	case V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_422_INTRA:
++	case V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_444_INTRA:
++	case V4L2_MPEG_VIDEO_H264_PROFILE_CAVLC_444_INTRA:
++	case V4L2_MPEG_VIDEO_H264_PROFILE_SCALABLE_HIGH_INTRA:
++		return CEDRUS_ENC_H264_CONSTRAINT_SET3_FLAG;
++	default:
++		return 0;
++	}
++}
++
++static u8 cedrus_enc_h264_vui_sar_idc(int value)
++{
++	switch (value) {
++
++	case V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_1x1:
++		return 1;
++	case V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_12x11:
++		return 2;
++	case V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_10x11:
++		return 3;
++	case V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_16x11:
++		return 4;
++	case V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_40x33:
++		return 5;
++	case V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_24x11:
++		return 6;
++	case V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_20x11:
++		return 7;
++	case V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_32x11:
++		return 8;
++	case V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_80x33:
++		return 9;
++	case V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_18x11:
++		return 10;
++	case V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_15x11:
++		return 11;
++	case V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_64x33:
++		return 12;
++	case V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_160x99:
++		return 13;
++	case V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_4x3:
++		return 14;
++	case V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_3x2:
++		return 15;
++	case V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_2x1:
++		return 16;
++	case V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_EXTENDED:
++		return 255;
++	default:
++		return 0;
++	}
++}
++
++static u8 cedrus_enc_h264_disable_deblocking_filter_idc(int value)
++{
++	switch (value) {
++	case V4L2_MPEG_VIDEO_H264_LOOP_FILTER_MODE_ENABLED:
++		return 0;
++	case V4L2_MPEG_VIDEO_H264_LOOP_FILTER_MODE_DISABLED:
++		return 1;
++	case V4L2_MPEG_VIDEO_H264_LOOP_FILTER_MODE_DISABLED_AT_SLICE_BOUNDARY:
++		return 2;
++	default:
++		return 0;
++	}
++}
++
++static void cedrus_enc_h264_coded_append(struct cedrus_dev *dev,
++					 unsigned int value, unsigned int count)
++{
++	cedrus_poll(dev, VE_ENC_AVC_STATUS_REG,
++		    VE_ENC_AVC_STATUS_PUT_BITS_READY);
++
++	cedrus_write(dev, VE_ENC_AVC_PUTBITSDATA_REG, value);
++
++	cedrus_write(dev, VE_ENC_AVC_STARTTRIG_REG,
++		     VE_ENC_AVC_STARTTRIG_NUM_BITS(count) |
++		     VE_ENC_AVC_STARTTRIG_TYPE_PUT_BITS);
++}
++
++static void cedrus_enc_h264_coded_ue(struct cedrus_dev *dev,
++				     unsigned int value)
++{
++	unsigned int bits_count;
++
++	/*
++	 * Exponential-Golomb coding of x stores the value of x + 1.
++	 * This takes fls(x + 1) + 1 bits and fls(x + 1) heading zero bits
++	 * are added.
++	 */
++	bits_count = 2 * __fls(value + 1) + 1;
++
++	cedrus_enc_h264_coded_append(dev, value + 1, bits_count);
++}
++
++static void cedrus_enc_h264_coded_se(struct cedrus_dev *dev, int value)
++{
++	unsigned int value_ue;
++
++	/*
++	 * The signed extension repersents numbers in Exponential-Golomb
++	 * with each positive value followed by its corresponding negative
++	 * value in sequence order.
++	 */
++
++	if (value > 0)
++		value_ue = 2 * value - 1;
++	else
++		value_ue = -2 * value;
++
++	return cedrus_enc_h264_coded_ue(dev, value_ue);
++}
++
++static void cedrus_enc_h264_coded_bytes(struct cedrus_dev *dev, u32 value,
++					unsigned int bytes_count)
++{
++	unsigned int bits = 8 * bytes_count;
++
++	while (bits > 0) {
++		u8 value_slice = (value >> (bits - 8)) & GENMASK(7, 0);
++
++		cedrus_enc_h264_coded_append(dev, value_slice, 8);
++		bits -= 8;
++	}
++}
++
++static void cedrus_enc_h264_coded_u32(struct cedrus_dev *dev, u32 value)
++{
++	cedrus_enc_h264_coded_bytes(dev, value, 4);
++}
++
++static void cedrus_enc_h264_coded_u16(struct cedrus_dev *dev, u16 value)
++{
++	cedrus_enc_h264_coded_append(dev, value, 16);
++}
++
++static void cedrus_enc_h264_coded_u8(struct cedrus_dev *dev, u8 value)
++{
++	cedrus_enc_h264_coded_append(dev, value, 8);
++}
++
++static void cedrus_enc_h264_coded_bit(struct cedrus_dev *dev,
++				      unsigned int value)
++{
++	cedrus_enc_h264_coded_append(dev, value, 1);
++}
++
++
++static void cedrus_enc_h264_coded_align(struct cedrus_dev *dev)
++{
++	unsigned int bits_count;
++	u32 value;
++
++	value = cedrus_read(dev, VE_ENC_AVC_STM_BIT_LEN_REG);
++
++	bits_count = value % 8;
++	if (!bits_count)
++		return;
++
++	cedrus_enc_h264_coded_append(dev, 0, 8 - bits_count);
++}
++
++static void cedrus_enc_h264_coded_eptb(struct cedrus_dev *dev, bool enable)
++{
++	u32 value;
++
++	value = cedrus_read(dev, VE_ENC_AVC_PARA0_REG);
++
++	if (enable)
++		value &= ~VE_ENC_AVC_PARA0_EPTB_DIS;
++	else
++		value |= VE_ENC_AVC_PARA0_EPTB_DIS;
++
++	cedrus_write(dev, VE_ENC_AVC_PARA0_REG, value);
++}
++
++/* Ctrl */
++
++static int cedrus_enc_h264_ctrl_validate(struct cedrus_ctx *ctx,
++					 struct v4l2_ctrl *ctrl)
++{
++	struct v4l2_device *v4l2_dev = &ctx->dev->v4l2_dev;
++	int profile;
++
++	switch (ctrl->id) {
++	case V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE:
++		struct v4l2_ctrl *ctrl_profile;
++		unsigned int id;
++
++		/* CABAC entropy coding availability depends on profile. */
++		if (ctrl->val != V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC)
++			return 0;
++
++		id = V4L2_CID_MPEG_VIDEO_H264_PROFILE;
++		ctrl_profile = cedrus_enc_ctrl_find(ctx, id);
++		if (WARN_ON(!ctrl_profile))
++			return -ENODEV;
++
++		profile = ctrl_profile->cur.val;
++
++		if (!cedrus_enc_h264_profile_cabac_check(profile)) {
++			v4l2_err(v4l2_dev,
++				 "CABAC entropy coding is not supported with the profile currently set.\n");
++			return -EINVAL;
++		}
++		break;
++	}
++
++	return 0;
++}
++
++static int cedrus_enc_h264_ctrl_prepare(struct cedrus_ctx *cedrus_ctx,
++					struct v4l2_ctrl *ctrl)
++{
++	struct cedrus_enc_h264_context *h264_ctx = &cedrus_ctx->enc->h264;
++	struct cedrus_enc_h264_state *state = &h264_ctx->state;
++
++	/*
++	 * This might (and will) be called before we have a codec context.
++	 * Ignore and call v4l2_ctrl_handler_setup explicitly when the codec
++	 * context is created (streaming start).
++	 */
++	if (!h264_ctx)
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR:
++		h264_ctx->prepend_sps_pps_idr = ctrl->cur.val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_VUI_SAR_ENABLE:
++		h264_ctx->vui_sar_enable = ctrl->cur.val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_VUI_SAR_IDC:
++		h264_ctx->vui_sar_idc = ctrl->cur.val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_VUI_EXT_SAR_WIDTH:
++		h264_ctx->vui_ext_sar_width = ctrl->cur.val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_VUI_EXT_SAR_HEIGHT:
++		h264_ctx->vui_ext_sar_height = ctrl->cur.val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_PROFILE:
++		h264_ctx->profile = ctrl->cur.val;
++
++		if (!cedrus_enc_h264_profile_cabac_check(h264_ctx->profile)) {
++			unsigned int id = V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE;
++			int value = V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC;
++			struct v4l2_ctrl *ctrl_entropy =
++				cedrus_enc_ctrl_find(cedrus_ctx, id);
++
++			__v4l2_ctrl_s_ctrl(ctrl_entropy, value);
++		}
++
++		if (state->step > CEDRUS_ENC_H264_STEP_SPS)
++			state->step = CEDRUS_ENC_H264_STEP_SPS;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
++		h264_ctx->level = ctrl->cur.val;
++
++		if (state->step > CEDRUS_ENC_H264_STEP_SPS)
++			state->step = CEDRUS_ENC_H264_STEP_SPS;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE:
++		h264_ctx->entropy_mode = ctrl->cur.val;
++
++		if (state->step > CEDRUS_ENC_H264_STEP_PPS)
++			state->step = CEDRUS_ENC_H264_STEP_PPS;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_CHROMA_QP_INDEX_OFFSET:
++		h264_ctx->chroma_qp_index_offset = ctrl->cur.val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_MODE:
++		h264_ctx->loop_filter_mode = ctrl->cur.val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_ALPHA:
++		h264_ctx->loop_filter_alpha = ctrl->cur.val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_BETA:
++		h264_ctx->loop_filter_beta = ctrl->cur.val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_MIN_QP:
++		h264_ctx->qp_min = ctrl->cur.val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_MAX_QP:
++		h264_ctx->qp_max = ctrl->cur.val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP:
++		h264_ctx->qp_i = ctrl->cur.val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP:
++		h264_ctx->qp_p = ctrl->cur.val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_GOP_CLOSURE:
++		h264_ctx->gop_closure = ctrl->cur.val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
++		h264_ctx->gop_size = ctrl->cur.val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_I_PERIOD:
++		h264_ctx->gop_open_i_period = ctrl->cur.val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
++		h264_ctx->force_key_frame = true;
++		break;
++	}
++
++	return 0;
++}
++
++/* Context */
++
++static int cedrus_enc_h264_setup(struct cedrus_ctx *cedrus_ctx)
++{
++	struct device *dev = cedrus_ctx->dev->dev;
++	struct v4l2_ctrl_handler *ctrl_handler = &cedrus_ctx->hdl;
++	struct cedrus_enc_h264_context *h264_ctx = &cedrus_ctx->enc->h264;
++	struct cedrus_enc_h264_state *state = &h264_ctx->state;
++	struct v4l2_pix_format *pix_format =
++		&cedrus_ctx->src_fmt;
++	unsigned int id;
++	int ret;
++
++	h264_ctx->width_mbs = DIV_ROUND_UP(pix_format->width, 16);
++	h264_ctx->height_mbs = DIV_ROUND_UP(pix_format->height, 16);
++
++	/* Macroblock Information Buffer */
++
++	h264_ctx->mb_info_size = DIV_ROUND_UP(h264_ctx->width_mbs, 32) * SZ_4K;
++	h264_ctx->mb_info = dma_alloc_attrs(dev, h264_ctx->mb_info_size,
++					    &h264_ctx->mb_info_dma, GFP_KERNEL,
++					    DMA_ATTR_NO_KERNEL_MAPPING);
++	if (!h264_ctx->mb_info)
++		return -ENOMEM;
++
++	/* Motion Vector & Deblocking Auxiliary Buffers (required on H616/H618) */
++	h264_ctx->mv_buf_size = ALIGN(h264_ctx->width_mbs * h264_ctx->height_mbs * 32, SZ_4K);
++	h264_ctx->mv_buf = dma_alloc_attrs(dev, h264_ctx->mv_buf_size,
++					   &h264_ctx->mv_buf_dma, GFP_KERNEL,
++					   DMA_ATTR_NO_KERNEL_MAPPING);
++	if (!h264_ctx->mv_buf) {
++		ret = -ENOMEM;
++		goto error_dma;
++	}
++
++	h264_ctx->deblk_size = ALIGN(max_t(unsigned int, SZ_64K, h264_ctx->width_mbs * 256), SZ_4K);
++	h264_ctx->deblk = dma_alloc_attrs(dev, h264_ctx->deblk_size,
++					  &h264_ctx->deblk_dma, GFP_KERNEL,
++					  DMA_ATTR_NO_KERNEL_MAPPING);
++	if (!h264_ctx->deblk) {
++		ret = -ENOMEM;
++		goto error_dma;
++	}
++
++	h264_ctx->aux_b9c_size = ALIGN(max_t(unsigned int, SZ_256K, h264_ctx->width_mbs * h264_ctx->height_mbs * 32), SZ_4K);
++	h264_ctx->aux_b9c = dma_alloc_attrs(dev, h264_ctx->aux_b9c_size,
++					    &h264_ctx->aux_b9c_dma, GFP_KERNEL,
++					    DMA_ATTR_NO_KERNEL_MAPPING);
++	if (!h264_ctx->aux_b9c) {
++		ret = -ENOMEM;
++		goto error_dma;
++	}
++
++	/* State */
++
++	state->step = CEDRUS_ENC_H264_STEP_START;
++	state->gop_index = 0;
++	state->frame_num = 0;
++	state->pic_order_cnt_lsb = 0;
++
++	h264_ctx->subpix_last_dma = 0;
++
++	/* Bitstream Parameters */
++
++	h264_ctx->log2_max_frame_num = 8;
++	h264_ctx->pic_order_cnt_type = 0;
++	h264_ctx->log2_max_pic_order_cnt_lsb = 8;
++
++	/* Grab entropy mode control for later use. */
++
++	id = V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE;
++	h264_ctx->entropy_mode_ctrl = cedrus_enc_ctrl_find(cedrus_ctx, id);
++	if (!h264_ctx->entropy_mode_ctrl) {
++		ret = -ENODEV;
++		goto error_dma;
++	}
++
++	/* Apply initial control values. */
++
++	ret = v4l2_ctrl_handler_setup(ctrl_handler);
++	if (ret)
++		goto error_dma;
++
++	return 0;
++
++error_dma:
++	if (h264_ctx->aux_b9c)
++		dma_free_attrs(dev, h264_ctx->aux_b9c_size, h264_ctx->aux_b9c,
++			       h264_ctx->aux_b9c_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++	if (h264_ctx->deblk)
++		dma_free_attrs(dev, h264_ctx->deblk_size, h264_ctx->deblk,
++			       h264_ctx->deblk_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++	if (h264_ctx->mv_buf)
++		dma_free_attrs(dev, h264_ctx->mv_buf_size, h264_ctx->mv_buf,
++			       h264_ctx->mv_buf_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++	dma_free_attrs(dev, h264_ctx->mb_info_size, h264_ctx->mb_info,
++		       h264_ctx->mb_info_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++
++	return ret;
++}
++
++static void cedrus_enc_h264_cleanup(struct cedrus_ctx *cedrus_ctx)
++{
++	struct device *dev = cedrus_ctx->dev->dev;
++	struct cedrus_enc_h264_context *h264_ctx = &cedrus_ctx->enc->h264;
++
++	if (h264_ctx->aux_b9c)
++		dma_free_attrs(dev, h264_ctx->aux_b9c_size, h264_ctx->aux_b9c,
++			       h264_ctx->aux_b9c_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++	if (h264_ctx->deblk)
++		dma_free_attrs(dev, h264_ctx->deblk_size, h264_ctx->deblk,
++			       h264_ctx->deblk_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++	if (h264_ctx->mv_buf)
++		dma_free_attrs(dev, h264_ctx->mv_buf_size, h264_ctx->mv_buf,
++			       h264_ctx->mv_buf_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++	dma_free_attrs(dev, h264_ctx->mb_info_size, h264_ctx->mb_info,
++		       h264_ctx->mb_info_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++}
++
++/* Buffer */
++
++static int cedrus_enc_h264_buffer_setup(struct cedrus_ctx *cedrus_ctx,
++					struct cedrus_buffer *cedrus_buffer)
++{
++	struct device *dev = cedrus_ctx->dev->dev;
++	struct cedrus_enc_h264_buffer *h264_buffer =
++		cedrus_buffer->codec.enc;
++	struct v4l2_pix_format *pix_format =
++		&cedrus_ctx->src_fmt;
++	unsigned int width_mbs, height_mbs;
++	unsigned int subpix_size_width, subpix_size_height;
++	int ret;
++
++	width_mbs = DIV_ROUND_UP(pix_format->width, 16);
++	height_mbs = DIV_ROUND_UP(pix_format->height, 16);
++
++	/* Sub-pixel Buffer */
++
++	subpix_size_width = ALIGN_DOWN((width_mbs + 47) * 2 / 3, 32) +
++			    ALIGN(width_mbs, 32) * 2;
++	subpix_size_height = (height_mbs * 16 + 72) / 8;
++
++	h264_buffer->subpix_size = subpix_size_width * subpix_size_height;
++
++	h264_buffer->subpix = dma_alloc_attrs(dev, h264_buffer->subpix_size,
++					      &h264_buffer->subpix_dma,
++					      GFP_KERNEL,
++					      DMA_ATTR_NO_KERNEL_MAPPING);
++	if (!h264_buffer->subpix)
++		return -ENOMEM;
++
++	/* Reconstruction Buffer */
++
++	h264_buffer->rec_luma_size = ALIGN(width_mbs, 2) * 16 *
++				     ALIGN(height_mbs + 1, 4) * 16;
++	h264_buffer->rec_chroma_size = ALIGN(width_mbs, 2) * 16 *
++				       ALIGN(DIV_ROUND_UP(height_mbs, 2), 4) *
++				       16;
++
++	h264_buffer->rec_size = ALIGN(h264_buffer->rec_luma_size +
++				      h264_buffer->rec_chroma_size, SZ_4K);
++
++	h264_buffer->rec = dma_alloc_attrs(dev, h264_buffer->rec_size,
++					   &h264_buffer->rec_dma, GFP_KERNEL,
++					   DMA_ATTR_NO_KERNEL_MAPPING);
++	if (!h264_buffer->rec) {
++		ret = -ENOMEM;
++		goto error_subpix;
++	}
++
++	return 0;
++
++error_subpix:
++	dma_free_attrs(dev, h264_buffer->subpix_size, h264_buffer->subpix,
++		       h264_buffer->subpix_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++
++	return ret;
++}
++
++static void cedrus_enc_h264_buffer_cleanup(struct cedrus_ctx *ctx,
++					   struct cedrus_buffer *cedrus_buffer)
++{
++	struct device *dev = ctx->dev->dev;
++	struct cedrus_enc_h264_buffer *h264_buffer =
++		cedrus_buffer->codec.enc;
++
++	dma_free_attrs(dev, h264_buffer->rec_size, h264_buffer->rec,
++		       h264_buffer->rec_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++
++	dma_free_attrs(dev, h264_buffer->subpix_size, h264_buffer->subpix,
++		       h264_buffer->subpix_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++}
++
++/* Job */
++
++static int cedrus_enc_h264_job_prepare(struct cedrus_ctx *cedrus_ctx)
++{
++	struct cedrus_enc_h264_context *h264_ctx = &cedrus_ctx->enc->h264;
++	struct cedrus_enc_h264_state *state = &h264_ctx->state;
++	struct cedrus_enc_h264_job *job = &cedrus_ctx->enc->job;
++	struct v4l2_ctrl_handler *ctrl_handler = &cedrus_ctx->hdl;
++
++	/* Sample a coherent state of the controls. */
++	mutex_lock(ctrl_handler->lock);
++
++	/* Use a single slot for each parameter. */
++	job->seq_parameter_set_id = 0;
++	job->pic_parameter_set_id = 0;
++
++	/* Mark every frame as reference. */
++	job->nal_ref_idc = 2;
++
++	/* GOP */
++
++	if (h264_ctx->gop_closure) {
++		if (state->gop_index == 0)
++			job->frame_type = CEDRUS_ENC_H264_FRAME_TYPE_IDR;
++		else
++			job->frame_type = CEDRUS_ENC_H264_FRAME_TYPE_P;
++	} else {
++		if (state->gop_index == 0)
++			job->frame_type = CEDRUS_ENC_H264_FRAME_TYPE_IDR;
++		else if (h264_ctx->gop_open_i_period > 0 &&
++			 (state->gop_index % h264_ctx->gop_open_i_period) == 0)
++			job->frame_type = CEDRUS_ENC_H264_FRAME_TYPE_I;
++		else
++			job->frame_type = CEDRUS_ENC_H264_FRAME_TYPE_P;
++	}
++
++	if (h264_ctx->force_key_frame) {
++		job->frame_type = CEDRUS_ENC_H264_FRAME_TYPE_IDR;
++		h264_ctx->force_key_frame = false;
++	}
++
++	state->gop_index++;
++
++	if (h264_ctx->gop_closure)
++		state->gop_index %= h264_ctx->gop_size;
++
++	/* Identification */
++
++	if (job->frame_type == CEDRUS_ENC_H264_FRAME_TYPE_IDR) {
++		job->idr_pic_id = 0;
++		state->frame_num = 0;
++		state->pic_order_cnt_lsb = 0;
++
++		if (h264_ctx->prepend_sps_pps_idr)
++			state->step = CEDRUS_ENC_H264_STEP_SPS;
++	}
++
++	job->frame_num = state->frame_num;
++
++	state->frame_num++;
++	state->frame_num %= BIT(h264_ctx->log2_max_frame_num);
++
++	job->pic_order_cnt_lsb = state->pic_order_cnt_lsb;
++
++	state->pic_order_cnt_lsb += 2;
++	state->pic_order_cnt_lsb %= BIT(h264_ctx->log2_max_pic_order_cnt_lsb);
++
++	/* Profile/Level */
++
++	job->profile_idc = cedrus_enc_h264_profile_idc(h264_ctx->profile);
++	job->level_idc = cedrus_enc_h264_level_idc(h264_ctx->level);
++	job->constraint_set_flags =
++		cedrus_enc_h264_constraint_set_flags(h264_ctx->profile);
++
++	/* Features */
++
++	if (h264_ctx->entropy_mode == V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC) {
++		job->entropy_coding_mode_flag = 1;
++
++		if (job->frame_type == CEDRUS_ENC_H264_FRAME_TYPE_IDR ||
++		    job->frame_type == CEDRUS_ENC_H264_FRAME_TYPE_I)
++			job->cabac_init_idc = 0;
++		else
++			job->cabac_init_idc = 1;
++	} else {
++		job->entropy_coding_mode_flag = 0;
++		job->cabac_init_idc = 0;
++	}
++
++	job->chroma_qp_index_offset = h264_ctx->chroma_qp_index_offset;
++
++	job->disable_deblocking_filter_idc =
++		cedrus_enc_h264_disable_deblocking_filter_idc(h264_ctx->loop_filter_mode);
++
++	if (job->disable_deblocking_filter_idc != 1) {
++		job->slice_alpha_c0_offset_div2 = h264_ctx->loop_filter_alpha;
++		job->slice_beta_offset_div2 = h264_ctx->loop_filter_beta;
++	}
++
++	/* QP */
++
++	switch (job->frame_type) {
++	case CEDRUS_ENC_H264_FRAME_TYPE_IDR:
++	case CEDRUS_ENC_H264_FRAME_TYPE_I:
++		job->qp = h264_ctx->qp_i;
++		break;
++	case CEDRUS_ENC_H264_FRAME_TYPE_P:
++		job->qp = h264_ctx->qp_p;
++		break;
++	}
++
++	if (job->qp > h264_ctx->qp_max)
++		job->qp = h264_ctx->qp_max;
++	else if (job->qp < h264_ctx->qp_min)
++		job->qp = h264_ctx->qp_min;
++
++	/* Set initial QP to current QP with each new PPS. */
++	if (state->step < CEDRUS_ENC_H264_STEP_SLICE)
++		state->qp_init = job->qp;
++
++	mutex_unlock(ctrl_handler->lock);
++
++	return 0;
++}
++
++static void cedrus_enc_h264_job_configure_sps(struct cedrus_ctx *cedrus_ctx)
++{
++	struct cedrus_dev *dev = cedrus_ctx->dev;
++	struct cedrus_enc_h264_job *job = &cedrus_ctx->enc->job;
++	struct cedrus_enc_h264_context *h264_ctx = &cedrus_ctx->enc->h264;
++	struct v4l2_pix_format *pix_format =
++		&cedrus_ctx->src_fmt;
++	struct v4l2_fract *timeperframe = &cedrus_ctx->enc->timeperframe;
++	struct v4l2_rect *selection = &cedrus_ctx->enc->selection;
++	u32 crop_left, crop_right, crop_top, crop_bottom;
++	u8 profile_idc = job->profile_idc;
++	u8 header;
++
++	/* Syntax element: Annex-B start code. */
++	cedrus_enc_h264_coded_eptb(dev, 0);
++	cedrus_enc_h264_coded_u32(dev, 0x1);
++	cedrus_enc_h264_coded_eptb(dev, 1);
++
++	header = cedrus_enc_h264_nalu_header(CENDRUS_ENC_H264_NALU_TYPE_SPS, 3);
++
++	/* Syntax element: NALU header. */
++	cedrus_enc_h264_coded_u8(dev, header);
++
++	/* Syntax element: profile_idc. */
++	cedrus_enc_h264_coded_u8(dev, job->profile_idc);
++
++	/* Syntax elements: constraint_set*_flag, reserved_zero_2bits. */
++	cedrus_enc_h264_coded_u8(dev, job->constraint_set_flags);
++
++	/* Syntax element: level_idc. */
++	cedrus_enc_h264_coded_u8(dev, job->level_idc);
++
++	/* Syntax element: seq_parameter_set_id. */
++	cedrus_enc_h264_coded_ue(dev, job->seq_parameter_set_id);
++
++	if (profile_idc == 100 || profile_idc == 110 || profile_idc == 122 ||
++	    profile_idc == 244 || profile_idc == 44 || profile_idc == 83 ||
++	    profile_idc == 86 || profile_idc == 118 || profile_idc == 128 ||
++	    profile_idc == 138 || profile_idc == 139 || profile_idc == 134 ||
++	    profile_idc == 135) {
++		/* Syntax element: chroma_format_idc, always YUV 4:2:0 (1). */
++		cedrus_enc_h264_coded_ue(dev, 1);
++
++		/* Syntax element: bit_depth_luma_minus8. */
++		cedrus_enc_h264_coded_ue(dev, 0);
++
++		/* Syntax element: bit_depth_chroma_minus8. */
++		cedrus_enc_h264_coded_ue(dev, 0);
++
++		/* Syntax element: qpprime_y_zero_transform_bypass_flag. */
++		cedrus_enc_h264_coded_bit(dev, 0);
++
++		/* Syntax element: seq_scaling_matrix_present_flag. */
++		cedrus_enc_h264_coded_bit(dev, 0);
++	}
++
++	/* Syntax element: log2_max_frame_num_minus4. */
++	cedrus_enc_h264_coded_ue(dev, h264_ctx->log2_max_frame_num - 4);
++
++	/* Syntax element: pic_order_cnt_type. */
++	cedrus_enc_h264_coded_ue(dev, 0);
++
++	/* Syntax element: log2_max_pic_order_cnt_lsb_minus4. */
++	cedrus_enc_h264_coded_ue(dev, h264_ctx->log2_max_pic_order_cnt_lsb - 4);
++
++	/* Syntax element: max_num_ref_frames. */
++	cedrus_enc_h264_coded_ue(dev, 1);
++
++	/* Syntax element: gaps_in_frame_num_value_allowed_flag. */
++	cedrus_enc_h264_coded_bit(dev, 0);
++
++	/* Syntax element: pic_width_in_mbs_minus1. */
++	cedrus_enc_h264_coded_ue(dev, h264_ctx->width_mbs - 1);
++
++	/* Syntax element: pic_height_in_map_units_minus1. */
++	cedrus_enc_h264_coded_ue(dev, h264_ctx->height_mbs - 1);
++
++	/* Syntax element: frame_mbs_only_flag. */
++	cedrus_enc_h264_coded_bit(dev, 1);
++
++	/* Syntax element: direct_8x8_inference_flag. */
++	cedrus_enc_h264_coded_bit(dev, 0);
++
++	if (selection->width != pix_format->width ||
++	    selection->height != pix_format->height) {
++		crop_left = selection->left;
++		crop_right = pix_format->width - selection->width -
++			     selection->left;
++		crop_top = selection->top;
++		crop_bottom = pix_format->height - selection->height -
++			      selection->top;
++
++		/* Syntax element: frame_cropping_flag. */
++		cedrus_enc_h264_coded_bit(dev, 1);
++
++		/* Syntax element: frame_crop_left_offset. */
++		cedrus_enc_h264_coded_ue(dev, crop_left / 2);
++
++		/* Syntax element: frame_crop_right_offset. */
++		cedrus_enc_h264_coded_ue(dev, crop_right / 2);
++
++		/* Syntax element: frame_crop_top_offset. */
++		cedrus_enc_h264_coded_ue(dev, crop_top / 2);
++
++		/* Syntax element: frame_crop_bottom_offset. */
++		cedrus_enc_h264_coded_ue(dev, crop_bottom / 2);
++
++	} else {
++		/* Syntax element: frame_cropping_flag. */
++		cedrus_enc_h264_coded_bit(dev, 0);
++	}
++
++	/* Syntax element: vui_parameters_present_flag. */
++	cedrus_enc_h264_coded_bit(dev, 1);
++
++	if (h264_ctx->vui_sar_enable) {
++		u8 vui_sar_idc =
++			cedrus_enc_h264_vui_sar_idc(h264_ctx->vui_sar_idc);
++
++		/* Syntax element: aspect_ratio_info_present_flag. */
++		cedrus_enc_h264_coded_bit(dev, 1);
++
++		/* Syntax element: aspect_ratio_idc. */
++		cedrus_enc_h264_coded_u8(dev, vui_sar_idc);
++
++		if (h264_ctx->vui_sar_idc ==
++		    V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_EXTENDED) {
++			/* Syntax element: sar_width. */
++			cedrus_enc_h264_coded_u16(dev,
++						  h264_ctx->vui_ext_sar_width);
++
++			/* Syntax element: sar_height. */
++			cedrus_enc_h264_coded_u16(dev,
++						  h264_ctx->vui_ext_sar_height);
++		}
++	} else {
++		/* Syntax element: aspect_ratio_info_present_flag. */
++		cedrus_enc_h264_coded_bit(dev, 0);
++	}
++
++	/* Syntax element: overscan_info_present_flag. */
++	cedrus_enc_h264_coded_bit(dev, 0);
++
++	/* Syntax element: video_signal_type_present_flag. */
++	cedrus_enc_h264_coded_bit(dev, 0);
++
++	/* Syntax element: chroma_loc_info_present_flag. */
++	cedrus_enc_h264_coded_bit(dev, 0);
++
++	/* Syntax element: timing_info_present_flag. */
++	cedrus_enc_h264_coded_bit(dev, 1);
++
++	/* Syntax element: num_units_in_tick. */
++	cedrus_enc_h264_coded_u32(dev, timeperframe->denominator);
++
++	/* A frame requires two ticks in H.264. */
++	/* Syntax element: time_scale. */
++	cedrus_enc_h264_coded_u32(dev, timeperframe->numerator * 2);
++
++	/* Syntax element: fixed_frame_rate_flag. */
++	cedrus_enc_h264_coded_bit(dev, 1);
++
++	/* Syntax element: nal_hrd_parameters_present_flag. */
++	cedrus_enc_h264_coded_bit(dev, 0);
++
++	/* Syntax element: vcl_hrd_parameters_present_flag. */
++	cedrus_enc_h264_coded_bit(dev, 0);
++
++	/* Syntax element: pic_struct_present_flag. */
++	cedrus_enc_h264_coded_bit(dev, 0);
++
++	/* Syntax element: bitstream_restriction_flag. */
++	cedrus_enc_h264_coded_bit(dev, 0);
++
++	/* Syntax element: rbsp_stop_one_bit. */
++	cedrus_enc_h264_coded_bit(dev, 1);
++
++	cedrus_enc_h264_coded_align(dev);
++}
++
++static void cedrus_enc_h264_job_configure_pps(struct cedrus_ctx *cedrus_ctx)
++{
++	struct cedrus_dev *dev = cedrus_ctx->dev;
++	struct cedrus_enc_h264_job *job = &cedrus_ctx->enc->job;
++	struct cedrus_enc_h264_context *h264_ctx = &cedrus_ctx->enc->h264;
++	struct cedrus_enc_h264_state *state = &h264_ctx->state;
++	u8 header;
++
++	/* Syntax element: Annex-B start code. */
++	cedrus_enc_h264_coded_eptb(dev, 0);
++	cedrus_enc_h264_coded_u32(dev, 0x1);
++	cedrus_enc_h264_coded_eptb(dev, 1);
++
++	header = cedrus_enc_h264_nalu_header(CENDRUS_ENC_H264_NALU_TYPE_PPS, 3);
++
++	/* Syntax element: NALU header. */
++	cedrus_enc_h264_coded_u8(dev, header);
++
++	/* Syntax element: pic_parameter_set_id. */
++	cedrus_enc_h264_coded_ue(dev, job->pic_parameter_set_id);
++
++	/* Syntax element: seq_parameter_set_id. */
++	cedrus_enc_h264_coded_ue(dev, job->seq_parameter_set_id);
++
++	/* Syntax element: entropy_coding_mode_flag. */
++	cedrus_enc_h264_coded_bit(dev, job->entropy_coding_mode_flag);
++
++	/* Syntax element: bottom_field_pic_order_in_frame_present_flag. */
++	cedrus_enc_h264_coded_bit(dev, 0);
++
++	/* Syntax element: num_slice_groups_minus1. */
++	cedrus_enc_h264_coded_ue(dev, 0);
++
++	/* Syntax element: num_ref_idx_l0_default_active_minus1. */
++	cedrus_enc_h264_coded_ue(dev, 0);
++
++	/* Syntax element: num_ref_idx_l1_default_active_minus1. */
++	cedrus_enc_h264_coded_ue(dev, 0);
++
++	/* Syntax element: weighted_pred_flag. */
++	cedrus_enc_h264_coded_bit(dev, 0);
++
++	/* Syntax element: weighted_bipred_idc. */
++	cedrus_enc_h264_coded_append(dev, 0, 2);
++
++	/* Syntax element: pic_init_qp_minus26. */
++	cedrus_enc_h264_coded_se(dev, state->qp_init - 26);
++
++	/* Syntax element: pic_init_qs_minus26. */
++	cedrus_enc_h264_coded_se(dev, state->qp_init - 26);
++
++	/* Syntax element: chroma_qp_index_offset. */
++	cedrus_enc_h264_coded_se(dev, job->chroma_qp_index_offset);
++
++	/* Syntax element: deblocking_filter_control_present_flag. */
++	cedrus_enc_h264_coded_bit(dev, 1);
++
++	/* Syntax element: constrained_intra_pred_flag. */
++	cedrus_enc_h264_coded_bit(dev, 0);
++
++	/* Syntax element: redundant_pic_cnt_present_flag. */
++	cedrus_enc_h264_coded_bit(dev, 0);
++
++	/* Syntax element: rbsp_stop_one_bit. */
++	cedrus_enc_h264_coded_bit(dev, 1);
++
++	cedrus_enc_h264_coded_align(dev);
++}
++
++static void
++cedrus_enc_h264_job_configure_slice_header(struct cedrus_ctx *cedrus_ctx)
++{
++	struct cedrus_dev *dev = cedrus_ctx->dev;
++	struct cedrus_enc_h264_job *job = &cedrus_ctx->enc->job;
++	struct cedrus_enc_h264_context *h264_ctx = &cedrus_ctx->enc->h264;
++	struct cedrus_enc_h264_state *state = &h264_ctx->state;
++	u8 slice_type;
++	u8 nalu_type;
++	u8 header;
++
++	/* Syntax element: Annex-B start code. */
++	cedrus_enc_h264_coded_eptb(dev, 0);
++	cedrus_enc_h264_coded_u32(dev, 0x1);
++	cedrus_enc_h264_coded_eptb(dev, 1);
++
++	if (job->frame_type == CEDRUS_ENC_H264_FRAME_TYPE_IDR)
++		nalu_type = CENDRUS_ENC_H264_NALU_TYPE_SLICE_IDR;
++	else
++		nalu_type = CENDRUS_ENC_H264_NALU_TYPE_SLICE_NON_IDR;
++
++	header = cedrus_enc_h264_nalu_header(nalu_type, job->nal_ref_idc);
++
++	/* Syntax element: NALU header. */
++	cedrus_enc_h264_coded_u8(dev, header);
++
++	/* Syntax element: first_mb_in_slice. */
++	cedrus_enc_h264_coded_ue(dev, 0);
++
++	/* Syntax element: slice_type. */
++	if (job->frame_type == CEDRUS_ENC_H264_FRAME_TYPE_IDR ||
++	    job->frame_type == CEDRUS_ENC_H264_FRAME_TYPE_I)
++		slice_type = CEDRUS_ENC_H264_SLICE_TYPE_I;
++	else
++		slice_type = CEDRUS_ENC_H264_SLICE_TYPE_P;
++
++	cedrus_enc_h264_coded_ue(dev, slice_type);
++
++	/* Syntax element: pic_parameter_set_id. */
++	cedrus_enc_h264_coded_ue(dev, job->pic_parameter_set_id);
++
++	/* Syntax element: frame_num. */
++	cedrus_enc_h264_coded_append(dev, job->frame_num,
++				    h264_ctx->log2_max_frame_num);
++
++	if (job->frame_type == CEDRUS_ENC_H264_FRAME_TYPE_IDR) {
++		/* Syntax element: idr_pic_id. */
++		cedrus_enc_h264_coded_ue(dev, job->idr_pic_id);
++	}
++
++	if (h264_ctx->pic_order_cnt_type == 0) {
++		/* Syntax element: pic_order_cnt_lsb. */
++		cedrus_enc_h264_coded_append(dev, job->pic_order_cnt_lsb,
++					    h264_ctx->log2_max_pic_order_cnt_lsb);
++	}
++
++	if (slice_type == CEDRUS_ENC_H264_SLICE_TYPE_P) {
++		/* Syntax element: num_ref_idx_active_override_flag. */
++		cedrus_enc_h264_coded_bit(dev, 0);
++
++		/* Syntax element: ref_pic_list_modification_flag_l0. */
++		cedrus_enc_h264_coded_bit(dev, 0);
++	}
++
++	/* XXX: only for pictures marked as reference. */
++	if (job->frame_type == CEDRUS_ENC_H264_FRAME_TYPE_IDR) {
++		/* Syntax element: no_output_of_prior_pics_flag. */
++		cedrus_enc_h264_coded_bit(dev, 0);
++
++		/* Syntax element: long_term_reference_flag. */
++		cedrus_enc_h264_coded_bit(dev, 0);
++	} else {
++		/* Syntax element: adaptive_ref_pic_marking_mode_flag. */
++		cedrus_enc_h264_coded_bit(dev, 0);
++	}
++
++	if (slice_type != CEDRUS_ENC_H264_SLICE_TYPE_I &&
++	    job->entropy_coding_mode_flag) {
++		/* Syntax element: cabac_init_idc. */
++		cedrus_enc_h264_coded_ue(dev, job->cabac_init_idc);
++	}
++
++	/* Syntax element: slice_qp_delta. */
++	cedrus_enc_h264_coded_se(dev, job->qp - state->qp_init);
++
++	/* Syntax element: disable_deblocking_filter_idc. */
++	cedrus_enc_h264_coded_ue(dev, job->disable_deblocking_filter_idc);
++
++	if (job->disable_deblocking_filter_idc != 1) {
++		/* Syntax element: slice_alpha_c0_offset_div2. */
++		cedrus_enc_h264_coded_se(dev, job->slice_alpha_c0_offset_div2);
++
++		/* Syntax element: slice_beta_offset_div2. */
++		cedrus_enc_h264_coded_se(dev, job->slice_beta_offset_div2);
++	}
++}
++
++static void cedrus_enc_h264_job_configure_headers(struct cedrus_ctx *ctx)
++{
++	struct cedrus_dev *dev = ctx->dev;
++	struct cedrus_enc_h264_context *h264_ctx = &ctx->enc->h264;
++	struct cedrus_enc_h264_state *state = &h264_ctx->state;
++	bool active = true;
++
++	/* Keep emulation-prevention 0x3 byte enabled for RBSP; disabled only around start codes. */
++	cedrus_enc_h264_coded_eptb(dev, 1);
++
++	while (active) {
++		switch (state->step) {
++		case CEDRUS_ENC_H264_STEP_START:
++			state->step = CEDRUS_ENC_H264_STEP_SPS;
++			break;
++		case CEDRUS_ENC_H264_STEP_SPS:
++			cedrus_enc_h264_job_configure_sps(ctx);
++			state->step = CEDRUS_ENC_H264_STEP_PPS;
++			break;
++		case CEDRUS_ENC_H264_STEP_PPS:
++			cedrus_enc_h264_job_configure_pps(ctx);
++			state->step = CEDRUS_ENC_H264_STEP_SLICE;
++			break;
++		case CEDRUS_ENC_H264_STEP_SLICE:
++			cedrus_enc_h264_job_configure_slice_header(ctx);
++			active = false;
++			break;
++		}
++	}
++
++	/* Enable emulation-prevention 0x3 byte. */
++	cedrus_enc_h264_coded_eptb(dev, 1);
++
++	/* Wait for sync idle. */
++	cedrus_poll(dev, VE_RESET_REG,
++		    VE_RESET_CACHE_SYNC_IDLE |
++		    VE_RESET_SYNC_IDLE);
++}
++
++static int cedrus_enc_h264_job_configure(struct cedrus_ctx *cedrus_ctx)
++{
++	struct cedrus_dev *dev = cedrus_ctx->dev;
++	struct cedrus_enc_h264_job *job = &cedrus_ctx->enc->job;
++	struct cedrus_enc_h264_context *h264_ctx = &cedrus_ctx->enc->h264;
++	struct cedrus_enc_h264_buffer *h264_buffer =
++		cedrus_enc_job_buf(cedrus_ctx);
++	struct v4l2_pix_format *pix_format =
++		&cedrus_ctx->src_fmt;
++	unsigned int stride_mbs_div_48;
++	unsigned int luma_size;
++	unsigned int size;
++	dma_addr_t addr;
++	u32 value;
++
++	cedrus_write(dev, VE_ENC_AVC_STARTTRIG_REG, 0);
++
++	/* Configure coded buffer. */
++
++	cedrus_write(dev, VE_ENC_AVC_STM_BIT_OFFSET_REG, 0);
++
++	cedrus_enc_coded_dma(cedrus_ctx, &addr, &size);
++
++	cedrus_write(dev, VE_ENC_AVC_STM_START_ADDR_REG, addr >> dev->enc_addr_shift);
++	cedrus_write(dev, VE_ENC_AVC_STM_END_ADDR_REG, (addr + size - 1) >> dev->enc_addr_shift);
++
++	cedrus_write(dev, VE_ENC_AVC_STM_BIT_MAX_REG, size * 8);
++
++	cedrus_write(dev, VE_ENC_AVC_STM_BIT_LEN_REG, 0);
++	cedrus_write(dev, VE_ENC_AVC_HEADER_BITS_REG, 0);
++	cedrus_write(dev, VE_ENC_AVC_RESIDUAL_BITS_REG, 0);
++
++	/* Produce H.264 headers. */
++
++	cedrus_enc_h264_job_configure_headers(cedrus_ctx);
++
++	/* Configure macroblock info buffer. */
++
++	cedrus_write(dev, VE_ENC_AVC_MB_INFO_ADDR_REG, h264_ctx->mb_info_dma >> dev->enc_addr_shift);
++
++	/* Clear motion vector buffer. */
++
++	cedrus_write(dev, VE_ENC_AVC_MV_BUF_ADDR_REG, h264_ctx->mv_buf_dma >> dev->enc_addr_shift);
++
++	/* Configure reconstruction buffer. */
++
++	cedrus_write(dev, VE_ENC_AVC_REC_ADDR_Y_REG, h264_buffer->rec_dma >> dev->enc_addr_shift);
++	cedrus_write(dev, VE_ENC_AVC_REC_ADDR_C_REG, (h264_buffer->rec_dma +
++		     h264_buffer->rec_luma_size) >> dev->enc_addr_shift);
++
++	if (job->frame_type == CEDRUS_ENC_H264_FRAME_TYPE_P) {
++		addr = h264_ctx->rec_last_dma;
++		luma_size = h264_ctx->rec_last_luma_size;
++	} else {
++		/* XXX: is this really needed? */
++		addr = h264_buffer->rec_dma;
++		luma_size = h264_buffer->rec_luma_size;
++	}
++
++	cedrus_write(dev, VE_ENC_AVC_REF0_ADDR_Y_REG, addr >> dev->enc_addr_shift);
++	cedrus_write(dev, VE_ENC_AVC_REF0_ADDR_C_REG, (addr + luma_size) >> dev->enc_addr_shift);
++
++	h264_ctx->rec_last_dma = h264_buffer->rec_dma;
++	h264_ctx->rec_last_luma_size = h264_buffer->rec_luma_size;
++
++	/* Configure subpixel buffers. */
++
++	cedrus_write(dev, VE_ENC_AVC_SUBPIX_ADDR_NEW_REG,
++		     h264_buffer->subpix_dma >> dev->enc_addr_shift);
++
++	if (!h264_ctx->subpix_last_dma)
++		h264_ctx->subpix_last_dma = h264_buffer->subpix_dma;
++
++	/* XXX: is this for the last reference or the last encoded frame? */
++	cedrus_write(dev, VE_ENC_AVC_SUBPIX_ADDR_LAST_REG,
++		     h264_ctx->subpix_last_dma >> dev->enc_addr_shift);
++
++	h264_ctx->subpix_last_dma = h264_buffer->subpix_dma;
++
++	/* Configure deblocking filter buffer. */
++
++	cedrus_write(dev, VE_ENC_AVC_DEBLK_ADDR_REG, h264_ctx->deblk_dma >> dev->enc_addr_shift);
++	cedrus_write(dev, VE_ENGINE_ENC_H264_BASE + 0x9c, h264_ctx->aux_b9c_dma >> dev->enc_addr_shift);
++
++	/* Configure cyclic intra refresh. */
++
++	cedrus_write(dev, VE_ENC_AVC_CYCLIC_INTRA_REFRESH_REG, 0);
++
++	/* Configure encode parameters. */
++
++	/*
++	 * Frame num is always set to 0 here, regardless of the slice header
++	 * element value.
++	 */
++	value = VE_ENC_AVC_PARA0_FRAME_NUM(0) |
++		VE_ENC_AVC_PARA0_BETA_OFFSET_DIV2(job->slice_beta_offset_div2) |
++		VE_ENC_AVC_PARA0_ALPHA_OFFSET_DIV2(job->slice_alpha_c0_offset_div2) |
++		VE_ENC_AVC_PARA0_FIX_MODE_NUM(job->cabac_init_idc) |
++		VE_ENC_AVC_PARA0_REF_PIC_TYPE_FRAME |
++		VE_ENC_AVC_PARA0_PIC_TYPE_FRAME;
++
++	if (job->entropy_coding_mode_flag)
++		value |= VE_ENC_AVC_PARA0_ENTROPY_CODING_CABAC;
++	else
++		value |= VE_ENC_AVC_PARA0_ENTROPY_CODING_CAVLC;
++
++	switch (job->frame_type) {
++	case CEDRUS_ENC_H264_FRAME_TYPE_IDR:
++	case CEDRUS_ENC_H264_FRAME_TYPE_I:
++		value |= VE_ENC_AVC_PARA0_SLICE_TYPE_I;
++		break;
++	case CEDRUS_ENC_H264_FRAME_TYPE_P:
++		value |= VE_ENC_AVC_PARA0_SLICE_TYPE_P;
++		break;
++	}
++
++	cedrus_write(dev, VE_ENC_AVC_PARA0_REG, value);
++
++	stride_mbs_div_48 = DIV_ROUND_UP(pix_format->bytesperline / 16, 48);
++
++	cedrus_write(dev, VE_ENC_AVC_PARA1_REG,
++		     BIT(27) | /* VE_ENC_AVC_PARA1_8X8_TRANS_DIS for Baseline/Main */
++		     VE_ENC_AVC_PARA1_QP_CHROMA_OFFSET0(job->chroma_qp_index_offset) |
++		     VE_ENC_AVC_PARA1_STRIDE_MBS_DIV_48(stride_mbs_div_48) |
++		     VE_ENC_AVC_PARA1_RC_MODE_FIXED |
++		     VE_ENC_AVC_PARA1_FIXED_QP(job->qp));
++
++	cedrus_write(dev, VE_ENC_AVC_PARA2_REG, 0);
++
++	/* Dynamic motion estimation is disabled. */
++	cedrus_write(dev, VE_ENC_AVC_DYNAMIC_ME_PAR0_REG, 0);
++	cedrus_write(dev, VE_ENC_AVC_DYNAMIC_ME_PAR1_REG, 0);
++
++	/* Configure rate-control parameters. */
++
++	cedrus_write(dev, VE_ENC_AVC_RC_INIT_REG, 0);
++	cedrus_write(dev, VE_ENC_AVC_RC_MAD_TH0_REG, 0);
++	cedrus_write(dev, VE_ENC_AVC_RC_MAD_TH1_REG, 0);
++	cedrus_write(dev, VE_ENC_AVC_RC_MAD_TH2_REG, 0);
++	cedrus_write(dev, VE_ENC_AVC_RC_MAD_TH3_REG, 0);
++
++	/* Configure motion estimation parameters. */
++
++	cedrus_write(dev, VE_ENC_AVC_ME_PARA_REG,
++		     VE_ENC_AVC_ME_PARA_WB_MV_INFO_DIS |
++		     VE_ENC_AVC_ME_PARA_FME_SEARCH_LEVEL(2));
++
++	/* Clear statistics. */
++
++	cedrus_write(dev, VE_ENC_AVC_MAD_REG, 0);
++	cedrus_write(dev, VE_ENC_AVC_OVERTIME_MB_REG, 0);
++	cedrus_write(dev, VE_ENC_AVC_ME_INFO_REG, 0);
++
++	return 0;
++}
++
++static void cedrus_enc_h264_job_trigger(struct cedrus_ctx *ctx)
++{
++	struct cedrus_dev *dev = ctx->dev;
++
++	/* Enable interrupt. */
++
++	cedrus_write(dev, VE_ENC_AVC_INT_EN_REG,
++		     VE_ENC_AVC_INT_EN_STALL |
++		     VE_ENC_AVC_INT_EN_FINISH);
++
++	/* Trigger encode start. */
++
++	cedrus_write(dev, VE_ENC_AVC_STARTTRIG_REG,
++		     VE_ENC_AVC_STARTTRIG_ENCODE_MODE_H264 |
++		     VE_ENC_AVC_STARTTRIG_TYPE_ENC_START);
++}
++
++static void cedrus_enc_h264_job_finish(struct cedrus_ctx *ctx, int state)
++{
++	struct cedrus_dev *dev = ctx->dev;
++	struct vb2_v4l2_buffer *v4l2_buffer = ctx->enc->dst_buf;
++	struct vb2_buffer *vb2_buffer = &v4l2_buffer->vb2_buf;
++	struct cedrus_enc_h264_job *job = &ctx->enc->job;
++	u32 length;
++
++	if (state != VB2_BUF_STATE_DONE) {
++		vb2_set_plane_payload(vb2_buffer, 0, 0);
++		return;
++	}
++
++	length = cedrus_read(dev, VE_ENC_AVC_STM_BIT_LEN_REG);
++
++
++	WARN_ON(length % 8);
++	length /= 8;
++
++	WARN_ON(length > vb2_plane_size(vb2_buffer, 0));
++
++	vb2_set_plane_payload(vb2_buffer, 0, length);
++
++	switch (job->frame_type) {
++	case CEDRUS_ENC_H264_FRAME_TYPE_IDR:
++	case CEDRUS_ENC_H264_FRAME_TYPE_I:
++		v4l2_buffer->flags |= V4L2_BUF_FLAG_KEYFRAME;
++		break;
++	case CEDRUS_ENC_H264_FRAME_TYPE_P:
++		v4l2_buffer->flags |= V4L2_BUF_FLAG_PFRAME;
++		break;
++	}
++}
++
++/* IRQ */
++
++static int cedrus_enc_h264_irq_status(struct cedrus_ctx *ctx)
++{
++	struct cedrus_dev *dev = ctx->dev;
++	u32 status;
++
++	status = cedrus_read(dev, VE_ENC_AVC_STATUS_REG);
++	if (!(status & VE_ENC_AVC_STATUS_MASK))
++		return CEDRUS_IRQ_NONE;
++
++	if (status & VE_ENC_AVC_STATUS_FINISH)
++		return CEDRUS_IRQ_OK;
++
++	return CEDRUS_IRQ_ERROR;
++}
++
++static void cedrus_enc_h264_irq_clear(struct cedrus_ctx *ctx)
++{
++	struct cedrus_dev *dev = ctx->dev;
++
++	cedrus_write(dev, VE_ENC_AVC_STATUS_REG, VE_ENC_AVC_STATUS_MASK);
++}
++
++static void cedrus_enc_h264_irq_disable(struct cedrus_ctx *ctx)
++{
++	struct cedrus_dev *dev = ctx->dev;
++
++	cedrus_write(dev, VE_ENC_AVC_INT_EN_REG, 0);
++}
++
++static const struct v4l2_ctrl_config cedrus_enc_h264_ctrl_configs[] = {
++	/* Queue */
++
++	{
++		.id		= V4L2_CID_MIN_BUFFERS_FOR_OUTPUT,
++		.step		= 1,
++		.min		= 1,
++		.max		= 32,
++		.def		= 1,
++		.flags		= V4L2_CTRL_FLAG_VOLATILE,
++	},
++
++	/* Bitstream */
++
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_HEADER_MODE,
++		.min		= V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
++		.max		= V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
++		.def		= V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MODE,
++		.min		= V4L2_MPEG_VIDEO_MULTI_SLICE_MODE_SINGLE,
++		.max		= V4L2_MPEG_VIDEO_MULTI_SLICE_MODE_SINGLE,
++		.def		= V4L2_MPEG_VIDEO_MULTI_SLICE_MODE_SINGLE,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR,
++		.step		= 1,
++		.min		= 0,
++		.max		= 1,
++		.def		= 0,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_FRAME_SKIP_MODE,
++		.min		= V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_DISABLED,
++		.max		= V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_DISABLED,
++		.def		= V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_DISABLED,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_H264_VUI_SAR_ENABLE,
++		.def		= 0,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_H264_VUI_SAR_IDC,
++		.min		= V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_UNSPECIFIED,
++		.max		= V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_EXTENDED,
++		.def		= V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_UNSPECIFIED,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_H264_VUI_EXT_SAR_WIDTH,
++		.step		= 1,
++		.min		= 1,
++		.max		= USHRT_MAX,
++		.def		= 1,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_H264_VUI_EXT_SAR_HEIGHT,
++		.step		= 1,
++		.min		= 1,
++		.max		= USHRT_MAX,
++		.def		= 1,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++
++	/* Profile/Level */
++
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_H264_PROFILE,
++		.min		= V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE,
++		.max		= V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
++		.def		= V4L2_MPEG_VIDEO_H264_PROFILE_MAIN,
++		.menu_skip_mask	= BIT(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED) |
++				  BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_10) |
++				  BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_422) |
++				  BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_444_PREDICTIVE) |
++				  BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_10_INTRA) |
++				  BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_422_INTRA) |
++				  BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_444_INTRA) |
++				  BIT(V4L2_MPEG_VIDEO_H264_PROFILE_CAVLC_444_INTRA) |
++				  BIT(V4L2_MPEG_VIDEO_H264_PROFILE_SCALABLE_BASELINE) |
++				  BIT(V4L2_MPEG_VIDEO_H264_PROFILE_SCALABLE_HIGH) |
++				  BIT(V4L2_MPEG_VIDEO_H264_PROFILE_SCALABLE_HIGH_INTRA) |
++				  BIT(V4L2_MPEG_VIDEO_H264_PROFILE_STEREO_HIGH) |
++				  BIT(V4L2_MPEG_VIDEO_H264_PROFILE_MULTIVIEW_HIGH) |
++				  BIT(V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH),
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_H264_LEVEL,
++		.min		= V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
++		.max		= V4L2_MPEG_VIDEO_H264_LEVEL_6_2,
++		.def		= V4L2_MPEG_VIDEO_H264_LEVEL_3_1,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++
++	/* Features */
++
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE,
++		.min		= V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC,
++		.max		= V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC,
++		.def		= V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_H264_CHROMA_QP_INDEX_OFFSET,
++		.step		= 1,
++		.min		= 0,
++		.max		= 7,
++		.def		= 4,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_MODE,
++		.min		= V4L2_MPEG_VIDEO_H264_LOOP_FILTER_MODE_ENABLED,
++		.max		= V4L2_MPEG_VIDEO_H264_LOOP_FILTER_MODE_DISABLED_AT_SLICE_BOUNDARY,
++		.def		= V4L2_MPEG_VIDEO_H264_LOOP_FILTER_MODE_ENABLED,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_ALPHA,
++		.step		= 1,
++		.min		= -6,
++		.max		= 6,
++		.def		= 0,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_BETA,
++		.step		= 1,
++		.min		= -6,
++		.max		= 6,
++		.def		= 0,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++
++	/* Quality and Rate Control */
++
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_H264_MIN_QP,
++		.step		= 1,
++		.min		= 0,
++		.max		= 51,
++		.def		= 10,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_H264_MAX_QP,
++		.step		= 1,
++		.min		= 0,
++		.max		= 51,
++		.def		= 40,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP,
++		.step		= 1,
++		.min		= 0,
++		.max		= 51,
++		.def		= 26,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP,
++		.step		= 1,
++		.min		= 0,
++		.max		= 51,
++		.def		= 28,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_GOP_CLOSURE,
++		.def		= 1,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_GOP_SIZE,
++		.step		= 1,
++		.min		= 1,
++		.max		= USHRT_MAX,
++		.def		= 12,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_H264_I_PERIOD,
++		.step		= 1,
++		.min		= 1,
++		.max		= USHRT_MAX,
++		.def		= 12,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME,
++		.ops		= &cedrus_enc_ctrl_ops,
++	},
++};
++
++static const struct v4l2_frmsize_stepwise cedrus_enc_h264_frmsize = {
++	.min_width	= 16,
++	.max_width	= 4096,
++	.step_width	= 16,
++
++	.min_height	= 16,
++	.max_height	= 4096,
++	.step_height	= 16,
++};
++
++
++/* Controls */
++
++static int cedrus_enc_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct cedrus_ctx *ctx = ctrl->priv;
++
++	return cedrus_enc_h264_ctrl_prepare(ctx, ctrl);
++}
++
++static int cedrus_enc_try_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct cedrus_ctx *ctx = ctrl->priv;
++
++	return cedrus_enc_h264_ctrl_validate(ctx, ctrl);
++}
++
++static const struct v4l2_ctrl_ops cedrus_enc_ctrl_ops = {
++	.s_ctrl		= cedrus_enc_s_ctrl,
++	.try_ctrl	= cedrus_enc_try_ctrl,
++};
++
++/* Hardware configuration */
++
++static void cedrus_enc_mode_configure(struct cedrus_dev *dev)
++{
++	u32 value;
++
++	/* Disable encoder. */
++	value = cedrus_read(dev, VE_MODE);
++	value &= ~(VE_MODE_ENC_ENABLE | VE_MODE_ENC_ISP_ENABLE);
++	value |= VE_MODE_DISABLED;
++	cedrus_write(dev, VE_MODE, value);
++
++	/* Reset encoder. */
++	value = cedrus_read(dev, VE_RESET_REG);
++	value |= VE_RESET_ENCODER_RESET;
++	cedrus_write(dev, VE_RESET_REG, value);
++
++	value = cedrus_read(dev, VE_RESET_REG);
++	value &= ~VE_RESET_ENCODER_RESET;
++	cedrus_write(dev, VE_RESET_REG, value);
++
++	/* Enable encoder (clearing reset-default VE_MODE_RAMPD). */
++	value = VE_MODE_REC_WR_MODE_2MB |
++		VE_MODE_DDR_MODE_BW_128 |
++		VE_MODE_ENC_ENABLE |
++		VE_MODE_ENC_ISP_ENABLE |
++		VE_MODE_DISABLED;
++	cedrus_write(dev, VE_MODE, value);
++}
++
++static int cedrus_enc_picture_configure(struct cedrus_ctx *ctx)
++{
++	struct cedrus_dev *dev = ctx->dev;
++	struct v4l2_pix_format *pix = &ctx->src_fmt;
++	struct vb2_buffer *vb = &ctx->enc->src_buf->vb2_buf;
++	dma_addr_t luma_addr, chroma_addr;
++	unsigned int width_mbs, height_mbs, stride_mbs;
++	unsigned int w_units, h_units;
++
++	width_mbs = DIV_ROUND_UP(pix->width, 16);
++	height_mbs = DIV_ROUND_UP(pix->height, 16);
++
++	w_units = dev->enc_size_8px ? width_mbs * 2 : width_mbs;
++	h_units = dev->enc_size_8px ? height_mbs * 2 : height_mbs;
++
++	cedrus_write(dev, VE_ISP_PIC_INFO_REG,
++		     VE_ISP_PIC_INFO_WIDTH_MBS(w_units) |
++		     VE_ISP_PIC_INFO_HEIGHT_MBS(h_units));
++
++	cedrus_write(dev, VE_ISP_SCALER_SIZE_REG,
++		     VE_ISP_SCALER_SIZE_HEIGHT_MBS(h_units) |
++		     VE_ISP_SCALER_SIZE_WIDTH_MBS(w_units));
++
++	if (dev->enc_size_8px)
++		cedrus_write(dev, VE_ENGINE_ENC_H264_BASE + 0x0,
++			     VE_ISP_PIC_INFO_WIDTH_MBS(w_units) |
++			     VE_ISP_PIC_INFO_HEIGHT_MBS(h_units));
++
++	if (WARN_ON(pix->bytesperline % 16))
++		return -EINVAL;
++
++	stride_mbs = pix->bytesperline / 16;
++	cedrus_write(dev, VE_ISP_PIC_STRIDE0_REG,
++		     VE_ISP_PIC_STRIDE0_INPUT_STRIDE_MBS(stride_mbs));
++
++	cedrus_write(dev, VE_ISP_CTRL_REG,
++		     VE_ISP_CTRL_FORMAT_YUV420SP |
++		     VE_ISP_CTRL_ROTATION_0 |
++		     VE_ISP_CTRL_COLORSPACE_BT601);
++
++	luma_addr = cedrus_buf_addr(vb, pix, 0);
++	chroma_addr = cedrus_buf_addr(vb, pix, 1);
++
++	cedrus_write(dev, VE_ISP_INPUT_LUMA_ADDR_REG, luma_addr);
++	cedrus_write(dev, VE_ISP_INPUT_CHROMA0_ADDR_REG, chroma_addr);
++
++	return 0;
++}
++
++/* M2M Job & IRQ */
++
++void cedrus_enc_device_run(struct cedrus_ctx *ctx)
++{
++	struct cedrus_dev *dev = ctx->dev;
++	struct vb2_v4l2_buffer *src_buf, *dst_buf;
++	int ret;
++
++	src_buf = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
++	dst_buf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
++
++	ctx->enc->src_buf = src_buf;
++	ctx->enc->dst_buf = dst_buf;
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
++	v4l2_m2m_buf_copy_metadata(src_buf, dst_buf);
++#else
++	v4l2_m2m_buf_copy_metadata(src_buf, dst_buf, true);
++#endif
++
++	ret = cedrus_enc_h264_job_prepare(ctx);
++	if (ret)
++		goto err;
++
++	cedrus_enc_mode_configure(dev);
++
++	ret = cedrus_enc_picture_configure(ctx);
++	if (ret)
++		goto err;
++
++	ret = cedrus_enc_h264_job_configure(ctx);
++	if (ret)
++		goto err;
++
++	schedule_delayed_work(&dev->watchdog_work, msecs_to_jiffies(2000));
++	cedrus_enc_h264_job_trigger(ctx);
++
++	return;
++
++err:
++	v4l2_m2m_buf_done_and_job_finish(dev->m2m_dev, ctx->fh.m2m_ctx,
++					 VB2_BUF_STATE_ERROR);
++}
++
++irqreturn_t cedrus_enc_irq(struct cedrus_ctx *ctx)
++{
++	enum vb2_buffer_state state;
++	int status;
++
++	status = cedrus_enc_h264_irq_status(ctx);
++	if (status == CEDRUS_IRQ_NONE)
++		return IRQ_NONE;
++
++	cedrus_enc_h264_irq_disable(ctx);
++	cedrus_enc_h264_irq_clear(ctx);
++
++	state = (status == CEDRUS_IRQ_ERROR) ?
++		VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE;
++
++	cedrus_enc_h264_job_finish(ctx, state);
++	v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx,
++					 state);
++
++	return IRQ_HANDLED;
++}
++
++/* Format helpers */
++
++static void cedrus_enc_prepare_src_fmt(struct v4l2_pix_format *pix)
++{
++	unsigned int width = pix->width;
++	unsigned int height = pix->height;
++	unsigned int bytesperline = pix->bytesperline;
++
++	v4l2_apply_frmsize_constraints(&width, &height,
++				       &cedrus_enc_h264_frmsize);
++
++	if (bytesperline < width || bytesperline > (32 * width))
++		bytesperline = width;
++
++	bytesperline = ALIGN(bytesperline, 16);
++
++	pix->pixelformat = V4L2_PIX_FMT_NV12;
++	pix->width = width;
++	pix->height = height;
++	pix->bytesperline = bytesperline;
++	pix->sizeimage = bytesperline * height * 3 / 2;
++	pix->field = V4L2_FIELD_NONE;
++}
++
++static void cedrus_enc_prepare_dst_fmt(struct cedrus_ctx *ctx,
++				       struct v4l2_pix_format *pix)
++{
++	pix->pixelformat = V4L2_PIX_FMT_H264;
++	pix->width = ctx->src_fmt.width;
++	pix->height = ctx->src_fmt.height;
++	pix->bytesperline = 0;
++	pix->sizeimage = max_t(u32, SZ_1K, pix->sizeimage);
++	pix->field = V4L2_FIELD_NONE;
++	pix->colorspace = ctx->src_fmt.colorspace;
++	pix->xfer_func = ctx->src_fmt.xfer_func;
++	pix->ycbcr_enc = ctx->src_fmt.ycbcr_enc;
++	pix->quantization = ctx->src_fmt.quantization;
++}
++
++static void cedrus_enc_reset_selection(struct cedrus_ctx *ctx)
++{
++	ctx->enc->selection.left = 0;
++	ctx->enc->selection.top = 0;
++	ctx->enc->selection.width = ctx->src_fmt.width;
++	ctx->enc->selection.height = ctx->src_fmt.height;
++}
++
++/* V4L2 IOCTLs */
++
++static int cedrus_enc_querycap(struct file *file, void *priv,
++			       struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, CEDRUS_NAME, sizeof(cap->driver));
++	strscpy(cap->card, CEDRUS_NAME "-enc", sizeof(cap->card));
++	snprintf(cap->bus_info, sizeof(cap->bus_info),
++		 "platform:%s", CEDRUS_NAME);
++
++	return 0;
++}
++
++static int cedrus_enc_enum_fmt_out(struct file *file, void *priv,
++				   struct v4l2_fmtdesc *f)
++{
++	if (f->index > 0)
++		return -EINVAL;
++
++	f->pixelformat = V4L2_PIX_FMT_NV12;
++	return 0;
++}
++
++static int cedrus_enc_enum_fmt_cap(struct file *file, void *priv,
++				   struct v4l2_fmtdesc *f)
++{
++	if (f->index > 0)
++		return -EINVAL;
++
++	f->pixelformat = V4L2_PIX_FMT_H264;
++	f->flags = V4L2_FMT_FLAG_COMPRESSED |
++		   V4L2_FMT_FLAG_ENC_CAP_FRAME_INTERVAL;
++	return 0;
++}
++
++static int cedrus_enc_g_fmt_out(struct file *file, void *priv,
++				struct v4l2_format *f)
++{
++	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
++
++	f->fmt.pix = ctx->src_fmt;
++	return 0;
++}
++
++static int cedrus_enc_g_fmt_cap(struct file *file, void *priv,
++				struct v4l2_format *f)
++{
++	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
++
++	f->fmt.pix = ctx->dst_fmt;
++	return 0;
++}
++
++static int cedrus_enc_try_fmt_out(struct file *file, void *priv,
++				  struct v4l2_format *f)
++{
++	cedrus_enc_prepare_src_fmt(&f->fmt.pix);
++	return 0;
++}
++
++static int cedrus_enc_try_fmt_cap(struct file *file, void *priv,
++				  struct v4l2_format *f)
++{
++	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
++
++	cedrus_enc_prepare_dst_fmt(ctx, &f->fmt.pix);
++	return 0;
++}
++
++static int cedrus_enc_s_fmt_out(struct file *file, void *priv,
++				struct v4l2_format *f)
++{
++	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
++	struct vb2_queue *vq = v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx);
++
++	if (vb2_is_busy(vq))
++		return -EBUSY;
++
++	cedrus_enc_prepare_src_fmt(&f->fmt.pix);
++	ctx->src_fmt = f->fmt.pix;
++	cedrus_enc_reset_selection(ctx);
++	cedrus_enc_prepare_dst_fmt(ctx, &ctx->dst_fmt);
++
++	return 0;
++}
++
++static int cedrus_enc_s_fmt_cap(struct file *file, void *priv,
++				struct v4l2_format *f)
++{
++	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
++	struct vb2_queue *vq = v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx);
++
++	if (vb2_is_busy(vq))
++		return -EBUSY;
++
++	cedrus_enc_prepare_dst_fmt(ctx, &f->fmt.pix);
++	ctx->dst_fmt = f->fmt.pix;
++
++	return 0;
++}
++
++static int cedrus_enc_enum_framesizes(struct file *file, void *priv,
++				      struct v4l2_frmsizeenum *fsize)
++{
++	if (fsize->index > 0)
++		return -EINVAL;
++
++	if (fsize->pixel_format != V4L2_PIX_FMT_NV12 &&
++	    fsize->pixel_format != V4L2_PIX_FMT_H264)
++		return -EINVAL;
++
++	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
++	fsize->stepwise = cedrus_enc_h264_frmsize;
++
++	return 0;
++}
++
++static int cedrus_enc_enum_frameintervals(struct file *file, void *priv,
++					  struct v4l2_frmivalenum *fival)
++{
++	if (fival->index > 0)
++		return -EINVAL;
++
++	if (fival->pixel_format != V4L2_PIX_FMT_NV12 &&
++	    fival->pixel_format != V4L2_PIX_FMT_H264)
++		return -EINVAL;
++
++	if (fival->width < cedrus_enc_h264_frmsize.min_width ||
++	    fival->width > cedrus_enc_h264_frmsize.max_width ||
++	    fival->height < cedrus_enc_h264_frmsize.min_height ||
++	    fival->height > cedrus_enc_h264_frmsize.max_height)
++		return -EINVAL;
++
++	fival->type = V4L2_FRMIVAL_TYPE_CONTINUOUS;
++	fival->stepwise.min.numerator = 1;
++	fival->stepwise.min.denominator = USHRT_MAX;
++	fival->stepwise.max.numerator = USHRT_MAX;
++	fival->stepwise.max.denominator = 1;
++	fival->stepwise.step.numerator = 1;
++	fival->stepwise.step.denominator = 1;
++
++	return 0;
++}
++
++static int cedrus_enc_g_selection(struct file *file, void *priv,
++				  struct v4l2_selection *s)
++{
++	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
++
++	if (!V4L2_TYPE_IS_OUTPUT(s->type))
++		return -EINVAL;
++
++	switch (s->target) {
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		s->r.left = 0;
++		s->r.top = 0;
++		s->r.width = ctx->src_fmt.width;
++		s->r.height = ctx->src_fmt.height;
++		return 0;
++	case V4L2_SEL_TGT_CROP:
++		s->r = ctx->enc->selection;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int cedrus_enc_s_selection(struct file *file, void *priv,
++				  struct v4l2_selection *s)
++{
++	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
++	unsigned int width_max, height_max;
++
++	if (!V4L2_TYPE_IS_OUTPUT(s->type) || s->target != V4L2_SEL_TGT_CROP)
++		return -EINVAL;
++
++	s->r.left = round_up(s->r.left, 2);
++	s->r.top = round_up(s->r.top, 2);
++	width_max = ctx->src_fmt.width - s->r.left;
++	height_max = ctx->src_fmt.height - s->r.top;
++	s->r.width = clamp(s->r.width, 2U, width_max);
++	s->r.height = clamp(s->r.height, 2U, height_max);
++
++	ctx->enc->selection = s->r;
++	return 0;
++}
++
++static int cedrus_enc_g_parm(struct file *file, void *priv,
++			     struct v4l2_streamparm *parm)
++{
++	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
++
++	if (V4L2_TYPE_IS_OUTPUT(parm->type)) {
++		parm->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
++		parm->parm.output.timeperframe = ctx->enc->timeperframe;
++	} else {
++		parm->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
++		parm->parm.capture.timeperframe = ctx->enc->timeperframe;
++	}
++
++	return 0;
++}
++
++static int cedrus_enc_s_parm(struct file *file, void *priv,
++			     struct v4l2_streamparm *parm)
++{
++	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
++	struct v4l2_fract *tpf;
++
++	if (V4L2_TYPE_IS_OUTPUT(parm->type)) {
++		parm->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
++		tpf = &parm->parm.output.timeperframe;
++	} else {
++		parm->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
++		tpf = &parm->parm.capture.timeperframe;
++	}
++
++	if (!tpf->numerator || !tpf->denominator)
++		*tpf = ctx->enc->timeperframe;
++	else
++		ctx->enc->timeperframe = *tpf;
++
++	return 0;
++}
++
++static const struct v4l2_ioctl_ops cedrus_enc_ioctl_ops = {
++	.vidioc_querycap		= cedrus_enc_querycap,
++
++	.vidioc_enum_fmt_vid_out	= cedrus_enc_enum_fmt_out,
++	.vidioc_g_fmt_vid_out		= cedrus_enc_g_fmt_out,
++	.vidioc_try_fmt_vid_out		= cedrus_enc_try_fmt_out,
++	.vidioc_s_fmt_vid_out		= cedrus_enc_s_fmt_out,
++
++	.vidioc_enum_fmt_vid_cap	= cedrus_enc_enum_fmt_cap,
++	.vidioc_g_fmt_vid_cap		= cedrus_enc_g_fmt_cap,
++	.vidioc_try_fmt_vid_cap		= cedrus_enc_try_fmt_cap,
++	.vidioc_s_fmt_vid_cap		= cedrus_enc_s_fmt_cap,
++
++	.vidioc_enum_framesizes		= cedrus_enc_enum_framesizes,
++	.vidioc_enum_frameintervals	= cedrus_enc_enum_frameintervals,
++
++	.vidioc_g_selection		= cedrus_enc_g_selection,
++	.vidioc_s_selection		= cedrus_enc_s_selection,
++
++	.vidioc_g_parm			= cedrus_enc_g_parm,
++	.vidioc_s_parm			= cedrus_enc_s_parm,
++
++	.vidioc_reqbufs			= v4l2_m2m_ioctl_reqbufs,
++	.vidioc_querybuf		= v4l2_m2m_ioctl_querybuf,
++	.vidioc_qbuf			= v4l2_m2m_ioctl_qbuf,
++	.vidioc_expbuf			= v4l2_m2m_ioctl_expbuf,
++	.vidioc_dqbuf			= v4l2_m2m_ioctl_dqbuf,
++	.vidioc_prepare_buf		= v4l2_m2m_ioctl_prepare_buf,
++	.vidioc_create_bufs		= v4l2_m2m_ioctl_create_bufs,
++
++	.vidioc_streamon		= v4l2_m2m_ioctl_streamon,
++	.vidioc_streamoff		= v4l2_m2m_ioctl_streamoff,
++
++	.vidioc_subscribe_event		= v4l2_ctrl_subscribe_event,
++	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
++};
++
++/* VB2 Queue */
++
++static int cedrus_enc_queue_setup(struct vb2_queue *vq, unsigned int *nbufs,
++				  unsigned int *nplanes, unsigned int sizes[],
++				  struct device *alloc_devs[])
++{
++	struct cedrus_ctx *ctx = vb2_get_drv_priv(vq);
++	struct v4l2_pix_format *pix = V4L2_TYPE_IS_OUTPUT(vq->type) ?
++		&ctx->src_fmt : &ctx->dst_fmt;
++
++	if (*nplanes)
++		return sizes[0] < pix->sizeimage ? -EINVAL : 0;
++
++	*nplanes = 1;
++	sizes[0] = pix->sizeimage;
++
++	return 0;
++}
++
++static int cedrus_enc_buf_init(struct vb2_buffer *vb)
++{
++	struct cedrus_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++	struct cedrus_buffer *buf = vb2_to_cedrus_buffer(vb);
++	struct cedrus_enc_h264_buffer *enc_buf;
++	int ret;
++
++	if (!V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
++		return 0;
++
++	enc_buf = kzalloc(sizeof(*enc_buf), GFP_KERNEL);
++	if (!enc_buf)
++		return -ENOMEM;
++
++	buf->codec.enc = enc_buf;
++
++	ret = cedrus_enc_h264_buffer_setup(ctx, buf);
++	if (ret) {
++		kfree(enc_buf);
++		buf->codec.enc = NULL;
++		return ret;
++	}
++
++	return 0;
++}
++
++static void cedrus_enc_buf_cleanup(struct vb2_buffer *vb)
++{
++	struct cedrus_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++	struct cedrus_buffer *buf = vb2_to_cedrus_buffer(vb);
++
++	if (!V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) || !buf->codec.enc)
++		return;
++
++	cedrus_enc_h264_buffer_cleanup(ctx, buf);
++	kfree(buf->codec.enc);
++	buf->codec.enc = NULL;
++}
++
++static int cedrus_enc_buf_prepare(struct vb2_buffer *vb)
++{
++	struct cedrus_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++	struct v4l2_pix_format *pix = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ?
++		&ctx->src_fmt : &ctx->dst_fmt;
++
++	if (vb2_plane_size(vb, 0) < pix->sizeimage)
++		return -EINVAL;
++
++	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
++		vb2_set_plane_payload(vb, 0, pix->sizeimage);
++
++	return 0;
++}
++
++static void cedrus_enc_buf_queue(struct vb2_buffer *vb)
++{
++	struct cedrus_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++
++	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
++}
++
++static int cedrus_enc_start_streaming(struct vb2_queue *vq, unsigned int count)
++{
++	struct cedrus_ctx *ctx = vb2_get_drv_priv(vq);
++	struct cedrus_dev *dev = ctx->dev;
++	struct vb2_v4l2_buffer *buf;
++	int ret;
++
++	if (!V4L2_TYPE_IS_OUTPUT(vq->type))
++		return 0;
++
++	ret = pm_runtime_resume_and_get(dev->dev);
++	if (ret < 0)
++		goto err_return_bufs;
++
++	ret = cedrus_enc_h264_setup(ctx);
++	if (ret)
++		goto err_pm;
++
++	return 0;
++
++err_pm:
++	pm_runtime_put(dev->dev);
++err_return_bufs:
++	while ((buf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx)))
++		v4l2_m2m_buf_done(buf, VB2_BUF_STATE_QUEUED);
++
++	return ret;
++}
++
++static void cedrus_enc_stop_streaming(struct vb2_queue *vq)
++{
++	struct cedrus_ctx *ctx = vb2_get_drv_priv(vq);
++	struct vb2_v4l2_buffer *buf;
++
++	for (;;) {
++		if (V4L2_TYPE_IS_OUTPUT(vq->type))
++			buf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
++		else
++			buf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
++
++		if (!buf)
++			break;
++
++		v4l2_m2m_buf_done(buf, VB2_BUF_STATE_ERROR);
++	}
++
++	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
++		cedrus_enc_h264_cleanup(ctx);
++		pm_runtime_put(ctx->dev->dev);
++	}
++}
++
++static const struct vb2_ops cedrus_enc_qops = {
++	.queue_setup		= cedrus_enc_queue_setup,
++	.buf_init		= cedrus_enc_buf_init,
++	.buf_cleanup		= cedrus_enc_buf_cleanup,
++	.buf_prepare		= cedrus_enc_buf_prepare,
++	.buf_queue		= cedrus_enc_buf_queue,
++	.start_streaming	= cedrus_enc_start_streaming,
++	.stop_streaming		= cedrus_enc_stop_streaming,
++#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
++	.wait_prepare		= vb2_ops_wait_prepare,
++	.wait_finish		= vb2_ops_wait_finish,
++#endif
++};
++
++static int cedrus_enc_queue_init(void *priv, struct vb2_queue *src_vq,
++				 struct vb2_queue *dst_vq)
++{
++	struct cedrus_ctx *ctx = priv;
++	int ret;
++
++	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
++	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
++	src_vq->drv_priv = ctx;
++	src_vq->buf_struct_size = sizeof(struct cedrus_buffer);
++	src_vq->ops = &cedrus_enc_qops;
++	src_vq->mem_ops = &vb2_dma_contig_memops;
++	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	src_vq->lock = &ctx->dev->dev_mutex;
++	src_vq->dev = ctx->dev->dev;
++
++	ret = vb2_queue_init(src_vq);
++	if (ret)
++		return ret;
++
++	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
++	dst_vq->drv_priv = ctx;
++	dst_vq->buf_struct_size = sizeof(struct cedrus_buffer);
++	dst_vq->ops = &cedrus_enc_qops;
++	dst_vq->mem_ops = &vb2_dma_contig_memops;
++	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	dst_vq->lock = &ctx->dev->dev_mutex;
++	dst_vq->dev = ctx->dev->dev;
++
++	return vb2_queue_init(dst_vq);
++}
++
++/* File operations */
++
++static int cedrus_enc_init_ctrls(struct cedrus_ctx *ctx)
++{
++	struct v4l2_ctrl_handler *hdl = &ctx->hdl;
++	unsigned int count = ARRAY_SIZE(cedrus_enc_h264_ctrl_configs);
++	unsigned int i;
++	int ret;
++
++	ctx->enc->ctrls = kcalloc(count, sizeof(*ctx->enc->ctrls), GFP_KERNEL);
++	if (!ctx->enc->ctrls)
++		return -ENOMEM;
++	ctx->enc->ctrls_count = count;
++
++	v4l2_ctrl_handler_init(hdl, count);
++	if (hdl->error) {
++		kfree(ctx->enc->ctrls);
++		ctx->enc->ctrls = NULL;
++		return hdl->error;
++	}
++
++	for (i = 0; i < count; i++) {
++		struct v4l2_ctrl_config cfg = cedrus_enc_h264_ctrl_configs[i];
++
++		cfg.ops = &cedrus_enc_ctrl_ops;
++		ctx->enc->ctrls[i] = v4l2_ctrl_new_custom(hdl, &cfg, ctx);
++		if (hdl->error) {
++			ret = hdl->error;
++			v4l2_ctrl_handler_free(hdl);
++			kfree(ctx->enc->ctrls);
++			ctx->enc->ctrls = NULL;
++			return ret;
++		}
++	}
++
++	ret = v4l2_ctrl_handler_setup(hdl);
++	if (ret) {
++		v4l2_ctrl_handler_free(hdl);
++		kfree(ctx->enc->ctrls);
++		ctx->enc->ctrls = NULL;
++		return ret;
++	}
++
++	ctx->fh.ctrl_handler = hdl;
++	return 0;
++}
++
++static int cedrus_enc_open(struct file *file)
++{
++	struct cedrus_dev *dev = video_drvdata(file);
++	struct cedrus_ctx *ctx;
++	int ret;
++
++	if (mutex_lock_interruptible(&dev->dev_mutex))
++		return -ERESTARTSYS;
++
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx) {
++		ret = -ENOMEM;
++		goto err_unlock;
++	}
++
++	ctx->enc = kzalloc(sizeof(*ctx->enc), GFP_KERNEL);
++	if (!ctx->enc) {
++		ret = -ENOMEM;
++		goto err_free_ctx;
++	}
++
++	ctx->dev = dev;
++	ctx->is_encoder = true;
++	ctx->enc->timeperframe.numerator = 1;
++	ctx->enc->timeperframe.denominator = 25;
++
++	v4l2_fh_init(&ctx->fh, video_devdata(file));
++
++	ctx->src_fmt.width = 1280;
++	ctx->src_fmt.height = 720;
++	cedrus_enc_prepare_src_fmt(&ctx->src_fmt);
++	cedrus_enc_reset_selection(ctx);
++	cedrus_enc_prepare_dst_fmt(ctx, &ctx->dst_fmt);
++
++	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(dev->m2m_dev, ctx,
++					    cedrus_enc_queue_init);
++	if (IS_ERR(ctx->fh.m2m_ctx)) {
++		ret = PTR_ERR(ctx->fh.m2m_ctx);
++		goto err_fh_exit;
++	}
++
++	ret = cedrus_enc_init_ctrls(ctx);
++	if (ret)
++		goto err_m2m_release;
++
++	v4l2_fh_add(&ctx->fh, file);
++	mutex_unlock(&dev->dev_mutex);
++
++	return 0;
++
++err_m2m_release:
++	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
++err_fh_exit:
++	v4l2_fh_exit(&ctx->fh);
++	kfree(ctx->enc);
++err_free_ctx:
++	kfree(ctx);
++err_unlock:
++	mutex_unlock(&dev->dev_mutex);
++	return ret;
++}
++
++static int cedrus_enc_release(struct file *file)
++{
++	struct cedrus_dev *dev = video_drvdata(file);
++	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
++
++	mutex_lock(&dev->dev_mutex);
++
++	v4l2_fh_del(&ctx->fh, file);
++	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
++	v4l2_ctrl_handler_free(&ctx->hdl);
++	v4l2_fh_exit(&ctx->fh);
++	kfree(ctx->enc->ctrls);
++	kfree(ctx->enc);
++	kfree(ctx);
++
++	mutex_unlock(&dev->dev_mutex);
++
++	return 0;
++}
++
++static const struct v4l2_file_operations cedrus_enc_fops = {
++	.owner		= THIS_MODULE,
++	.open		= cedrus_enc_open,
++	.release	= cedrus_enc_release,
++	.poll		= v4l2_m2m_fop_poll,
++	.unlocked_ioctl	= video_ioctl2,
++	.mmap		= v4l2_m2m_fop_mmap,
++};
++
++static const struct video_device cedrus_enc_video_device = {
++	.name		= CEDRUS_NAME "-enc",
++	.vfl_dir	= VFL_DIR_M2M,
++	.fops		= &cedrus_enc_fops,
++	.ioctl_ops	= &cedrus_enc_ioctl_ops,
++	.minor		= -1,
++	.release	= video_device_release_empty,
++	.device_caps	= V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING,
++};
++
++int cedrus_enc_register(struct cedrus_dev *dev)
++{
++	struct video_device *vfd = &dev->enc_vfd;
++	int ret;
++
++	if (!(dev->capabilities & CEDRUS_CAPABILITY_H264_ENC))
++		return 0;
++
++	*vfd = cedrus_enc_video_device;
++	vfd->lock = &dev->dev_mutex;
++	vfd->v4l2_dev = &dev->v4l2_dev;
++	video_set_drvdata(vfd, dev);
++
++	ret = video_register_device(vfd, VFL_TYPE_VIDEO, -1);
++	if (ret) {
++		v4l2_err(&dev->v4l2_dev,
++			 "Failed to register encoder video device\n");
++		return ret;
++	}
++
++	v4l2_info(&dev->v4l2_dev,
++		  "Encoder registered as /dev/video%d\n", vfd->num);
++
++	return 0;
++}
++
++void cedrus_enc_unregister(struct cedrus_dev *dev)
++{
++	if (!(dev->capabilities & CEDRUS_CAPABILITY_H264_ENC))
++		return;
++
++	video_unregister_device(&dev->enc_vfd);
++}
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+index eb28cde..44f79db 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+@@ -28,6 +28,7 @@
+ #include <media/v4l2-mem2mem.h>
+ 
+ #include "cedrus.h"
++#include "cedrus_enc.h"
+ #include "cedrus_hw.h"
+ #include "cedrus_regs.h"
+ 
+@@ -165,6 +166,9 @@ static irqreturn_t cedrus_irq(int irq, void *data)
+ 		return IRQ_NONE;
+ 	}
+ 
++	if (ctx->is_encoder)
++		return cedrus_enc_irq(ctx);
++
+ 	status = ctx->current_codec->irq_status(ctx);
+ 	if (status == CEDRUS_IRQ_NONE)
+ 		return IRQ_NONE;
+@@ -270,6 +274,8 @@ int cedrus_hw_probe(struct cedrus_dev *dev)
+ 		return -EINVAL;
+ 
+ 	dev->capabilities = variant->capabilities;
++	dev->enc_addr_shift = variant->enc_addr_shift;
++	dev->enc_size_8px = variant->enc_size_8px;
+ 
+ 	irq_dec = platform_get_irq(dev->pdev, 0);
+ 	if (irq_dec <= 0)
+@@ -282,6 +288,14 @@ int cedrus_hw_probe(struct cedrus_dev *dev)
+ 		return ret;
+ 	}
+ 
++	if (dev->capabilities & CEDRUS_CAPABILITY_H264_ENC) {
++		ret = dma_set_mask_and_coherent(dev->dev, DMA_BIT_MASK(32));
++		if (ret) {
++			dev_err(dev->dev, "Failed to set 32-bit DMA mask\n");
++			return ret;
++		}
++	}
++
+ 	ret = of_reserved_mem_device_init(dev->dev);
+ 	if (ret && ret != -ENODEV) {
+ 		dev_err(dev->dev, "Failed to reserve memory\n");
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_regs.h b/drivers/staging/media/sunxi/cedrus/cedrus_regs.h
+index c3dcd93..f5aa3f9 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_regs.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_regs.h
+@@ -720,4 +720,226 @@
+ #define VE_AVC_REC_SLUMA		0xbbc
+ #define VE_AVC_MB_INFO			0xbc0
+ 
++/* Encoder Mode & Reset Bits */
++#define VE_ENGINE_ENC_ISP_BASE			0xa00
++#define VE_ENGINE_ENC_H264_BASE			0xb00
++
++#define VE_MODE_RAMPD				BIT(31)
++#define VE_MODE_ENC_ENABLE			BIT(7)
++#define VE_MODE_ENC_ISP_ENABLE			BIT(6)
++
++#define VE_RESET_REG				0x04
++#define VE_RESET_ENC_REQ_MASK_EN		BIT(25)
++#define VE_RESET_ENCODER_RESET			BIT(24)
++#define VE_RESET_SYNC_IDLE			BIT(9)
++#define VE_RESET_CACHE_SYNC_IDLE		BIT(8)
++
++#define VE_ISP_PIC_INFO_REG			(VE_ENGINE_ENC_ISP_BASE + 0x0)
++#define VE_ISP_PIC_INFO_WIDTH_MBS(v)		SHIFT_AND_MASK_BITS(v, 31, 16)
++#define VE_ISP_PIC_INFO_HEIGHT_MBS(v)		SHIFT_AND_MASK_BITS(v, 15, 0)
++
++#define VE_ISP_PIC_STRIDE0_REG			(VE_ENGINE_ENC_ISP_BASE + 0x4)
++#define VE_ISP_PIC_STRIDE0_INPUT_STRIDE_MBS(v)	SHIFT_AND_MASK_BITS(v, 26, 16)
++#define VE_ISP_PIC_STRIDE0_THUMB_STRIDE_MBS(v)	SHIFT_AND_MASK_BITS(v, 9, 0)
++
++#define VE_ISP_CTRL_REG				(VE_ENGINE_ENC_ISP_BASE + 0x8)
++#define VE_ISP_CTRL_FORMAT_YUV420SP		(0 << 27)
++#define VE_ISP_CTRL_FORMAT_YVU420SP		(4 << 27)
++#define VE_ISP_CTRL_FORMAT_YUV420P		(24 << 27)
++#define VE_ISP_CTRL_FORMAT_YVU420P		(26 << 27)
++#define VE_ISP_CTRL_HFLIP_EN			BIT(22)
++#define VE_ISP_CTRL_ROTATION_0			(0 << 20)
++#define VE_ISP_CTRL_ROTATION_90			(1 << 20)
++#define VE_ISP_CTRL_ROTATION_180		(2 << 20)
++#define VE_ISP_CTRL_ROTATION_270		(3 << 20)
++#define VE_ISP_CTRL_THUMB_EN			BIT(19)
++#define VE_ISP_CTRL_SCALER_EN			BIT(16)
++#define VE_ISP_CTRL_COLORSPACE_BT601		(0 << 1)
++#define VE_ISP_CTRL_COLORSPACE_BT709		(1 << 1)
++#define VE_ISP_CTRL_COLORSPACE_YCC		(2 << 1)
++#define VE_ISP_CTRL_INT_EN			BIT(0)
++
++#define VE_ISP_SCALER_SIZE_REG			(VE_ENGINE_ENC_ISP_BASE + 0x2c)
++#define VE_ISP_SCALER_SIZE_HEIGHT_MBS(v)	SHIFT_AND_MASK_BITS(v, 26, 16)
++#define VE_ISP_SCALER_SIZE_WIDTH_MBS(v)		SHIFT_AND_MASK_BITS(v, 10, 0)
++
++#define VE_ISP_OUTPUT_LUMA_ADDR_REG		(VE_ENGINE_ENC_ISP_BASE + 0x70)
++#define VE_ISP_OUTPUT_CHROMA_ADDR_REG		(VE_ENGINE_ENC_ISP_BASE + 0x74)
++#define VE_ISP_INPUT_LUMA_ADDR_REG		(VE_ENGINE_ENC_ISP_BASE + 0x78)
++#define VE_ISP_INPUT_CHROMA0_ADDR_REG		(VE_ENGINE_ENC_ISP_BASE + 0x7c)
++#define VE_ISP_INPUT_CHROMA1_ADDR_REG		(VE_ENGINE_ENC_ISP_BASE + 0x80)
++
++/* H.264 Encoder Registers */
++
++#define VE_ENC_AVC_PARA0_REG			(VE_ENGINE_ENC_H264_BASE + 0x4)
++#define VE_ENC_AVC_PARA0_EPTB_DIS		BIT(31)
++#define VE_ENC_AVC_PARA0_STUFF_ZERO_AFTER_FF_EN	BIT(30)
++#define VE_ENC_AVC_PARA0_SLICE_MODE_EN		BIT(29)
++#define VE_ENC_AVC_PARA0_REF_PIC_REORDER_FLAG	BIT(28)
++#define VE_ENC_AVC_PARA0_FRAME_NUM(v)		SHIFT_AND_MASK_BITS(v, 27, 24)
++#define VE_ENC_AVC_PARA0_BETA_OFFSET_DIV2(v)	SHIFT_AND_MASK_BITS(v, 23, 20)
++#define VE_ENC_AVC_PARA0_ALPHA_OFFSET_DIV2(v)	SHIFT_AND_MASK_BITS(v, 19, 16)
++#define VE_ENC_AVC_PARA0_IDR_PIC_ID		BIT(15)
++#define VE_ENC_AVC_PARA0_DEBLOCK_IDC_EN		(0 << 12)
++#define VE_ENC_AVC_PARA0_DEBLOCK_IDC_DIS	(1 << 12)
++#define VE_ENC_AVC_PARA0_DEBLOCK_IDC_DIS_SLICE	(2 << 12)
++#define VE_ENC_AVC_PARA0_FIX_MODE_NUM(v)	SHIFT_AND_MASK_BITS(v, 11, 10)
++#define VE_ENC_AVC_PARA0_CTX_INIT_METHOD	BIT(9)
++#define VE_ENC_AVC_PARA0_ENTROPY_CODING_CAVLC	(0 << 8)
++#define VE_ENC_AVC_PARA0_ENTROPY_CODING_CABAC	(1 << 8)
++#define VE_ENC_AVC_PARA0_SLICE_TYPE_I		(0 << 4)
++#define VE_ENC_AVC_PARA0_SLICE_TYPE_P		(1 << 4)
++#define VE_ENC_AVC_PARA0_SLICE_TYPE_P_SKIPPED	(2 << 4)
++#define VE_ENC_AVC_PARA0_SLICE_TYPE_B		(3 << 4)
++#define VE_ENC_AVC_PARA0_REF_PIC_TYPE_FRAME	(0 << 2)
++#define VE_ENC_AVC_PARA0_REF_PIC_TYPE_FIELD_TOP	(1 << 2)
++#define VE_ENC_AVC_PARA0_REF_PIC_TYPE_FIELD_BOT	(2 << 2)
++#define VE_ENC_AVC_PARA0_PIC_TYPE_FRAME		(0 << 0)
++#define VE_ENC_AVC_PARA0_PIC_TYPE_FIELD_TOP	(1 << 0)
++#define VE_ENC_AVC_PARA0_PIC_TYPE_FIELD_BOT	(2 << 0)
++
++#define VE_ENC_AVC_PARA1_REG			(VE_ENGINE_ENC_H264_BASE + 0x8)
++#define VE_ENC_AVC_PARA1_MODE_OPTIMIZE_EN	BIT(31)
++#define VE_ENC_AVC_PARA1_MODE_OPTIMIZE_PAR(v)	SHIFT_AND_MASK_BITS(v, 30, 28)
++#define VE_ENC_AVC_PARA1_CLIP_MV_EN		BIT(26)
++#define VE_ENC_AVC_PARA1_CLIP_MV_PAR(v)		SHIFT_AND_MASK_BITS(v, 25, 24)
++#define VE_ENC_AVC_PARA1_TEMP_FILTER_HIS_OUT_DIS	BIT(19)
++#define VE_ENC_AVC_PARA1_QP_CHROMA_OFFSET0(v)	SHIFT_AND_MASK_BITS(v, 18, 16)
++#define VE_ENC_AVC_PARA1_STRIDE_MBS_DIV_48(v)	SHIFT_AND_MASK_BITS(v, 13, 10)
++#define VE_ENC_AVC_PARA1_TILE32_OUTPUT_EN	BIT(9)
++#define VE_ENC_AVC_PARA1_DYNAMIC_ME_EN		BIT(8)
++#define VE_ENC_AVC_PARA1_RC_MODE_FIXED		(0 << 6)
++#define VE_ENC_AVC_PARA1_FIXED_QP(v)		SHIFT_AND_MASK_BITS(v, 5, 0)
++
++#define VE_ENC_AVC_PARA2_REG			(VE_ENGINE_ENC_H264_BASE + 0xc)
++
++#define VE_ENC_AVC_ME_PARA_REG			(VE_ENGINE_ENC_H264_BASE + 0x10)
++#define VE_ENC_AVC_ME_PARA_QPIX_SPLIT_OFF	BIT(21)
++#define VE_ENC_AVC_ME_PARA_QPIX_SMART_OFF	BIT(20)
++#define VE_ENC_AVC_ME_PARA_TPIX_TO_DRAM		BIT(19)
++#define VE_ENC_AVC_ME_PARA_DEBLK_TO_DRAM	BIT(18)
++#define VE_ENC_AVC_ME_PARA_ROI_EN		BIT(17)
++#define VE_ENC_AVC_ME_PARA_WB_MV_INFO_DIS	BIT(16)
++#define VE_ENC_AVC_ME_PARA_SPLIT_MB_DIS		BIT(15)
++#define VE_ENC_AVC_ME_PARA_INTRA_4X4_DIS	BIT(14)
++#define VE_ENC_AVC_ME_PARA_INTRA_PLAN_DIS	BIT(13)
++#define VE_ENC_AVC_ME_PARA_QUANT_THRESHOLD_DIS	BIT(12)
++#define VE_ENC_AVC_ME_PARA_QPIX_16X16_OFF_EN	BIT(11)
++#define VE_ENC_AVC_ME_PARA_SKIP_MB_DIS		BIT(9)
++#define VE_ENC_AVC_ME_PARA_ME_DIS		BIT(8)
++#define VE_ENC_AVC_ME_PARA_COARSE_COST_CTRL(v)	SHIFT_AND_MASK_BITS(v, 7, 6)
++#define VE_ENC_AVC_ME_PARA_IME_TIME_PRIO	BIT(5)
++#define VE_ENC_AVC_ME_PARA_QSMTSS_REFINE_DIS	BIT(4)
++#define VE_ENC_AVC_ME_PARA_QSMTSS_DIS		BIT(3)
++#define VE_ENC_AVC_ME_PARA_FME_SEARCH_LEVEL(v)	SHIFT_AND_MASK_BITS(v, 2, 1)
++#define VE_ENC_AVC_ME_PARA_INTRA_PRED_DIS	BIT(0)
++
++#define VE_ENC_AVC_INT_EN_REG			(VE_ENGINE_ENC_H264_BASE + 0x14)
++#define VE_ENC_AVC_INT_EN_MB_OVERTIME		BIT(2)
++#define VE_ENC_AVC_INT_EN_STALL			BIT(1)
++#define VE_ENC_AVC_INT_EN_FINISH		BIT(0)
++
++#define VE_ENC_AVC_INT_EN_VALUE			0xf
++
++#define VE_ENC_AVC_STARTTRIG_REG		(VE_ENGINE_ENC_H264_BASE + 0x18)
++#define VE_ENC_AVC_STARTTRIG_ENCODE_MODE_H264	(0 << 16)
++#define VE_ENC_AVC_STARTTRIG_ENCODE_MODE_JPEG	(1 << 16)
++#define VE_ENC_AVC_STARTTRIG_ENCODE_MODE_VP8	(2 << 16)
++#define VE_ENC_AVC_STARTTRIG_NUM_BITS(v)	SHIFT_AND_MASK_BITS(v, 13, 8)
++#define VE_ENC_AVC_STARTTRIG_TYPE_PUT_BITS	(1 << 0)
++#define VE_ENC_AVC_STARTTRIG_TYPE_BYTE_ALIGN	(2 << 0)
++#define VE_ENC_AVC_STARTTRIG_TYPE_PUT_VLCSE	(4 << 0)
++#define VE_ENC_AVC_STARTTRIG_TYPE_PUT_VLCUE	(5 << 0)
++#define VE_ENC_AVC_STARTTRIG_TYPE_ENC_START	(8 << 0)
++#define VE_ENC_AVC_STARTTRIG_TYPE_ENC_CONTINUE	(9 << 0)
++
++#define VE_ENC_AVC_STATUS_REG			(VE_ENGINE_ENC_H264_BASE + 0x1c)
++#define VE_ENC_AVC_STATUS_PUT_BITS_READY	BIT(9)
++#define VE_ENC_AVC_STATUS_OVERTIME		BIT(3)
++#define VE_ENC_AVC_STATUS_OVERTIME_MB		BIT(2)
++#define VE_ENC_AVC_STATUS_STALL			BIT(1)
++#define VE_ENC_AVC_STATUS_FINISH		BIT(0)
++#define VE_ENC_AVC_STATUS_MASK			(VE_ENC_AVC_STATUS_OVERTIME | \
++						 VE_ENC_AVC_STATUS_OVERTIME_MB | \
++						 VE_ENC_AVC_STATUS_STALL | \
++						 VE_ENC_AVC_STATUS_FINISH)
++
++#define VE_ENC_AVC_PUTBITSDATA_REG		(VE_ENGINE_ENC_H264_BASE + 0x20)
++
++#define VE_ENC_AVC_OVERTIME_MB_REG		(VE_ENGINE_ENC_H264_BASE + 0x24)
++
++#define VE_ENC_AVC_CYCLIC_INTRA_REFRESH_REG	(VE_ENGINE_ENC_H264_BASE + 0x28)
++#define VE_ENC_AVC_CYCLIC_INTRA_REFRESH_EN	BIT(31)
++#define VE_ENC_AVC_CYCLIC_INTRA_REFRESH_COL_START_MB(v) \
++	SHIFT_AND_MASK_BITS(v, 23, 16)
++#define VE_ENC_AVC_CYCLIC_INTRA_REFRESH_COL_END_MB(v) \
++	SHIFT_AND_MASK_BITS(v, 7, 0)
++
++#define VE_ENC_AVC_RC_INIT_REG			(VE_ENGINE_ENC_H264_BASE + 0x2c)
++
++#define VE_ENC_AVC_RC_MAD_TH0_REG		(VE_ENGINE_ENC_H264_BASE + 0x30)
++
++#define VE_ENC_AVC_RC_MAD_TH1_REG		(VE_ENGINE_ENC_H264_BASE + 0x34)
++
++#define VE_ENC_AVC_RC_MAD_TH2_REG		(VE_ENGINE_ENC_H264_BASE + 0x38)
++
++#define VE_ENC_AVC_RC_MAD_TH3_REG		(VE_ENGINE_ENC_H264_BASE + 0x3c)
++
++#define VE_ENC_AVC_RC_MAD_SUM_REG		(VE_ENGINE_ENC_H264_BASE + 0x40)
++
++#define VE_ENC_AVC_TEMPORAL_FILTER_PAR_REG	(VE_ENGINE_ENC_H264_BASE + 0x44)
++#define VE_ENC_AVC_TEMPORAL_FILTER_PAR_TEMPORAL_FILTER_EN	BIT(31)
++#define VE_ENC_AVC_TEMPORAL_FILTER_PAR_FIX_PIC_VAR_EN	BIT(30)
++#define VE_ENC_AVC_TEMPORAL_FILTER_PAR_PIC_VAR_TIMES_MAX_COEF(v) \
++	SHIFT_AND_MASK_BITS(v, 29, 16)
++#define VE_ENC_AVC_TEMPORAL_FILTER_PAR_MAX_COEF(v) \
++	SHIFT_AND_MASK_BITS(v, 14, 8)
++#define VE_ENC_AVC_TEMPORAL_FILTER_PAR_PIC_VAR(v) \
++	SHIFT_AND_MASK_BITS(v, 7, 0)
++
++
++#define VE_ENC_AVC_DYNAMIC_ME_PAR0_REG		(VE_ENGINE_ENC_H264_BASE + 0x48)
++#define VE_ENC_AVC_DYNAMIC_ME_PAR0_TH1(v)	SHIFT_AND_MASK_BITS(v, 25, 16)
++#define VE_ENC_AVC_DYNAMIC_ME_PAR0_TH0(v)	SHIFT_AND_MASK_BITS(v, 9, 0)
++
++#define VE_ENC_AVC_DYNAMIC_ME_PAR1_REG		(VE_ENGINE_ENC_H264_BASE + 0x4c)
++#define VE_ENC_AVC_DYNAMIC_ME_PAR1_TH3(v)	SHIFT_AND_MASK_BITS(v, 25, 16)
++#define VE_ENC_AVC_DYNAMIC_ME_PAR1_TH2(v)	SHIFT_AND_MASK_BITS(v, 9, 0)
++
++#define VE_ENC_AVC_MAD_REG			(VE_ENGINE_ENC_H264_BASE + 0x50)
++#define VE_ENC_AVC_RESIDUAL_BITS_REG		(VE_ENGINE_ENC_H264_BASE + 0x54)
++#define VE_ENC_AVC_HEADER_BITS_REG		(VE_ENGINE_ENC_H264_BASE + 0x58)
++
++#define VE_ENC_AVC_ME_INFO_REG			(VE_ENGINE_ENC_H264_BASE + 0x5c)
++#define VE_ENC_AVC_MV_BUF_ADDR_REG		(VE_ENGINE_ENC_H264_BASE + 0x60)
++
++#define VE_ENC_AVC_STM_START_ADDR_REG		(VE_ENGINE_ENC_H264_BASE + 0x80)
++#define VE_ENC_AVC_STM_END_ADDR_REG		(VE_ENGINE_ENC_H264_BASE + 0x84)
++#define VE_ENC_AVC_STM_BIT_OFFSET_REG		(VE_ENGINE_ENC_H264_BASE + 0x88)
++#define VE_ENC_AVC_STM_BIT_MAX_REG		(VE_ENGINE_ENC_H264_BASE + 0x8c)
++#define VE_ENC_AVC_STM_BIT_LEN_REG		(VE_ENGINE_ENC_H264_BASE + 0x90)
++
++#define VE_ENC_AVC_REF0_ADDR_Y_REG		(VE_ENGINE_ENC_H264_BASE + 0xa0)
++#define VE_ENC_AVC_REF0_ADDR_C_REG		(VE_ENGINE_ENC_H264_BASE + 0xa4)
++#define VE_ENC_AVC_REF1_ADDR_Y_REG		(VE_ENGINE_ENC_H264_BASE + 0xa8)
++#define VE_ENC_AVC_REF1_ADDR_C_REG		(VE_ENGINE_ENC_H264_BASE + 0xac)
++
++#define VE_ENC_AVC_REC_ADDR_Y_REG		(VE_ENGINE_ENC_H264_BASE + 0xb0)
++#define VE_ENC_AVC_REC_ADDR_C_REG		(VE_ENGINE_ENC_H264_BASE + 0xb4)
++
++#define VE_ENC_AVC_SUBPIX_ADDR_LAST_REG		(VE_ENGINE_ENC_H264_BASE + 0xb8)
++#define VE_ENC_AVC_SUBPIX_ADDR_NEW_REG		(VE_ENGINE_ENC_H264_BASE + 0xbc)
++
++#define VE_ENC_AVC_MB_INFO_ADDR_REG		(VE_ENGINE_ENC_H264_BASE + 0xc0)
++#define VE_ENC_AVC_DEBLK_ADDR_REG		(VE_ENGINE_ENC_H264_BASE + 0xc4)
++
++#define VE_ENC_AVC_TFCNT_ADDR_REG		(VE_ENGINE_ENC_H264_BASE + 0xc8)
++
++#define VE_ENC_AVC_ROI_QP_OFFSET_REG		(VE_ENGINE_ENC_H264_BASE + 0xcc)
++#define VE_ENC_AVC_ROI_0_AREA_REG		(VE_ENGINE_ENC_H264_BASE + 0xd0)
++#define VE_ENC_AVC_ROI_1_AREA_REG		(VE_ENGINE_ENC_H264_BASE + 0xd4)
++#define VE_ENC_AVC_ROI_2_AREA_REG		(VE_ENGINE_ENC_H264_BASE + 0xd8)
++#define VE_ENC_AVC_ROI_3_AREA_REG		(VE_ENGINE_ENC_H264_BASE + 0xdc)
++
++
+ #endif
+-- 
+2.56.1
+

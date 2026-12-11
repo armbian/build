@@ -20,6 +20,9 @@
 # so power-loss or mid-run failure reruns firstlogin on next boot.
 FIRSTLOGIN_SUCCESS=0
 _firstlogin_cleanup() {
+	# locale-gen runs in the background (set_timezone_and_locales). The login after
+	# this setup needs the locale.
+	[[ -n "${LOCALE_GEN_PID:-}" ]] && wait "${LOCALE_GEN_PID}" 2> /dev/null
 	if [ "$FIRSTLOGIN_SUCCESS" = "1" ]; then
 		rm -f /root/.not_logged_in_yet
 		sync -f /root 2>/dev/null || sync
@@ -33,10 +36,61 @@ trap _firstlogin_cleanup EXIT
 # instead — cleanup runs fully, then exit.
 trap '_firstlogin_cleanup; exit' HUP INT TERM
 
+# armbian-firstrun-gui images defer the root filesystem resize until the first login is done.
+# Run it before the reboot checks that follow. PRESET_DEFER_ROOTFS_RESIZE=1: the wizard can
+# still copy the small system to another drive, it starts the resize itself:
+#   rm -f /root/.defer_rootfs_resize; systemctl restart armbian-resize-filesystem
+# Without that, the next boot resizes (no first login is pending then).
+release_rootfs_resize() {
+	[[ -f /root/.defer_rootfs_resize ]] || return 0
+	[[ "${PRESET_DEFER_ROOTFS_RESIZE}" == 1 ]] && return 0
+	rm -f /root/.defer_rootfs_resize
+	# Wait for it: the reboot check below reads /var/run/resize2fs-reboot.
+	echo -e "\nResizing the root filesystem. On a large drive this takes some minutes.\n"
+	systemctl restart armbian-resize-filesystem || true
+}
+
+# PRESET_DEFER_ROOTFS_RESIZE=1: the wizard still shows its install page after the setup.
+# A display manager takes the screen from it. The units in this file start when the
+# wizard ends: armbian-firstrun-gui.service (ExecStopPost) or start_desktop_later below.
+DESKTOP_START_FILE=/run/armbian-firstrun-gui.start-later
+
+# Start the desktop units now, or after the wizard.
+start_desktop() {
+	if [[ "${PRESET_DEFER_ROOTFS_RESIZE}" == 1 ]]; then
+		printf '%s\n' "$@" >> "${DESKTOP_START_FILE}"
+		return 0
+	fi
+	ignore_logout_stop
+	systemctl --no-block start "$@" 2> /dev/null
+}
+
+# A display manager stops getty@tty1 and with it this login. systemctl can still run then:
+# its end by SIGTERM or SIGHUP prints "Terminated" or "Hangup" on the console.
+# This script ends the login itself.
+ignore_logout_stop() {
+	trap '' TERM HUP
+}
+
+# A display manager takes the screen: end the root login on tty1. Only on tty1 itself:
+# the wizard runs this script on a pseudo terminal and reads exit code 1 as a failure.
+logout_console() {
+	[[ "$(tty)" == /dev/tty1 ]] && who -la | grep root | grep -q tty1 && exit 1
+}
+
+# The wizard ended: start the units that start_desktop kept.
+start_desktop_later() {
+	[[ -f "${DESKTOP_START_FILE}" ]] || return 0
+	ignore_logout_stop
+	xargs -r systemctl --no-block start < "${DESKTOP_START_FILE}" 2> /dev/null
+	rm -f "${DESKTOP_START_FILE}"
+}
+
 check_abort() {
 
 	echo -e "\nDisabling user account creation procedure\n"
 	FIRSTLOGIN_SUCCESS=1
+	release_rootfs_resize
 	if [[ ${USER_SHELL} == zsh ]]; then
 		printf "\nYou selected \e[0;91mZSH\x1B[0m as your default shell. If you want to use it right away, please logout and login! \n\n"
 	fi
@@ -371,6 +425,20 @@ geolocate() {
 	return 1
 }
 
+# Install the translations for locale $1 on desktop images. armbian-config
+# picks the packages for /etc/default/locale. Without a network, or with an
+# armbian-config that does not have the command, the setup continues.
+install_translations() {
+	# The translations of the system language, then the removal of the preloaded
+	# translations of other languages: a service, in the background after this
+	# setup. Not in a live session: the installed system runs it at its first boot.
+	[[ "${desktop_dm:-none}" != none ]] || return 0
+	[[ -f /lib/systemd/system/armbian-desktop-translations.service ]] || return 0
+	systemctl enable --quiet armbian-desktop-translations.service 2> /dev/null || return 0
+	systemctl start --no-block armbian-desktop-translations.service 2> /dev/null || true
+	return 0
+}
+
 set_timezone_and_locales() {
 
 	# Grab this machine's public IP address
@@ -542,9 +610,11 @@ set_timezone_and_locales() {
 		fi
 	fi
 
-	# Grab IP once again if not found
-	sleep 3
-	[[ -z "$PUBLIC_IP" && -n "$WIFI_DEVICE" ]] && PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
+	# Grab IP once again if not found: a new wireless connection needs a moment.
+	if [[ -z "$PUBLIC_IP" && -n "$WIFI_DEVICE" ]]; then
+		sleep 3
+		PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
+	fi
 
 	# Geolocation. A failed lookup yields no usable values.
 	IFS='|' read -r TZDATA CCODE < <(geolocate)
@@ -651,25 +721,11 @@ set_timezone_and_locales() {
 			return 1
 		fi
 		echo -e "Generating locales: \x1B[92m${LOCALES}\x1B[0m"
-		locale-gen "${LOCALES}" > /dev/null 2>&1
-
-		# setting detected locales only for user (idempotent)
-		for rcfile in /home/"$RealUserName"/.bashrc /home/"$RealUserName"/.xsessionrc; do
-			if [[ ! -e "$rcfile" ]]; then
-				# Create empty file with proper ownership before appending; leave
-				# ownership alone if the file already exists (user may have customized).
-				touch -- "$rcfile"
-				chown -- "$RealUserName":"$RealUserName" "$rcfile"
-			fi
-			if ! grep -q "^export LC_ALL=$LOCALES" "$rcfile" 2>/dev/null; then
-				{
-					cat -- "$rcfile"
-					echo "export LC_ALL=$LOCALES"
-					echo "export LANG=$LOCALES"
-					echo "export LANGUAGE=$LOCALES"
-				} > "${rcfile}.tmp" && atomic_write "${rcfile}.tmp" "$rcfile" "" "$RealUserName:$RealUserName" || return 1
-			fi
-		done
+		# In the background: the rest of the setup runs meanwhile. The EXIT trap waits.
+		locale-gen "${LOCALES}" > /dev/null 2>&1 &
+		LOCALE_GEN_PID=$!
+		# /etc/default/locale sets the language for all sessions.
+		install_translations "${LOCALES}"
 
 	fi
 }
@@ -811,8 +867,9 @@ add_user() {
 
 			# Hardware and desktop groups: EXTRA_GROUPS in /etc/adduser.conf, the groups adduser gives
 			# every new normal user (set by the BSP). Then the admin groups, for the first user only.
+			# Not docker or disk: each gives root without a password.
 			user_groups=$(sed -n 's/^[[:space:]]*EXTRA_GROUPS[[:space:]]*=[[:space:]]*//p' /etc/adduser.conf 2> /dev/null | tail -n 1 | tr -d "\"'")
-			for additionalgroup in ${user_groups:-audio video plugdev input dialout netdev bluetooth render users games i2c gpio spi} sudo disk tty systemd-journal ssh docker; do
+			for additionalgroup in ${user_groups:-audio video plugdev input dialout netdev bluetooth render users games i2c gpio spi} sudo systemd-journal ssh; do
 				usermod -aG "${additionalgroup}" "${RealUserName}" 2> /dev/null
 			done
 
@@ -1096,8 +1153,11 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 	fi
 	# tty1 with a screen and the text wizard: the setup starts at once, as the graphical
 	# wizard on desktop images. Other consoles (serial) wait for Enter: nobody may watch them.
+	# A credential preset keeps the text wizard off. Then tty1 waits for Enter too: an ssh
+	# login cannot take the plain questions over, and a board without a monitor has a screen.
 	firstlogin_now=0
 	if [[ "$(tty)" == /dev/tty1 ]] && command -v armbian-firstrun-gui > /dev/null &&
+		[[ -z "${PRESET_ROOT_PASSWORD}${PRESET_USER_NAME}${PRESET_USER_PASSWORD}" ]] &&
 		{ compgen -G '/dev/dri/card*' > /dev/null || [[ -e /dev/fb0 ]]; }; then
 		firstlogin_now=1
 	fi
@@ -1200,6 +1260,7 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 			break
 		done
 		if [[ ${wizard_rc} == 0 && ! -f /root/.not_logged_in_yet ]]; then
+			start_desktop_later
 			# A desktop started: a console login ends. Else the login shows the motd.
 			# The setup links display-manager.service and starts it with --no-block: the
 			# link counts, the unit can still be activating.
@@ -1305,6 +1366,10 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 	# COSMIC login screen on greetd.
 	if [[ -f /usr/lib/systemd/system/cosmic-greeter.service ]]; then
 		desktop_dm="cosmic-greeter"
+	fi
+	# Cutefish login screen.
+	if [[ -f /usr/bin/cutefish-dm ]]; then
+		desktop_dm="cutefish-dm"
 	fi
 
 	echo -e "\nWaiting for system to finish booting ..."
@@ -1660,6 +1725,7 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 	# remove the marker; subsequent failures (DM startup, etc.) should not
 	# force a full firstlogin rerun.
 	FIRSTLOGIN_SUCCESS=1
+	release_rootfs_resize
 
 	# Git and GitHub setup last: dotfiles applied before it can bring a .gitconfig.
 	# Settings that exist stay. A failure does not stop the first login.
@@ -1722,6 +1788,10 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		[[ -x $(command -v sway) ]] && sed -i "s/user-session.*/user-session=sway/" /etc/lightdm/lightdm.conf.d/11-armbian.conf
 		[[ -x $(command -v sway) ]] && sed -i "s/user-session.*/user-session=sway/" /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf
 
+		# select labwc session
+		[[ -x $(command -v labwc) ]] && sed -i "s/user-session.*/user-session=labwc/" /etc/lightdm/lightdm.conf.d/11-armbian.conf
+		[[ -x $(command -v labwc) ]] && sed -i "s/user-session.*/user-session=labwc/" /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf
+
 		# select xmonad session. The xmonad package ships two of them:
 		# xmonad.desktop runs the window manager bare, while
 		# gnome-flashback-xmonad.desktop runs it inside a GNOME Flashback
@@ -1747,15 +1817,14 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		else
 			echo -e "\n\e[1m\e[39mNow starting desktop environment...\x1B[0m\n"
 			sleep 1
-			systemctl --no-block start lightdm 2>/dev/null
+			start_desktop lightdm
 			if [ -f /root/.desktop_autologin ]; then
 				rm /root/.desktop_autologin
 			else
 				systemctl -q enable armbian-disable-autologin.timer
-				systemctl start armbian-disable-autologin.timer
+				start_desktop armbian-disable-autologin.timer
 			fi
-			# logout if logged at console
-			who -la | grep root | grep -q tty1 && exit 1
+			logout_console
 		fi
 
 	elif [[ "${desktop_dm}" == "gdm3" ]] && [ -n "$RealName" ]; then
@@ -1776,17 +1845,14 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		else
 			echo -e "\n\e[1m\e[39mNow starting desktop environment...\x1B[0m\n"
 			sleep 1
-			systemctl --no-block start gdm3 2>/dev/null
+			start_desktop gdm3
 			if [ -f /root/.desktop_autologin ]; then
 				rm /root/.desktop_autologin
 			else
-				(
-					sleep 20
-					sed -i "s/AutomaticLoginEnable.*/AutomaticLoginEnable = false/" /etc/gdm3/custom.conf
-				) &
+				systemctl -q enable armbian-disable-autologin.timer
+				start_desktop armbian-disable-autologin.timer
 			fi
-			# logout if logged at console
-			who -la | grep root | grep -q tty1 && exit 1
+			logout_console
 		fi
 	elif [[ "${desktop_dm}" == "sddm" ]] && [ -n "$RealName" ]; then
 
@@ -1825,15 +1891,16 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		EOF
 		echo -e "\n\e[1m\e[39mNow starting desktop environment via ${desktop_dm}...\x1B[0m\n"
 		systemctl enable sddm 2>/dev/null
-		systemctl --no-block start sddm 2>/dev/null
+		start_desktop sddm
 
 		if [ -f /root/.desktop_autologin ]; then
-				rm /root/.desktop_autologin
+			rm /root/.desktop_autologin
 		else
+			# Start it now: sddm would log in again at the next boot.
 			systemctl -q enable armbian-disable-autologin.timer
+			start_desktop armbian-disable-autologin.timer
 		fi
-		# logout if logged at console
-		who -la | grep root | grep -q tty1 && exit 1
+		logout_console
 
 	elif [[ "${desktop_dm}" == "cosmic-greeter" ]] && [ -n "$RealName" ]; then
 
@@ -1853,16 +1920,36 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		systemctl daemon-reload
 
 		echo -e "\n\e[1m\e[39mNow starting desktop environment via ${desktop_dm}...\x1B[0m\n"
-		systemctl --no-block start cosmic-greeter 2>/dev/null
+		start_desktop cosmic-greeter
 
 		if [ -f /root/.desktop_autologin ]; then
 			rm /root/.desktop_autologin
 		else
 			# Start it now: greetd would log in again at the next boot.
-			systemctl -q enable --now armbian-disable-autologin.timer
+			systemctl -q enable armbian-disable-autologin.timer
+			start_desktop armbian-disable-autologin.timer
 		fi
-		# logout if logged at console
-		who -la | grep root | grep -q tty1 && exit 1
+		logout_console
+
+	elif [[ "${desktop_dm}" == "cutefish-dm" ]] && [ -n "$RealName" ]; then
+
+		# 1st run goes without login. The package does not ship this file.
+		printf '[Autologin]\nUser=%s\nSession=cutefish-wayland\n' "$RealUserName" > /etc/cutefish-dm.conf
+		# The package leaves the service disabled. --force takes the
+		# display-manager.service alias from a different display manager.
+		systemctl enable --force cutefish-dm 2>/dev/null
+
+		echo -e "\n\e[1m\e[39mNow starting desktop environment via ${desktop_dm}...\x1B[0m\n"
+		start_desktop cutefish-dm
+
+		if [ -f /root/.desktop_autologin ]; then
+			rm /root/.desktop_autologin
+		else
+			# Start it now: cutefish-dm would log in again at the next boot.
+			systemctl -q enable armbian-disable-autologin.timer
+			start_desktop armbian-disable-autologin.timer
+		fi
+		logout_console
 
 	else
 		# no display manager detected -> clear screen and show motd

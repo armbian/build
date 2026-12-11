@@ -48,24 +48,21 @@ function artifact_armbian-bsp-cli_prepare_version() {
 	do_normalize_src_path="no" calculate_hash_for_variables "${vars_to_hash_no_normalize[@]}" # don't normalize
 	declare hash_vars_no_normalize="${hash_variables}"
 
+	# The board files as they are, comments included: any change to them makes a new version.
+	declare hash_files="undetermined" # will be set by calculate_hash_for_files()
+	# shellcheck disable=SC2086 # SOURCED_BOARD_CONFIGS_FILENAME_LIST is a space-separated list of paths
+	calculate_hash_for_files ${SOURCED_BOARD_CONFIGS_FILENAME_LIST}
+	declare hash_board_files="${hash_files}"
+
 	declare -a vars_to_hash=(
 		"has_bootscript: ${bootscript_info[has_bootscript]}"
 		"has_extlinux: ${bootscript_info[has_extlinux]}"
 		"UBOOT_FW_ENV: ${UBOOT_FW_ENV}"                               # not included in bootscript
 		"KEEP_ORIGINAL_OS_RELEASE: ${KEEP_ORIGINAL_OS_RELEASE:-"no"}" # /etc/os-release
-		"BOARDFAMILY: ${BOARDFAMILY}"                                 # /etc/armbian-release
-		"LINUXFAMILY: ${LINUXFAMILY}"                                 # /etc/armbian-release
-		"IMAGE_TYPE: ${IMAGE_TYPE}"                                   # /etc/armbian-release
-		"BOARD_TYPE: ${BOARD_TYPE}"                                   # /etc/armbian-release
-		"INITRD_ARCH: ${INITRD_ARCH}"                                 # /etc/armbian-release
-		"KERNEL_IMAGE_TYPE: ${KERNEL_IMAGE_TYPE}"                     # /etc/armbian-release
-		"VENDOR: ${VENDOR}"                                           # /etc/armbian-release
-		"VENDORCOLOR: ${VENDORCOLOR}"                                 # /etc/armbian-release
-		"OVERLAY_DIR: ${OVERLAY_DIR}"                                 # /etc/armbian-release
-		"KERNEL_TARGET: ${KERNEL_TARGET}"                             # /etc/armbian-release
-		"KERNEL_TEST_TARGET: ${KERNEL_TEST_TARGET}"                   # /etc/armbian-release
-		"BOOT_SOC: ${BOOT_SOC}"                                       # /etc/armbian-release # See https://github.com/armbian/build/pull/6411
-		"hash_vars_no_normalize: ${hash_vars_no_normalize}"           # The non-normalized part, above
+		# /etc/armbian-release as the package writes it, without the build repository commit: it changes with every commit
+		"armbian-release: $(armbian_bsp_cli_release_file | sed '/^BUILD_REPOSITORY_COMMIT=/d')"
+		"board files: ${hash_board_files}"
+		"hash_vars_no_normalize: ${hash_vars_no_normalize}" # The non-normalized part, above
 	)
 	declare hash_variables="undetermined" # will be set by calculate_hash_for_variables(), which normalizes the input
 	calculate_hash_for_variables "${vars_to_hash[@]}"

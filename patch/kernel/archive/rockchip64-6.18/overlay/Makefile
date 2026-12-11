@@ -52,6 +52,7 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3566-opp-2ghz.dtbo \
 	rockchip-rk3566-eltay-rm66-pdm.dtbo \
 	rockchip-rk3566-eltay-rm66-pocketterm35-touch-5d.dtbo \
+	rockchip-rk3566-eltay-rm66-usb-gadget.dtbo \
 	rockchip-rk3566-i2c3-m0.dtbo \
 	rockchip-rk3566-i2c4-m0.dtbo \
 	rockchip-rk3566-pwm7.dtbo \
@@ -64,6 +65,7 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3568-dshanpi-r1-disable-pcie.dtbo \
 	rockchip-rk3568-nanopi-r5c-leds.dtbo \
 	rockchip-rk3568-nanopi-r5s-leds.dtbo \
+	rockchip-rk3568-odroidm1-display-vu8m.dtbo \
 	rockchip-rk3568-hk-i2c0.dtbo \
 	rockchip-rk3568-hk-i2c1.dtbo \
 	rockchip-rk3568-hk-pwm1.dtbo \
@@ -87,6 +89,7 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3588-can2-m0.dtbo \
 	rockchip-rk3588-can2-m1.dtbo \
 	rockchip-rk3588-i2c8-m2.dtbo \
+	rockchip-rk3588-ir-m0.dtbo \
 	rockchip-rk3588-pwm0-m0.dtbo \
 	rockchip-rk3588-pwm0-m1.dtbo \
 	rockchip-rk3588-pwm0-m2.dtbo \
@@ -124,13 +127,15 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3588-uart7-m2.dtbo \
 	rockchip-rk3588-uart8-m1.dtbo \
 	rockchip-rk3588-rkvenc-overlay.dtbo \
+	rockchip-rk3588-rkvenc-dual.dtbo \
 	rockchip-rk3588-nanopi-m6-spi-nor-flash.dtbo \
 	rockchip-rk3588-nanopi-m6-display-dsi1-yx35.dtbo \
 	rockchip-rk3588-nanopc-t6-mmc-frequency.dtbo \
 	rockchip-rk3588-odroidm2-weather-board-zero.dtbo \
 	rockchip-rk3588-odroidm2-display-vu8s.dtbo \
 	rockchip-rk3588-orangepi-5-ap6275p.dtbo \
-	rockchip-rk3588-orangepi-5-ultra-ap6611s.dtbo
+	rockchip-rk3588-orangepi-5-ultra-ap6611s.dtbo \
+	rockchip-rk3588-orangepi-5-ultra-rkvenc-dual.dtbo
 
 scr-$(CONFIG_ARCH_ROCKCHIP) += \
        rockchip-fixup.scr \

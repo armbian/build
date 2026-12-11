@@ -69,6 +69,7 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3568-dshanpi-r1-disable-pcie.dtbo \
 	rockchip-rk3568-nanopi-r5c-leds.dtbo \
 	rockchip-rk3568-nanopi-r5s-leds.dtbo \
+	rockchip-rk3568-odroidm1-display-vu8m.dtbo \
 	rockchip-rk3568-hk-i2c0.dtbo \
 	rockchip-rk3568-hk-i2c1.dtbo \
 	rockchip-rk3568-hk-pwm1.dtbo \
@@ -92,6 +93,7 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3588-can2-m0.dtbo \
 	rockchip-rk3588-can2-m1.dtbo \
 	rockchip-rk3588-i2c8-m2.dtbo \
+	rockchip-rk3588-ir-m0.dtbo \
 	rockchip-rk3588-mekotronics-r58x-pro-lcd.dtbo \
 	rockchip-rk3588-pwm0-m0.dtbo \
 	rockchip-rk3588-pwm0-m1.dtbo \
@@ -130,6 +132,7 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3588-uart7-m2.dtbo \
 	rockchip-rk3588-uart8-m1.dtbo \
 	rockchip-rk3588-rkvenc-overlay.dtbo \
+	rockchip-rk3588-rkvenc-dual.dtbo \
 	rockchip-rk3588-nanopi-m6-spi-nor-flash.dtbo \
 	rockchip-rk3588-nanopi-m6-display-dsi1-yx35.dtbo \
 	rockchip-rk3588-nanopc-t6-mmc-frequency.dtbo \

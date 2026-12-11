@@ -1,0 +1,585 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 13:19:07 +0000
+Subject: PCI: sky1-cix: fix AER interrupt storms
+
+On an Orange Pi 6 the NVMe root port's non-fatal AER line (aer_nf)
+sometimes fires nonstop right after link training, with every AER
+status register clear. The handler returned IRQ_HANDLED and logged two
+lines per interrupt to the console with the AER lock held, which ended
+in a hard lockup (7.x) or a silent reset under load (6.18).
+
+The cause: local error register 0 bit 31, the LTSSM-transition
+indication, latches unmasked on that line and nothing acks it, so the
+level interrupt never drops.
+
+- Ack the LTSSM-transition indication on the AER lines the way the
+  local IRQ handler does (AXI slave indication bit, LTSSM status
+  channels, then the latched bit), and treat it as handled.
+- Clear latched local errors that are masked from the local interrupt
+  but still latch.
+- Guard against any other cause: read root, correctable and
+  uncorrectable status and DEVSTA first; if none shows an error, return
+  IRQ_NONE (rate-limited warning). Each AER line keeps its own count:
+  after a burst of 64 such interrupts on a line (a gap of more than 1 s
+  resets it), disable that line and re-enable it 2 s later, up to 5
+  times per line; the count starts again when the last re-enable was
+  more than 10 minutes ago, so occasional bursts over a long uptime do
+  not use it up.
+- Set the guard up at probe, before the probe thread can release the
+  driver. On remove and in sky1_pcie_disable_irq(), disable the AER
+  lines that were requested first (waiting for running handlers), then
+  cancel the pending re-enables, so none can run afterwards.
+- Rate-limit the remaining AER logging, including the status messages
+  of the RC and EP AER handlers, and print the summary after dropping
+  the lock; the per-interrupt dev_sts prints become dev_dbg.
+- Write the Root Error Command back to the AER capability, with the
+  value it had before the handler cleared the enables. The restore
+  went 0x2c into the PCIe capability (Link Capabilities 2), so the
+  register stayed at zero after the first error the root port reported
+  about itself.
+- sky1_pcie_get_ep_pci_dev(): return NULL when there is no bus to walk
+  (nothing behind the root port, or an AER interrupt before the host
+  bridge is registered) instead of dereferencing NULL.
+- Log the local/AER IRQ numbers at probe.
+
+Developed and tested on the Sky1-Linux copy of this driver, whose AER
+code is the same as here apart from register-base and helper names. On an
+Orange Pi 6 (ACPI boot) on 7.3.5 the condition was hit at boot
+("aer_nf: LTSSM transition indication latched ... cleared" four times)
+and the storm never started. The guard and the latched-error clear alone,
+on 6.18.64, took the board from silent resets under build load to an hour
+of build + stress load with none. This port builds against v7.3.6 with
+config-7.3.defconfig.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ drivers/pci/controller/cadence/pci-sky1-cix.c | 319 +++++++++-
+ drivers/pci/controller/cadence/pci-sky1-cix.h |  13 +
+ 2 files changed, 300 insertions(+), 32 deletions(-)
+
+diff --git a/drivers/pci/controller/cadence/pci-sky1-cix.c b/drivers/pci/controller/cadence/pci-sky1-cix.c
+index 111111111111..222222222222 100644
+--- a/drivers/pci/controller/cadence/pci-sky1-cix.c
++++ b/drivers/pci/controller/cadence/pci-sky1-cix.c
+@@ -306,7 +306,8 @@ static struct pci_dev *sky1_pcie_get_ep_pci_dev(struct sky1_pcie *pcie)
+ 	u16 vid = 0, pid = 0;
+ 
+ 	bridge = pci_host_bridge_from_priv(pcie->cdns_pcie_rc);
+-	if (!bridge)
++	/* no root bus before the host bridge is registered */
++	if (!bridge || !bridge->bus)
+ 		return NULL;
+ 
+ 	list_for_each_entry(child, &bridge->bus->children, node) {
+@@ -315,12 +316,15 @@ static struct pci_dev *sky1_pcie_get_ep_pci_dev(struct sky1_pcie *pcie)
+ 			break;
+ 		}
+ 	}
++	/* nothing behind the root port */
++	if (!root_bus)
++		return NULL;
+ 
+ 	list_for_each_entry(pdev, &root_bus->devices, bus_list) {
+ 		if (PCI_SLOT(pdev->devfn) == 0) {
+ 			pci_read_config_word(pdev, PCI_VENDOR_ID, &vid);
+ 			pci_read_config_word(pdev, PCI_DEVICE_ID, &pid);
+-			dev_info(dev, "ep vid = 0x%04x, pid = 0x%04x\n", vid, pid);
++			dev_info_ratelimited(dev, "ep vid = 0x%04x, pid = 0x%04x\n", vid, pid);
+ 			ep_pdev = pdev;
+ 		}
+ 	}
+@@ -509,27 +513,28 @@ static void sky1_pcie_handle_rp_aer_irq(struct sky1_pcie *pcie)
+ 	u32 corr_val = 0;
+ 	u32 uncorr_val = 0;
+ 	u32 reg32 = 0;
++	u32 root_cmd;
+ 
+ 	reg_base = pcie->reg_base + CDNS_PCIE_HPA_RP_BASE;
+ 	aer_offset =
+ 		sky1_cdns_pcie_find_ext_capability(reg_base, PCI_EXT_CAP_ID_ERR);
+ 	if (!aer_offset) {
+-		dev_err(dev, "RC no aer capability\n");
++		dev_err_ratelimited(dev, "RC no aer capability\n");
+ 		return;
+ 	}
+ 
+ 	offset = sky1_cdns_pcie_find_capability(reg_base, PCI_CAP_ID_EXP);
+ 	if (!offset) {
+-		dev_err(dev, "RC no pci capability\n");
++		dev_err_ratelimited(dev, "RC no pci capability\n");
+ 		return;
+ 	}
+ 
+ 	uncorr_val = readl(reg_base + aer_offset + PCI_ERR_UNCOR_STATUS);
+ 	corr_val = readl(reg_base + aer_offset + PCI_ERR_COR_STATUS);
+ 	dev_sts = readl(reg_base + offset + PCI_EXP_DEVCTL);
+-	dev_info(dev, "RC's dev_sts: 0x%08x\n", dev_sts);
++	dev_dbg(dev, "RC's dev_sts: 0x%08x\n", dev_sts);
+ 	if (uncorr_val) {
+-		dev_err(dev, "RC's PCI_ERR_UNCOR_STATUS: 0x%x\n", uncorr_val);
++		dev_err_ratelimited(dev, "RC's PCI_ERR_UNCOR_STATUS: 0x%x\n", uncorr_val);
+ 		if (!pcie->aer_uncor_dump) {
+ 			/* if happend uncorrectable error, dump once phy registers */
+ 			pcie->aer_uncor_dump = true;
+@@ -538,7 +543,7 @@ static void sky1_pcie_handle_rp_aer_irq(struct sky1_pcie *pcie)
+ 			panic("sky1: PCIe occured uncorrectable error\n");
+ 	}
+ 	if (corr_val)
+-		dev_info(dev, "RC's PCI_ERR_COR_STATUS: 0x%x\n", corr_val);
++		dev_info_ratelimited(dev, "RC's PCI_ERR_COR_STATUS: 0x%x\n", corr_val);
+ 
+ 	if (dev_sts & (PCI_EXP_DEVSTA_FED << 16))
+ 		aer_stats->rp_total_fatal_errs++;
+@@ -548,9 +553,9 @@ static void sky1_pcie_handle_rp_aer_irq(struct sky1_pcie *pcie)
+ 		aer_stats->rp_total_cor_errs++;
+ 
+ 	/* Disable Root's interrupt in response */
+-	reg32 = readl(reg_base + aer_offset + PCI_ERR_ROOT_COMMAND);
+-	reg32 &= ~(PCI_ERR_ROOT_CMD_COR_EN | PCI_ERR_ROOT_CMD_NONFATAL_EN |
+-		   PCI_ERR_ROOT_CMD_FATAL_EN);
++	root_cmd = readl(reg_base + aer_offset + PCI_ERR_ROOT_COMMAND);
++	reg32 = root_cmd & ~(PCI_ERR_ROOT_CMD_COR_EN | PCI_ERR_ROOT_CMD_NONFATAL_EN |
++			     PCI_ERR_ROOT_CMD_FATAL_EN);
+ 	writel(reg32, reg_base + aer_offset + PCI_ERR_ROOT_COMMAND);
+ 
+ 	dev_sts &= ~0;
+@@ -564,11 +569,8 @@ static void sky1_pcie_handle_rp_aer_irq(struct sky1_pcie *pcie)
+ 	/* Clear status bits for uncorrectable errors */
+ 	writel(uncorr_val, reg_base + aer_offset + PCI_ERR_UNCOR_STATUS);
+ 
+-	/* Enable Root's interrupt in response */
+-	reg32 = readl(reg_base + aer_offset + PCI_ERR_ROOT_COMMAND);
+-	reg32 |= PCI_ERR_ROOT_CMD_COR_EN | PCI_ERR_ROOT_CMD_NONFATAL_EN |
+-		 PCI_ERR_ROOT_CMD_FATAL_EN;
+-	writel(reg32, reg_base + offset + PCI_ERR_ROOT_COMMAND);
++	/* Put Root's interrupt enables back as they were */
++	writel(root_cmd, reg_base + aer_offset + PCI_ERR_ROOT_COMMAND);
+ }
+ 
+ static void sky1_pcie_handle_ep_aer_irq(struct sky1_pcie *pcie)
+@@ -584,19 +586,19 @@ static void sky1_pcie_handle_ep_aer_irq(struct sky1_pcie *pcie)
+ 
+ 	ep_pdev = sky1_pcie_get_ep_pci_dev(pcie);
+ 	if (!ep_pdev) {
+-		dev_err(dev, "can't find ep pci_dev\n");
++		dev_err_ratelimited(dev, "can't find ep pci_dev\n");
+ 		return;
+ 	}
+ 
+ 	aer_offset = pci_find_ext_capability(ep_pdev, PCI_EXT_CAP_ID_ERR);
+ 	if (!aer_offset) {
+-		dev_err(dev, "EP no aer capability\n");
++		dev_err_ratelimited(dev, "EP no aer capability\n");
+ 		return;
+ 	}
+ 
+ 	offset = pci_find_capability(ep_pdev, PCI_CAP_ID_EXP);
+ 	if (!offset) {
+-		dev_err(dev, "EP no pci capability\n");
++		dev_err_ratelimited(dev, "EP no pci capability\n");
+ 		return;
+ 	}
+ 
+@@ -605,11 +607,11 @@ static void sky1_pcie_handle_ep_aer_irq(struct sky1_pcie *pcie)
+ 	pci_read_config_dword(ep_pdev, aer_offset + PCI_ERR_COR_STATUS,
+ 			      &corr_val);
+ 	pci_read_config_dword(ep_pdev, offset + PCI_EXP_DEVCTL, &dev_sts);
+-	dev_info(dev, "EP's dev_sts: 0x%08x\n", dev_sts);
++	dev_dbg(dev, "EP's dev_sts: 0x%08x\n", dev_sts);
+ 	if (uncorr_val)
+-		dev_err(dev, "EP's PCI_ERR_UNCOR_STATUS: 0x%x\n", uncorr_val);
++		dev_err_ratelimited(dev, "EP's PCI_ERR_UNCOR_STATUS: 0x%x\n", uncorr_val);
+ 	if (corr_val)
+-		dev_info(dev, "EP's PCI_ERR_COR_STATUS: 0x%x\n", corr_val);
++		dev_info_ratelimited(dev, "EP's PCI_ERR_COR_STATUS: 0x%x\n", corr_val);
+ 
+ 	if (dev_sts & (PCI_EXP_DEVSTA_FED << 16))
+ 		aer_stats->ep_total_fatal_errs++;
+@@ -626,12 +628,161 @@ static void sky1_pcie_handle_ep_aer_irq(struct sky1_pcie *pcie)
+ 			       uncorr_val);
+ }
+ 
++/*
++ * Local errors that sky1_pcie_enable_local_irq() masks from the local IRQ
++ * (PHY error, replay timeouts, FC errors, ...). They are latched in
++ * I_LOCAL_ERR_STS_REG0 and only the local IRQ handler ever cleared that
++ * register, so a latched one (seen after a PHY-ready retry) stayed set while
++ * the AER lines kept firing with nothing in the AER registers.
++ * Clear and report them; returns the bits that were set.
++ */
++#define SKY1_LOCAL_AER_BITS	(LOCAL_INT_AER | LOCAL_ERR_NFTTO)
++
++static u32 sky1_pcie_clear_local_aer(struct sky1_pcie *pcie, const char *when)
++{
++	void __iomem *reg_base = pcie->reg_base + CDNS_PCIE_HPA_RP_BASE;
++	u32 raw = readl(reg_base + I_LOCAL_ERR_STS_REG0);
++	u32 sta = raw & SKY1_LOCAL_AER_BITS;
++	int i;
++
++	/*
++	 * Bit 31 is the LTSSM-transition indication (channels set up by
++	 * sky1_pcie_enable_indicatbit_int()). On the board it was latched, and
++	 * not masked, while aer_nf stormed: this line carries it, and nothing
++	 * acked it. Ack it the way the local IRQ handler does, but quietly:
++	 * release the AXI slave indication bit, clear the LTSSM status
++	 * channels, then the latched bit.
++	 */
++	if (raw & BIT(LOCAL_ERR_LTSSTTRAN)) {
++		u32 lt = sky1_pcie_ctrl_readl_reg(pcie, LTSSM_TRANS_DEBUG_CTRL_STATUS);
++		u32 axi = cdns_pcie_readl(pcie->cdns_pcie, AXI_SLAVE_CTRL);
++
++		cdns_pcie_writel(pcie->cdns_pcie, AXI_SLAVE_CTRL, axi & ~BIT(0));
++		sky1_pcie_ctrl_writel_reg(pcie, LTSSM_TRANS_DEBUG_CTRL_STATUS, lt | 0xff);
++		writel(BIT(LOCAL_ERR_LTSSTTRAN), reg_base + I_LOCAL_ERR_STS_REG0);
++		dev_info_ratelimited(pcie->dev,
++			"%s: LTSSM transition indication latched (ltssm status 0x%08x, axi ctrl 0x%08x), cleared\n",
++			when, lt, axi);
++	}
++
++	if (sta) {
++		writel(sta, reg_base + I_LOCAL_ERR_STS_REG0);
++		for (i = 0; i < 32; i++)
++			if (sta & BIT(i))
++				dev_warn_ratelimited(pcie->dev, "%s: local err0 %s latched, cleared\n",
++						     when, sky1_local_err_msg(PCIE_LOCAL_ERR0, i));
++	}
++	return sta | (raw & BIT(LOCAL_ERR_LTSSTTRAN));
++}
++
++static const char *sky1_pcie_aer_irq_name(struct sky1_pcie *pcie, int irq)
++{
++	if (irq == pcie->aer_c_irq)
++		return "aer_c";
++	if (irq == pcie->aer_f_irq)
++		return "aer_f";
++	if (irq == pcie->aer_nf_irq)
++		return "aer_nf";
++	return "?";
++}
++
++/*
++ * Give up on an AER line after this many interrupts in a row that found no
++ * error status anywhere: nothing here can clear the source, and on 7.3 the
++ * line was seen re-firing forever (1730 times in 19 s) until a hard lockup.
++ */
++#define SKY1_AER_SPURIOUS_LIMIT		64
++/*
++ * On the board the storm is a burst while the link comes up (64 interrupts in
++ * about 0.16 s on aer_nf), so switch the line back on after a pause instead
++ * of losing that error class for the whole boot. Give up after a few bursts.
++ */
++#define SKY1_AER_REARM_DELAY_MS		2000
++#define SKY1_AER_REARM_MAX		5
++/*
++ * Bursts that are this far apart are not one storm: start counting the
++ * re-enables again, or a line that sees a burst now and then (a link
++ * retrain, a resume) would be lost for good after the sixth one of an uptime.
++ */
++#define SKY1_AER_REARM_FORGET		(10 * 60 * HZ)
++
++static struct sky1_aer_guard *sky1_pcie_aer_guard(struct sky1_pcie *pcie, int irq)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(pcie->aer_guard); i++)
++		if (pcie->aer_guard[i].irq == irq)
++			return &pcie->aer_guard[i];
++	return NULL;
++}
++
++static void sky1_pcie_aer_rearm_fn(struct work_struct *work)
++{
++	struct sky1_aer_guard *g = container_of(to_delayed_work(work),
++						struct sky1_aer_guard, rearm_work);
++	struct sky1_pcie *pcie = g->pcie;
++	unsigned long flags;
++	bool rearm;
++
++	spin_lock_irqsave(&pcie->aer_lock, flags);
++	rearm = g->rearm_pending;
++	g->rearm_pending = false;
++	if (rearm) {
++		g->off = false;
++		g->spurious = 0;
++	}
++	spin_unlock_irqrestore(&pcie->aer_lock, flags);
++	if (!rearm)
++		return;
++	dev_info(pcie->dev, "AER irq %d (%s): re-enabled (%u/%u)\n", g->irq,
++		 sky1_pcie_aer_irq_name(pcie, g->irq), g->rearms,
++		 SKY1_AER_REARM_MAX);
++	enable_irq(g->irq);
++}
++
++/*
++ * Stop the AER lines and any pending re-enable. disable_irq() waits for a
++ * running handler, so no handler can queue rearm_work after the cancel. A line
++ * the guard had switched off "for a while" is disabled twice at this point;
++ * drop the guard's count so a later enable_irq() really enables it.
++ * A line that was never requested (remove after a probe that failed early)
++ * has no handler and no re-enable to stop.
++ */
++static void sky1_pcie_aer_stop(struct sky1_pcie *pcie)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(pcie->aer_guard); i++)
++		if (pcie->aer_guard[i].requested)
++			disable_irq(pcie->aer_guard[i].irq);
++	for (i = 0; i < ARRAY_SIZE(pcie->aer_guard); i++) {
++		struct sky1_aer_guard *g = &pcie->aer_guard[i];
++		unsigned long flags;
++		bool pending;
++
++		if (!g->requested)
++			continue;
++		cancel_delayed_work_sync(&g->rearm_work);
++		spin_lock_irqsave(&pcie->aer_lock, flags);
++		pending = g->rearm_pending;
++		g->rearm_pending = false;
++		if (pending) {
++			g->off = false;
++			g->spurious = 0;
++		}
++		spin_unlock_irqrestore(&pcie->aer_lock, flags);
++		if (pending)
++			enable_irq(g->irq);
++	}
++}
++
+ static irqreturn_t sky1_pcie_aer_irq_handler(int irq, void *arg)
+ {
+ 	struct sky1_pcie *pcie = arg;
+ 	void __iomem *reg_base;
+ 	u16 aer_offset = 0;
+-	u32 sta, source_id;
++	u8 cap_offset;
++	u32 sta, source_id, corr, uncorr, devsta = 0;
+ 	unsigned long flags;
+ 	irqreturn_t ret;
+ #define _AER_ERR_STATUS_MASK                             \
+@@ -643,17 +794,90 @@ static irqreturn_t sky1_pcie_aer_irq_handler(int irq, void *arg)
+ 	aer_offset =
+ 		sky1_cdns_pcie_find_ext_capability(reg_base, PCI_EXT_CAP_ID_ERR);
+ 	if (!aer_offset) {
+-		dev_err(pcie->dev, "RC no aer capability\n");
+-		ret = IRQ_NONE;
+-		goto unlock;
++		spin_unlock_irqrestore(&pcie->aer_lock, flags);
++		dev_err_ratelimited(pcie->dev, "RC no aer capability\n");
++		return IRQ_NONE;
+ 	}
+ 
+ 	sta = readl(reg_base + aer_offset + PCI_ERR_ROOT_STATUS);
++	source_id = readl(reg_base + aer_offset + PCI_ERR_ROOT_ERR_SRC);
++	corr = readl(reg_base + aer_offset + PCI_ERR_COR_STATUS);
++	uncorr = readl(reg_base + aer_offset + PCI_ERR_UNCOR_STATUS);
++	cap_offset = sky1_cdns_pcie_find_capability(reg_base, PCI_CAP_ID_EXP);
++	if (cap_offset)
++		devsta = readl(reg_base + cap_offset + PCI_EXP_DEVCTL) >> 16;
++
++	if (!sta && !corr && !uncorr &&
++	    !(devsta & (PCI_EXP_DEVSTA_CED | PCI_EXP_DEVSTA_NFED |
++			PCI_EXP_DEVSTA_FED))) {
++		struct sky1_aer_guard *g = sky1_pcie_aer_guard(pcie, irq);
++		bool cut = false, rearm = false;
++		unsigned int n;
++		u32 local;
++
++		/* A latched local (non-AER-capability) error is a source we can clear. */
++		local = sky1_pcie_clear_local_aer(pcie, sky1_pcie_aer_irq_name(pcie, irq));
++		if (local & SKY1_LOCAL_AER_BITS) {
++			if (g)
++				g->spurious = 0;
++			spin_unlock_irqrestore(&pcie->aer_lock, flags);
++			return IRQ_HANDLED;
++		}
++		if (!g) {
++			spin_unlock_irqrestore(&pcie->aer_lock, flags);
++			return local ? IRQ_HANDLED : IRQ_NONE;
++		}
++
++		/*
++		 * Nothing latched (not ours, or a source we cannot clear), or only
++		 * the LTSSM indication: both count towards the guard below, so a
++		 * link that keeps changing state cannot hold the CPU either.
++		 */
++		if (time_after(jiffies, g->last + HZ))
++			g->spurious = 0;	/* only bursts count */
++		g->last = jiffies;
++		n = ++g->spurious;
++		if (n >= SKY1_AER_SPURIOUS_LIMIT && !g->off) {
++			cut = true;
++			g->off = true;
++			if (g->rearms &&
++			    time_after(jiffies, g->last_rearm + SKY1_AER_REARM_FORGET))
++				g->rearms = 0;
++			rearm = g->rearms < SKY1_AER_REARM_MAX;
++			if (rearm) {
++				g->rearms++;
++				g->last_rearm = jiffies;
++				g->rearm_pending = true;
++			}
++		}
++		spin_unlock_irqrestore(&pcie->aer_lock, flags);
++
++		if (!local)
++			dev_warn_ratelimited(pcie->dev,
++				"spurious AER irq %d (%s), no error status (%u in a row)\n",
++				irq, sky1_pcie_aer_irq_name(pcie, irq), n);
++		if (cut) {
++			dev_err(pcie->dev,
++				"AER irq %d (%s): %u interrupts with no error status, disabling it%s\n",
++				irq, sky1_pcie_aer_irq_name(pcie, irq), n,
++				rearm ? " for a while" : " for good");
++			disable_irq_nosync(irq);
++			if (rearm)
++				schedule_delayed_work(&g->rearm_work,
++					msecs_to_jiffies(SKY1_AER_REARM_DELAY_MS));
++		}
++		return local ? IRQ_HANDLED : IRQ_NONE;
++	}
++	{
++		struct sky1_aer_guard *g = sky1_pcie_aer_guard(pcie, irq);
++
++		if (g)
++			g->spurious = 0;
++	}
++
+ 	/* Clear root error status */
+ 	writel(sta, (reg_base + aer_offset + PCI_ERR_ROOT_STATUS));
+-	source_id = readl(reg_base + aer_offset + PCI_ERR_ROOT_ERR_SRC);
+ 
+-	dev_info(pcie->dev, "root err status =0x%x,id = 0x%x", sta, source_id );
+ 	if (!(sta & _AER_ERR_STATUS_MASK))
+ 		/* local AER error flow */
+ 		sky1_pcie_handle_rp_aer_irq(pcie);
+@@ -663,11 +887,32 @@ static irqreturn_t sky1_pcie_aer_irq_handler(int irq, void *arg)
+ 
+ 	ret = IRQ_HANDLED;
+ 
+-unlock:
+ 	spin_unlock_irqrestore(&pcie->aer_lock, flags);
++	dev_info_ratelimited(pcie->dev,
++		"AER irq %d (%s): root err status 0x%x, source id 0x%x, cor 0x%x, uncor 0x%x\n",
++		irq, sky1_pcie_aer_irq_name(pcie, irq), sta, source_id, corr, uncorr);
+ 	return ret;
+ }
+ 
++/*
++ * Set up the guard before anything can fail in a way that ends in
++ * sky1_pcie_remove(): sky1_pcie_really_probe() releases the driver when the
++ * controller reset fails, before the interrupts are requested.
++ */
++static void sky1_pcie_aer_guard_init(struct sky1_pcie *pcie)
++{
++	int i;
++
++	spin_lock_init(&pcie->aer_lock);
++	pcie->aer_guard[0].irq = pcie->aer_c_irq;
++	pcie->aer_guard[1].irq = pcie->aer_f_irq;
++	pcie->aer_guard[2].irq = pcie->aer_nf_irq;
++	for (i = 0; i < ARRAY_SIZE(pcie->aer_guard); i++) {
++		pcie->aer_guard[i].pcie = pcie;
++		INIT_DELAYED_WORK(&pcie->aer_guard[i].rearm_work, sky1_pcie_aer_rearm_fn);
++	}
++}
++
+ static int sky1_pcie_request_irq(struct sky1_pcie *pcie)
+ {
+ 	int ret = -1;
+@@ -683,16 +928,18 @@ static int sky1_pcie_request_irq(struct sky1_pcie *pcie)
+ 		return ret;
+ 	}
+ 
+-	spin_lock_init(&pcie->aer_lock);
+ 	ret = devm_request_threaded_irq(pcie->dev, pcie->aer_c_irq, NULL,
+ 					sky1_pcie_aer_irq_handler, IRQF_ONESHOT,
+ 					"pcie-aer-c", pcie);
++	pcie->aer_guard[0].requested = !ret;
+ 	ret = devm_request_threaded_irq(pcie->dev, pcie->aer_f_irq, NULL,
+ 					sky1_pcie_aer_irq_handler, IRQF_ONESHOT,
+ 					"pcie-aer-f", pcie);
++	pcie->aer_guard[1].requested = !ret;
+ 	ret = devm_request_threaded_irq(pcie->dev, pcie->aer_nf_irq, NULL,
+ 					sky1_pcie_aer_irq_handler, IRQF_ONESHOT,
+ 					"pcie-aer-nf", pcie);
++	pcie->aer_guard[2].requested = !ret;
+ 	if (ret) {
+ 		dev_err(pcie->dev,
+ 			"failed to request PCIe AER IRQ\n");
+@@ -704,14 +951,16 @@ static int sky1_pcie_request_irq(struct sky1_pcie *pcie)
+ 
+ static void sky1_pcie_disable_irq(struct sky1_pcie *pcie)
+ {
++	/* AER lines first, then their pending re-enables (see sky1_pcie_aer_stop()). */
++	sky1_pcie_aer_stop(pcie);
+ 	disable_irq(pcie->local_irq);
+-	disable_irq(pcie->aer_c_irq);
+-	disable_irq(pcie->aer_f_irq);
+-	disable_irq(pcie->aer_nf_irq);
+ }
+ 
+ static void sky1_pcie_enable_irq(struct sky1_pcie *pcie, bool en)
+ {
++	/* Do not start with errors latched during PHY bring-up. */
++	if (en)
++		sky1_pcie_clear_local_aer(pcie, "irq enable");
+ 	/* local (some error status) */
+ 	sky1_pcie_enable_local_irq(pcie, en);
+ 	sky1_pcie_enable_indicatbit_int(pcie, en);
+@@ -1549,6 +1798,10 @@ static int sky1_pcie_parse_aer_irq(struct sky1_pcie *pcie)
+ 	/* AER uncorrectable non fatal*/
+ 	pcie->aer_nf_irq = platform_get_irq_byname(pdev, "aer_nf");
+ 
++	dev_info(dev, "irqs: local %d, aer_c %d, aer_f %d, aer_nf %d\n",
++		 pcie->local_irq, pcie->aer_c_irq, pcie->aer_f_irq,
++		 pcie->aer_nf_irq);
++
+ 	return 0;
+ }
+ 
+@@ -2450,6 +2703,7 @@ static int sky1_pcie_probe(struct platform_device *pdev)
+ 	ret = sky1_pcie_parse_property(pdev, pcie);
+ 	if (ret < 0)
+ 		return -EINVAL;
++	sky1_pcie_aer_guard_init(pcie);
+ 
+ 	ret = sky1_pcie_en_ep_power(pcie, true);
+ 	if (ret < 0)
+@@ -2549,6 +2803,7 @@ static int sky1_pcie_remove(struct platform_device *pdev)
+ 	struct sky1_pcie *pcie = platform_get_drvdata(pdev);
+ 	struct device *dev = &pdev->dev;
+ 
++	sky1_pcie_aer_stop(pcie);
+ 	sky1_pcie_enable_irq(pcie, false);
+ 	pci_ecam_free(pcie->cfg);
+ 	pm_runtime_put(dev);
+diff --git a/drivers/pci/controller/cadence/pci-sky1-cix.h b/drivers/pci/controller/cadence/pci-sky1-cix.h
+index 111111111111..222222222222 100644
+--- a/drivers/pci/controller/cadence/pci-sky1-cix.h
++++ b/drivers/pci/controller/cadence/pci-sky1-cix.h
+@@ -156,6 +156,19 @@ struct sky1_pcie {
+ 	struct mutex pme_mutex;
+ 	struct sky1_aer_stats aer_stats;
+ 	bool aer_uncor_dump;
++	/* spurious-interrupt guard, one per AER line (aer_c, aer_f, aer_nf) */
++	struct sky1_aer_guard {
++		struct sky1_pcie *pcie;
++		int irq;
++		unsigned int spurious;	/* interrupts in a row with no error status */
++		unsigned long last;	/* jiffies of the last one */
++		unsigned int rearms;	/* times the line was switched back on */
++		unsigned long last_rearm;	/* jiffies of the last time */
++		bool off;		/* switched off by the guard */
++		bool rearm_pending;	/* rearm_work will switch it back on */
++		bool requested;		/* the interrupt was requested */
++		struct delayed_work rearm_work;
++	} aer_guard[3];
+ 
+ 	struct phy *pcie_phy;
+ 	struct workqueue_struct *wk;
+-- 
+Armbian
+

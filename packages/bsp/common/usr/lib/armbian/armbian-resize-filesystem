@@ -11,6 +11,22 @@
 . /lib/lsb/init-functions
 . /usr/lib/armbian/armbian-common
 
+# growroot is off for the first boot (deferred resize): grow the partition online, as growroot does.
+do_growpart()
+{
+	local partdev=$1
+	local disk index
+	disk=$(lsblk -n -d -o PKNAME "$partdev")
+	index=$(< "/sys/class/block/${partdev##*/}/partition")
+	echo -e "\n### [growpart] Running 'growpart /dev/$disk $index' now...\n"
+	growpart "/dev/$disk" "$index"
+	local rc=$?
+	# Exit code 1 means "no change".
+	[[ $rc -le 1 ]] && return 0
+	echo "growpart failed (exit code $rc): the next boot tries again"
+	return 1
+}
+
 do_expand_partition()
 {
 	local partdev=$1
@@ -131,6 +147,15 @@ do_expand_partition()
 	echo -e "Old partition table:\n"
 	cat /proc/partitions
 
+	# fdisk deletes and creates the partition: on GPT, the new one has another name,
+	# type and PARTUUID. Keep them, to put them back after fdisk.
+	local partlabel="" parttypeid="" partuuid=""
+	if [[ "$(sfdisk --dump $diskdev 2> /dev/null | awk '/^label:/ {print $2}')" == gpt ]]; then
+		partlabel=$(sfdisk --part-label $diskdev $partindex 2> /dev/null)
+		parttypeid=$(sfdisk --part-type $diskdev $partindex 2> /dev/null)
+		partuuid=$(sfdisk --part-uuid $diskdev $partindex 2> /dev/null)
+	fi
+
 	# Start resizing
 	echo -e "\nExecuting fdisk:"
 	local partnum=$(parted $diskdev unit s print -sm | awk 'END{print NR-2}')
@@ -157,6 +182,11 @@ do_expand_partition()
 			echo w
 		} | fdisk $diskdev
 	fi
+
+	# Put back the GPT name, type and PARTUUID: a boot by PARTUUID must find the partition.
+	[[ -n "$parttypeid" ]] && sfdisk --no-reread --no-tell-kernel --part-type $diskdev $partindex "$parttypeid"
+	[[ -n "$partuuid" ]] && sfdisk --no-reread --no-tell-kernel --part-uuid $diskdev $partindex "$partuuid"
+	[[ -n "$partlabel" ]] && sfdisk --no-reread --no-tell-kernel --part-label $diskdev $partindex "$partlabel"
 
 	echo -e "\nExecuting partprobe:"
 	# Workaround for Kernel bug in 5.8.y and up. Ignore partprobe returning error and inticating that fs is not expended while it is
@@ -231,6 +261,9 @@ do_expand_filesystem()
 		btrfs)
 			echo "Running 'btrfs filesystem resize max $mountpoint' now..."
 			btrfs filesystem resize max $mountpoint
+			# A root cloned from the ISO image has one metadata copy. Make it two.
+			# soft: no work when the metadata has two copies already.
+			btrfs balance start -mconvert=dup,soft $mountpoint
 			;;
 		nilfs2)
 			echo "Running 'nilfs-resize -v -y $partdev' now..."
@@ -263,6 +296,16 @@ main()
 		exit 0
 	fi
 
+	# armbian-firstrun-gui images: the first login decides about the resize. armbian-firstlogin
+	# removes the flag and runs this service again. Without a pending first login, resize now.
+	if [[ -f /root/.defer_rootfs_resize ]]; then
+		if [[ -f /root/.not_logged_in_yet ]]; then
+			echo "$(date) | resize deferred until the first login"
+			exit 0
+		fi
+		rm -f /root/.defer_rootfs_resize
+	fi
+
 	# Logging header
 	CPU_ARCH=$(lscpu | awk '/Architecture/ {print $2}')
 	DISTRO_ARCH=$(dpkg --print-architecture)
@@ -272,12 +315,24 @@ main()
 	# trim any btrfs subvolume identifier given in square brackets (e.g. /dev/mapper/armbian-root[/@])
 	local rootdev=$(findmnt -n -o SOURCE / | sed 's~\[.*\]~~') # i.e. /dev/mmcblk0p1, /dev/sda1 or /dev/mapper/armbian-root
 
+	# A live medium: / is an overlay, without a partition to grow.
+	if [[ "$(findmnt -n -o FSTYPE /)" == overlay ]]; then
+		echo "root is an overlay: nothing to resize"
+		systemctl disable armbian-resize-filesystem
+		exit 0
+	fi
+
 	# check for crypt
 	local cryptname=""
 	if [[ "$(lsblk -n -d -o TYPE $rootdev)" == "crypt" ]]; then
 		local cryptname=$(lsblk -n -d -o NAME $rootdev) # i.e. armbian-root
-		local parent_uuid=$(cat /etc/crypttab | awk "{if(\$1 == \"$cryptname\"){print \$2}}" | sed 's/UUID=//')
-		local parentdev=$(blkid -U $parent_uuid) # i.e. /dev/mmcblk0p1 or /dev/sda1
+		# The device under the open mapping. A clone has the same LUKS UUID:
+		# blkid -U can return the clone on another disk.
+		local parentdev=$(cryptsetup status "$cryptname" | awk '/^ *device:/ {print $2}') # i.e. /dev/mmcblk0p1 or /dev/sda1
+		if [[ ! -b "$parentdev" ]]; then
+			local parent_uuid=$(cat /etc/crypttab | awk "{if(\$1 == \"$cryptname\"){print \$2}}" | sed 's/UUID=//')
+			parentdev=$(blkid -U $parent_uuid)
+		fi
 
 		do_expand_partition "$parentdev"
 
@@ -290,13 +345,23 @@ main()
 		# in this case do nothing here, just run resize2fs (growroot does not handle that).
 		# Note: it can't handle crypt device
 		if [[ -f /usr/share/initramfs-tools/hooks/growroot ]] || [[ -f /usr/share/initramfs-tools/scripts/local-bottom/growroot ]]; then
-			echo "partition resize skipped: growroot detected."
+			if [[ -f /root/.defer_rootfs_growroot ]]; then
+				# Error: keep growroot off and this service on, so the next boot tries again.
+				do_growpart "$rootdev" || exit 1
+			else
+				echo "partition resize skipped: growroot detected."
+			fi
 		else
 			do_expand_partition "$rootdev"
 		fi
 	fi
 
 	do_expand_filesystem "$rootdev" "/"
+
+	# The deferred resize switched growroot off for the first boot. Later boots use it again.
+	if [[ -f /root/.defer_rootfs_growroot ]]; then
+		rm -f /etc/growroot-disabled /root/.defer_rootfs_growroot
+	fi
 
 	# disable itself
 	[[ ! -f /var/run/resize2fs-reboot ]] && systemctl disable armbian-resize-filesystem

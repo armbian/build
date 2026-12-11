@@ -14,4 +14,17 @@ function post_armbian_repo_customize_image__install_armbian_firstrun_gui() {
 		return 0
 	fi
 	chroot_sdcard_apt_get_install armbian-firstrun-gui
+	# INSTALL_CLONE_SUPPORTED (family config): the wizard can copy the system to another drive.
+	# Elsewhere the resize runs at boot, as before.
+	if [[ "${INSTALL_CLONE_SUPPORTED:-no}" != "yes" ]]; then
+		display_alert "armbian-firstrun-gui" "no copy to another drive on ${BOARD}: resize at boot" "info"
+		return 0
+	fi
+	# The first login resizes the root filesystem: the wizard can still copy the small image to another drive.
+	touch "${SDCARD}/root/.defer_rootfs_resize"
+	# GRUB images grow the root partition in the initramfs (growroot). Switch it off until then.
+	# The same check as armbian-resize-filesystem.
+	if [[ -f "${SDCARD}/usr/share/initramfs-tools/hooks/growroot" || -f "${SDCARD}/usr/share/initramfs-tools/scripts/local-bottom/growroot" ]]; then
+		touch "${SDCARD}/etc/growroot-disabled" "${SDCARD}/root/.defer_rootfs_growroot"
+	fi
 }

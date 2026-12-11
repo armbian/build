@@ -34,8 +34,9 @@
 #      `/reserved-memory/ramoops` node or `ramoops.mem_address=…` bootargs,
 #      the modules load but have nowhere to write — silent no-op.
 #   3  + KGDB / KDB over serial
-#      Cost: same as tier 2 plus larger kernel image. Needs `kgdboc=<port>,<baud>`
-#      in bootargs; without it the dispatcher is in-kernel but unreachable.
+#      Cost: same as tier 2 plus larger kernel image. KGDB needs a port.
+#      The armbian-serial-debug package of `sysrq-serial-trigger` sets kgdboc
+#      at boot. `kgdboc=<port>,<baud>` in bootargs also works, from early boot on.
 #
 # BTF requirement: from tier 1 onwards this extension needs DEBUG_INFO_BTF=y
 # (Armbian's default unless KERNEL_BTF=no). Without BTF, hung-task tracebacks
@@ -142,14 +143,14 @@ function custom_kernel_config__kernel_debug_tier2_pstore() {
 
 # Tier 3: KGDB/KDB over the serial console. SysRq+g drops into the KDB shell
 # on the same line as the kernel printk — `bt`, `dmesg`, `lsmod`, `dis`,
-# watchpoints. Needs `kgdboc=<console>,<baud>` in bootargs (e.g.
-# `kgdboc=ttyS2,1500000` on Helios64) for the dispatcher to attach to the
-# port; without that the kconfig is enabled but unreachable.
+# watchpoints. The dispatcher needs kgdboc. The armbian-serial-debug package
+# of `sysrq-serial-trigger` sets it from console= at boot. Bootargs such as
+# `kgdboc=ttyS2,1500000` (Helios64) override it and also cover early boot.
 function custom_kernel_config__kernel_debug_tier3_kgdb() {
 	if [[ "${KERNEL_DEBUG_TIER:-1}" -lt 3 ]]; then
 		return 0
 	fi
-	display_alert "${EXTENSION}: tier 3 (KGDB)" "remember kgdboc=<port>,<baud> in bootargs" "info"
+	display_alert "${EXTENSION}: tier 3 (KGDB)" "kgdboc: armbian-serial-debug (sysrq-serial-trigger) or bootargs" "info"
 	opts_y+=(
 		"KGDB"
 		"KGDB_SERIAL_CONSOLE"

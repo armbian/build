@@ -51,7 +51,7 @@ driver_rtl8189ES() {
 	if linux-version compare "${version}" ge 3.14; then
 
 		# Attach to specific commit (was "branch:master")
-		local rtl8189esver='commit:572a88e411e3441c8317325873539b21da5ebedd' # Commit date: Nov 3rd 2026 (please update when updating commit ref)
+		local rtl8189esver='commit:5870357e6e9ebb0ae895874bd63b5933b4ff1c65' # Commit date: Nov 21st 2026 (please update when updating commit ref)
 
 		display_alert "Adding" "Wireless drivers for Realtek 8189ES chipsets ${rtl8189esver}" "info"
 
@@ -552,7 +552,7 @@ driver_uwe5622() {
 	if linux-version compare "${version}" ge 5.15 && [[ "$LINUXFAMILY" == sun* || "$LINUXFAMILY" == rockchip64 || "$LINUXFAMILY" == rk35xx ]]; then
 
 		# Attach to specific commit
-		local uwe5622ver='commit:d2d6bc45c5ef9cefdd53e6c51cec3ba948b84972' # Commit date: Nov 13th, 2026 (please update when updating commit ref)
+		local uwe5622ver='commit:5c07ece40fdb6868fc6e013afb24c9fd02a3fb46' # Commit date: Nov 30th, 2026 (please update when updating commit ref)
 
 		display_alert "Adding" "Wireless drivers for Unisoc uwe5622 driver ${uwe5622ver}" "info"
 

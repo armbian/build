@@ -1,0 +1,93 @@
+From 2aefefda9894ab4a86911d0400dcbb6eb91991c3 Mon Sep 17 00:00:00 2001
+From: matsta10 <1782841+matsta10@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 11:14:02 +0000
+Subject: [PATCH] usb: typec: qcom-pmic-typec: poll for detach while sourcing
+ VBUS
+
+On the OnePlus 8T an MP2650 charger IC makes VBUS in source role. After
+the sink is unplugged, no CC or attach-detach interrupt arrives. TCPM
+stays in SRC_READY with VBUS on and ignores a charger plugged in later.
+Only an unbind and bind of the driver recovers the port.
+
+While the port sources VBUS, read the CC attach bit every 500 ms. If the
+partner is gone, call tcpm_cc_change() so TCPM runs its detach path.
+
+Signed-off-by: matsta10 <1782841+matsta10@users.noreply.github.com>
+---
+ .../typec/tcpm/qcom/qcom_pmic_typec_port.c    | 32 +++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+index 0b3d125..ffa1671 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+@@ -179,6 +179,7 @@ struct pmic_typec_port {
+ 	int				cc;
+ 	bool				debouncing_cc;
+ 	struct delayed_work		cc_debounce_dwork;
++	struct delayed_work		src_detach_dwork;
+ 
+ 	spinlock_t			lock;	/* Register atomicity */
+ };
+@@ -273,6 +274,31 @@ done:
+ 	return IRQ_HANDLED;
+ }
+ 
++/*
++ * With an external VBUS source (e.g. a charger IC boost) no CC or
++ * attach-detach interrupt may arrive when the sink is unplugged. TCPM then
++ * stays in SRC_READY and misses a charger plugged in later. While we source
++ * VBUS, poll the CC attach state and tell TCPM when the partner is gone.
++ */
++static void qcom_pmic_typec_port_src_detach(struct work_struct *work)
++{
++	struct pmic_typec_port *pmic_typec_port =
++		container_of(work, struct pmic_typec_port, src_detach_dwork.work);
++	unsigned int misc;
++
++	if (!pmic_typec_port->vbus_enabled)
++		return;
++
++	if (!regmap_read(pmic_typec_port->regmap,
++			 pmic_typec_port->base + TYPEC_MISC_STATUS_REG, &misc) &&
++	    !(misc & CC_ATTACHED)) {
++		dev_dbg(pmic_typec_port->dev, "source partner gone, misc 0x%02x\n", misc);
++		tcpm_cc_change(pmic_typec_port->tcpm_port);
++	}
++
++	schedule_delayed_work(&pmic_typec_port->src_detach_dwork, msecs_to_jiffies(500));
++}
++
+ static int qcom_pmic_typec_port_vbus_detect(struct pmic_typec_port *pmic_typec_port)
+ {
+ 	struct device *dev = pmic_typec_port->dev;
+@@ -350,6 +376,9 @@ static int qcom_pmic_typec_port_set_vbus(struct tcpc_dev *tcpc, bool on, bool si
+ 
+ 	pmic_typec_port->vbus_enabled = on;
+ 	tcpm_vbus_change(tcpm->tcpm_port);
++	if (on)
++		schedule_delayed_work(&pmic_typec_port->src_detach_dwork,
++				      msecs_to_jiffies(500));
+ 
+ done:
+ 	dev_dbg(tcpm->dev, "set_vbus set: %d result %d\n", on, ret);
+@@ -698,6 +727,7 @@ static void qcom_pmic_typec_port_stop(struct pmic_typec *tcpm)
+ 		disable_irq(pmic_typec_port->irq_data[i].irq);
+ 
+ 	disable_delayed_work_sync(&pmic_typec_port->cc_debounce_dwork);
++	disable_delayed_work_sync(&pmic_typec_port->src_detach_dwork);
+ }
+ 
+ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
+@@ -737,6 +767,8 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
+ 	spin_lock_init(&pmic_typec_port->lock);
+ 	INIT_DELAYED_WORK(&pmic_typec_port->cc_debounce_dwork,
+ 			  qcom_pmic_typec_port_cc_debounce);
++	INIT_DELAYED_WORK(&pmic_typec_port->src_detach_dwork,
++			  qcom_pmic_typec_port_src_detach);
+ 
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq < 0)
+-- 
+2.54.0 (Apple Git-157)
+

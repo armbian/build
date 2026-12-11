@@ -74,8 +74,10 @@ function calculate_rootfs_cache_id() {
 	fi
 
 	# Fold a short fingerprint of the resolved armbian-configng
-	# desktop tree into the cache name. The desktop package set is
-	# chosen by configng YAMLs at rootfs-create time
+	# desktop tree into the cache version, not the name. A new name
+	# makes a new OCI package; a new version is only a new tag.
+	# The desktop package set is chosen by configng YAMLs at
+	# rootfs-create time
 	# (`armbian-config --api module_desktops install mode=build`),
 	# not by the aggregation layer — so packages_hash and
 	# AGGREGATED_ROOTFS_HASH are blind to configng entirely. Without
@@ -86,18 +88,19 @@ function calculate_rootfs_cache_id() {
 	# armbian-config at build time, so configng content doesn't
 	# affect their rootfs.
 	#
-	# CONFIGNG_DESKTOPS_HASH is set by artifact_rootfs_config_dump
-	# above from `git log -1 -- tools/modules/desktops/` in the
+	# CONFIGNG_DESKTOPS_HASH is set by artifact_rootfs_configng_desktops_hash
+	# (artifact-rootfs.sh) from `git log -1 -- tools/modules/desktops/` in the
 	# cache/sources/armbian-configng clone. 8-char prefix keeps
-	# the filename readable while still giving us ~2^32 of
+	# the tag readable while still giving us ~2^32 of
 	# collision resistance — same truncation style the rest of
 	# this file uses for the hash_hooks/bash_hash components.
+	declare _rootfs_cache_id="${packages_hash}"
 	if [[ ${BUILD_DESKTOP} == yes ]]; then
-		declare _configng_fp="${artifact_input_variables[CONFIGNG_DESKTOPS_HASH]:-}"
+		declare _configng_fp="${CONFIGNG_DESKTOPS_HASH:-}"
 		if [[ -n "${_configng_fp}" &&
 			"${_configng_fp}" != "undetermined" &&
 			"${_configng_fp}" != "unknown" ]]; then
-			cache_type="${cache_type}-${_configng_fp:0:8}"
+			_rootfs_cache_id="${_rootfs_cache_id}-C${_configng_fp:0:8}"
 		fi
 	fi
 
@@ -106,7 +109,7 @@ function calculate_rootfs_cache_id() {
 
 	declare -g -r cache_type="${cache_type}"
 
-	declare -g -r rootfs_cache_id="${packages_hash}"
+	declare -g -r rootfs_cache_id="${_rootfs_cache_id}"
 
 	display_alert "calculate_rootfs_cache_id: done." "cache_type: '${cache_type}' - rootfs_cache_id: '${rootfs_cache_id}'" "debug"
 }
@@ -193,4 +196,4 @@ function extract_rootfs_artifact() {
 }
 
 # This comment strategically introduced to force a rebuild of all rootfs, as this file's contents are hashed into all rootfs versions.
-# Just a number to force rebuild 014
+# Just a number to force rebuild 017

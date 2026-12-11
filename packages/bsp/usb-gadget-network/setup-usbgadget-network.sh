@@ -16,13 +16,25 @@ setup_usb_network_configfs() {
 	fi
 
 	if [ -e "$CONFIGFS/g1" ]; then
-		echo "  $CONFIGFS/g1 already exists, skipping configfs usb gadget"
+		# The initramfs can create g1 before the UDC is usable (the Type-C
+		# driver may still be setting the data role), so the bind there fails.
+		# Bind it here instead of leaving the gadget unattached.
+		if [ -z "$(cat "$CONFIGFS/g1/UDC")" ]; then
+			for _ in $(seq 1 15); do
+				udc="$(ls /sys/class/udc)"
+				[ -n "$udc" ] && echo "$udc" > "$CONFIGFS/g1/UDC" 2> /dev/null && break
+				sleep 1
+			done
+			echo "  $CONFIGFS/g1 already exists, bound to UDC [$(cat "$CONFIGFS/g1/UDC")]"
+		else
+			echo "  $CONFIGFS/g1 already exists, skipping configfs usb gadget"
+		fi
 		return
 	fi
 
 	# Default values for USB-related deviceinfo variables
-	usb_idVendor="${deviceinfo_usb_idVendor:-0x1D6B}"   # Linux Foundation
-	usb_idProduct="${deviceinfo_usb_idProduct:-0x0103}" # NCM (Ethernet) Gadget
+	usb_idVendor="${deviceinfo_usb_idVendor:-0x0525}"   # Netchip Technology, Inc.
+	usb_idProduct="${deviceinfo_usb_idProduct:-0xA4A1}" # Linux-USB Ethernet Gadget
 	usb_serialnumber="${deviceinfo_usb_serialnumber:-0123456789}"
 	usb_network_function="ncm.usb0"
 

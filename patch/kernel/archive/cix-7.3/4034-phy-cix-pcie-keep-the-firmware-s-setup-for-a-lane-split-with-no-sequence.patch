@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:30:00 -0500
+Subject: phy: cix: pcie: keep the firmware's setup for a lane split
+ with no sequence
+
+pcie_phy_common_init() has register sequences for x8, x4 and the
+x2/x1/x1 split with four lanes. On the Orange Pi 6 the firmware puts
+the x2 port of the second PCIe PHY (CIXH2023:02, DSDT PX2P.NUML from a
+setup variable) at one lane, so its three ports add up to 3 lanes and
+none of the cases match. The else branch logs "Invalid Phy Config" on
+every boot and then tests ret, which is never set on that path:
+
+  drivers/phy/cix/phy-cix-pcie.c: warning: variable 'ret' is used
+  uninitialized whenever 'if' condition is false [-Wsometimes-uninitialized]
+
+With CONFIG_INIT_STACK_ALL_ZERO (the default with current GCC and
+clang) ret reads as 0, the PHY is marked configured and the two NIC
+links the firmware trained keep working. With INIT_STACK_NONE, or a
+compiler without zero init, ret is whatever was on the stack and
+pcie_phy_power_on() can fail for both NIC ports on that PHY.
+
+Keep the firmware's PHY setup in that case, say so at info level, and
+set ret to 0, which is what a zero-initialised stack already gives. No
+PHY register is written.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ drivers/phy/cix/phy-cix-pcie.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/phy/cix/phy-cix-pcie.c b/drivers/phy/cix/phy-cix-pcie.c
+index d55a434..e31b50f 100644
+--- a/drivers/phy/cix/phy-cix-pcie.c
++++ b/drivers/phy/cix/phy-cix-pcie.c
+@@ -358,7 +358,16 @@ static int pcie_phy_common_init(struct cix_pcie_phy *pcie_phy)
+ 	} else if (pcie_phy->num_lanes == X4) {
+ 		ret = regmap_multi_reg_write(pcie_phy->phy_regmap, pcie_x211, ARRAY_SIZE(pcie_x211));
+ 	} else {
+-		dev_err(pcie_phy->dev, "Invalid Phy Config\n");
++		/*
++		 * No register sequence for this lane split (for example the
++		 * x2/x1/x1 PHY with its x2 port set to one lane in the firmware
++		 * setup). The firmware has already set the PHY up, so keep its
++		 * setup rather than fail, and don't test an unset ret.
++		 */
++		dev_info(pcie_phy->dev,
++			 "no register sequence for %u lanes in %d ports, keeping the firmware's PHY setup\n",
++			 pcie_phy->num_lanes, pcie_phy->nsubnodes);
++		ret = 0;
+ 	}
+ 
+ 	if (ret) {

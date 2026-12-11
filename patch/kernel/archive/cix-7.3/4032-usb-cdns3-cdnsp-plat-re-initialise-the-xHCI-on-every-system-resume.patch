@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:11:06 +0000
+Subject: usb: cdns3: cdnsp-plat: re-initialise the xHCI on every
+ system resume
+
+With 0072 (CIX's "fix opi str usb timeout") the controller leaves D3
+before the power-lost check. On Sky1 the OTG registers survive a deep
+suspend, so cdns_power_is_lost() now says "not lost" and xhci_resume()
+restores the saved controller state instead of re-initialising it. In 1
+of 7 resumes on my board the restored host then stopped processing
+commands:
+
+  xhci-hcd xhci-hcd.7.auto: xHCI host not responding to stop endpoint command
+  xhci-hcd xhci-hcd.7.auto: xHCI host controller not responding, assume dead
+  xhci-hcd xhci-hcd.7.auto: HC died; cleaning up
+  usb 2-1: PM: dpm_run_callback(): usb_dev_resume returns -22
+
+The USB keyboard hub on that bus was gone, and the next suspend aborted
+with -EINVAL from xhci_suspend() because the dead host was not
+suspended.
+
+Before 0072 almost every resume took the re-init path (the power-lost
+check read the controller while it was still in D3), and that path was
+reliable in all my suspend tests. Set the host's power_lost flag on
+every system resume so xhci_resume() always re-initialises the
+controller and resets the devices on its buses. Runtime resume keeps
+the save/restore path.
+
+On my own 7.3 kernel this went from 1 in 7 resumes to 0 in 11 deep
+suspends. Armbian edge has carried 0072 since the CIX re-sync, so it
+has the same exposure.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ drivers/usb/cdns3/cdnsp-plat.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/drivers/usb/cdns3/cdnsp-plat.c b/drivers/usb/cdns3/cdnsp-plat.c
+index 2023125e6..74809d4a2 100644
+--- a/drivers/usb/cdns3/cdnsp-plat.c
++++ b/drivers/usb/cdns3/cdnsp-plat.c
+@@ -27,6 +27,8 @@
+ #include "gadget-export.h"
+ #include "host-export.h"
+ #include "drd.h"
++#include "../host/xhci.h"
++#include "../host/xhci-plat.h"
+ 
+ /*
+  * Resolve a PHY reference from an ACPI _DSD property.
+@@ -353,6 +355,23 @@ static int cdnsp_controller_resume(struct device *dev, pm_message_t msg)
+ 	/* cdns_resume() may sleep; do not invoke it under cdns->lock. */
+ 	ret = cdns_resume(cdns);
+ 
++	/*
++	 * Re-initialise the xHCI on every system resume instead of restoring
++	 * its saved state. On Sky1 the controller keeps the OTG registers
++	 * across a deep suspend, so cdns_power_is_lost() says "not lost" and
++	 * xhci_resume() takes the save/restore path, but the restored host
++	 * then sometimes stops processing commands ("xHCI host not responding
++	 * to stop endpoint command", HC died) and the next suspend fails with
++	 * -EINVAL. The re-init path, which is what a resume that finds the
++	 * power lost does, has been reliable. Runtime resume is unchanged.
++	 */
++	if (!PMSG_IS_AUTO(msg) && cdns->role == USB_ROLE_HOST && cdns->host_dev) {
++		struct usb_hcd *hcd = platform_get_drvdata(cdns->host_dev);
++
++		if (hcd)
++			hcd_to_xhci_priv(hcd)->power_lost = true;
++	}
++
+ 	spin_lock_irqsave(&cdns->lock, flags);
+ 	cdns->in_lpm = false;
+ 	spin_unlock_irqrestore(&cdns->lock, flags);

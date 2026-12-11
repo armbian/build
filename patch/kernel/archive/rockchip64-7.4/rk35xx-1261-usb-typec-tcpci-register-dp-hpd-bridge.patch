@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: crackerjacques <jack@supremeoverlordjabs.co>
+Date: Tue, 8 Dec 2026 07:00:00 +0900
+Subject: usb: typec: tcpci: register a DP HPD bridge for the connector
+
+fusb302 registers a DRM HPD bridge on its connector node, which ends the
+DP bridge chain "DP controller -> USBDP PHY (aux bridge) -> connector".
+tcpci does not, so on a board with a TCPCI port controller and the USB-C
+DP AltMode graph (RG Vita Pro, HUSB311), the PHY's aux bridge never finds
+its next bridge, dw-dp defers forever, and rockchip-drm never binds: the
+DSI panel stays dark as well.
+
+Register the same HPD bridge from tcpci_register_port().
+
+Signed-off-by: crackerjacques <jack@supremeoverlordjabs.co>
+---
+diff --git a/drivers/usb/typec/tcpm/Kconfig b/drivers/usb/typec/tcpm/Kconfig
+--- a/drivers/usb/typec/tcpm/Kconfig
++++ b/drivers/usb/typec/tcpm/Kconfig
+@@ -14,7 +14,9 @@ if TYPEC_TCPM
+ config TYPEC_TCPCI
+ 	tristate "Type-C Port Controller Interface driver"
+ 	depends on I2C
++	depends on DRM || DRM=n
+ 	select REGMAP_I2C
++	select DRM_AUX_HPD_BRIDGE if DRM_BRIDGE && OF
+ 	help
+ 	  Type-C Port Controller driver for TCPCI-compliant controller.
+ 
+diff --git a/drivers/usb/typec/tcpm/tcpci.c b/drivers/usb/typec/tcpm/tcpci.c
+--- a/drivers/usb/typec/tcpm/tcpci.c
++++ b/drivers/usb/typec/tcpm/tcpci.c
+@@ -5,6 +5,7 @@
+  * USB Type-C Port Controller Interface.
+  */
+ 
++#include <drm/bridge/aux-bridge.h>
+ #include <linux/bitfield.h>
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+@@ -12,6 +13,7 @@
+ #include <linux/module.h>
+ #include <linux/i2c.h>
+ #include <linux/interrupt.h>
++#include <linux/of.h>
+ #include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <linux/usb/pd.h>
+@@ -870,6 +872,7 @@ static int tcpci_parse_config(struct tcpci *tcpci)
+ 
+ struct tcpci *tcpci_register_port(struct device *dev, struct tcpci_data *data)
+ {
++	struct auxiliary_device *bridge_dev;
+ 	struct tcpci *tcpci;
+ 	int err;
+ 
+@@ -922,12 +925,30 @@ struct tcpci *tcpci_register_port(struct device *dev, struct tcpci_data *data)
+ 	if (err < 0)
+ 		return ERR_PTR(err);
+ 
++	/*
++	 * Terminate the DisplayPort bridge chain at the connector, so a DP
++	 * controller wired to it through the USB-C graph can probe; DP AltMode
++	 * reports HPD to it.
++	 */
++	bridge_dev = devm_drm_dp_hpd_bridge_alloc(tcpci->dev, to_of_node(tcpci->tcpc.fwnode));
++	if (IS_ERR(bridge_dev)) {
++		fwnode_handle_put(tcpci->tcpc.fwnode);
++		return ERR_CAST(bridge_dev);
++	}
++
+ 	tcpci->port = tcpm_register_port(tcpci->dev, &tcpci->tcpc);
+ 	if (IS_ERR(tcpci->port)) {
+ 		fwnode_handle_put(tcpci->tcpc.fwnode);
+ 		return ERR_CAST(tcpci->port);
+ 	}
+ 
++	err = devm_drm_dp_hpd_bridge_add(tcpci->dev, bridge_dev);
++	if (err) {
++		tcpm_unregister_port(tcpci->port);
++		fwnode_handle_put(tcpci->tcpc.fwnode);
++		return ERR_PTR(err);
++	}
++
+ 	return tcpci;
+ }
+ EXPORT_SYMBOL_GPL(tcpci_register_port);
+-- 
+Armbian
