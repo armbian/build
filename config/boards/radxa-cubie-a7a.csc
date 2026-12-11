@@ -40,10 +40,15 @@ enable_extension "radxa-aic8800"
 SRC_EXTLINUX="yes"
 
 # Set A7A_AC101=yes to apply the AC101-codec overlay by default (AC101
-# board revisions). AC101B units must leave it unset.
+# board revisions). AC101B units must leave it unset. The overlay is only
+# built for the vendor kernel, so ignore the option on edge.
 : "${A7A_AC101:=no}"
 if [[ "${A7A_AC101}" == "yes" ]]; then
-	DEFAULT_OVERLAYS="cubie-a7a-ac101"
+	if [[ "${BRANCH}" == "vendor" ]]; then
+		DEFAULT_OVERLAYS="cubie-a7a-ac101"
+	else
+		display_alert "A7A_AC101 is vendor-only" "ignoring on BRANCH=${BRANCH}" "warn"
+	fi
 fi
 
 # Radxa ships AC101 or AC101B on the A7A depending on the board revision.
@@ -72,26 +77,23 @@ UBOOT_HASH_EXTRA="$(cat "${SUNXI_BOOT0_SDCARD_FEX}" "${SUNXI_SYS_CONFIG_FEX}" | 
 function post_family_config__cubie_a7a_uboot_offsets() {
 	if [[ "${BRANCH}" == "vendor" ]]; then
 		# The A7A SPL loads a FIT U-Boot from boot0 + 0x4a000. Write Radxa's
-		# monolithic payload (SPL + FIT) at both the 512-byte and 4K-sector
-		# boot0 offsets, which makes one image valid for SD, eMMC and UFS.
+		# monolithic payload (SPL + FIT) at the boot0 offset of the target's
+		# logical sector size: 0x20000 on 512-byte media, 0x102000 on 4K UFS.
+		# Writing both offsets would make the 1.4 MiB payloads overlap.
 		function write_uboot_platform() {
 			local SCRIPT_DIR="$1" DEVICE="$2"
-			local payload=""
-			if [[ -f "${SCRIPT_DIR}/u-boot-monolithic_cubie-a7a.bin" ]]; then
-				payload="${SCRIPT_DIR}/u-boot-monolithic_cubie-a7a.bin"
-			elif [[ -n "${SUNXI_UBOOT_MONOLITHIC:-}" && -f "${SUNXI_UBOOT_MONOLITHIC}" ]]; then
-				payload="${SUNXI_UBOOT_MONOLITHIC}"
+			local payload="${SCRIPT_DIR}/u-boot-monolithic_cubie-a7a.bin"
+			if [[ ! -f "${payload}" ]]; then
+				{ echo "write_uboot_platform: missing u-boot-monolithic_cubie-a7a.bin" >&2; return 1; }
 			fi
-			if [[ -n "${payload}" ]]; then
-				local seek
-				for seek in 256 2064; do
-					dd conv=notrunc,fsync status=none if="${payload}" of="${DEVICE}" bs=512 seek="${seek}" ||
-						{ echo "write_uboot_platform: monolithic write at sector ${seek} failed" >&2; return 1; }
-				done
-				sync "${DEVICE}"
-				return 0
-			fi
-			{ echo "write_uboot_platform: missing u-boot-monolithic_cubie-a7a.bin" >&2; return 1; }
+			local logical_sector_size
+			logical_sector_size="$(blockdev --getss "${DEVICE}" 2>/dev/null || echo 512)"
+			local seek=256
+			[[ "${logical_sector_size}" -ge 4096 ]] && seek=2064
+			dd conv=notrunc,fsync status=none if="${payload}" of="${DEVICE}" bs=512 seek="${seek}" ||
+				{ echo "write_uboot_platform: monolithic write at sector ${seek} failed" >&2; return 1; }
+			sync "${DEVICE}"
+			return 0
 		}
 	else
 		# Mainline U-Boot for the edge branch keeps the family default.
@@ -136,28 +138,32 @@ function post_family_tweaks__cubie_a7a_mesa_gpu() {
 	mkdir -p "${SDCARD}/etc/environment.d"
 	printf 'MESA_LOADER_DRIVER_OVERRIDE=zink\nGALLIUM_DRIVER=zink\nPVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1\n' > "${SDCARD}/etc/environment.d/50-powervr-zink.conf"
 
-	if ! grep -Rqs "trixie-backports" "${SDCARD}/etc/apt/sources.list" "${SDCARD}/etc/apt/sources.list.d/" 2>/dev/null; then
-		echo "deb http://deb.debian.org/debian trixie-backports main" > "${SDCARD}/etc/apt/sources.list.d/trixie-backports.list"
-	fi
+	# Mesa 25+ (PowerVR Vulkan) is in *-backports on bookworm and trixie;
+	# newer releases carry a new enough Mesa in their main suite.
+	local apt_suite="${RELEASE}"
+	case "${RELEASE}" in
+		bookworm | trixie)
+			apt_suite="${RELEASE}-backports"
+			if ! grep -Rqs "${apt_suite}" "${SDCARD}/etc/apt/sources.list" "${SDCARD}/etc/apt/sources.list.d/" 2>/dev/null; then
+				echo "deb http://deb.debian.org/debian ${apt_suite} main" > "${SDCARD}/etc/apt/sources.list.d/${apt_suite}.list"
+			fi
+			;;
+	esac
 	local packages="mesa-vulkan-drivers libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libgbm1 libvulkan1"
 	[[ "${BUILD_DESKTOP}" == "yes" ]] && packages+=" vulkan-tools mesa-utils"
 	local try
 	for try in 1 2 3; do
 		chroot_sdcard "apt-get update" && \
-			chroot_sdcard "DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing -t trixie-backports ${packages}" && return 0
-		display_alert "Mesa install failed, retrying" "attempt ${try}/3" "warn"
+			chroot_sdcard "DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing -t ${apt_suite} ${packages}" && return 0
+		display_alert "Mesa install failed, retrying" "attempt ${try}/3 (suite: ${apt_suite})" "warn"
 		sleep 5
 	done
-	exit_with_error "Failed to install Mesa from trixie-backports"
+	exit_with_error "Failed to install Mesa from ${apt_suite}"
 }
 
-# Ship the Radxa U-Boot payload inside the installed u-boot package dir so
-# armbian-install can also write bootable media, not just the image.
-function pre_umount_final_image__cubie_a7a_install_uboot_payload() {
+# Ship the Radxa U-Boot payload inside the u-boot package so package-based
+# updates and armbian-install can write bootable media, not only fresh images.
+function pre_package_uboot_image__cubie_a7a_install_uboot_payload() {
 	[[ "${BRANCH}" == "vendor" ]] || return 0
-	local dir
-	for dir in "${MOUNT}"/usr/lib/linux-u-boot-*radxa-cubie-a7a*; do
-		[[ -d "${dir}" ]] || continue
-		run_host_command_logged cp -v "${SUNXI_UBOOT_MONOLITHIC}" "${dir}/u-boot-monolithic_cubie-a7a.bin"
-	done
+	run_host_command_logged install -m 644 "${SUNXI_UBOOT_MONOLITHIC}" "${destination}/usr/lib/${uboot_name}/u-boot-monolithic_cubie-a7a.bin"
 }
