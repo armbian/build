@@ -66,12 +66,6 @@ function extension_prepare_config__prepare_image_output_iso_config() {
 	declare -g ISO_TIMEOUT="${ISO_TIMEOUT:-1}"
 	declare -g ISO_KEEP_IMG="${ISO_KEEP_IMG:-no}" # the ISO carries the rootfs; drop the .img by default
 
-	# The kernel/grub run over a serial-and-VGA console: gfxterm needs a font/module
-	# that is not embedded, and IPMI wants serial/text anyway.
-	if [[ "${UEFI_GRUB_TERMINAL:-gfxterm}" == *gfxterm* ]]; then
-		declare -g UEFI_GRUB_TERMINAL="serial console"
-	fi
-
 	# live-boot lets the initrd find /live/filesystem.btrfs on the boot medium
 	# and mount it with a writable RAM overlay. Inert on a normal disk boot (only
 	# activates with boot=live), so the .img still boots normally.
