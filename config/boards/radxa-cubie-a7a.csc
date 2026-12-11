@@ -30,7 +30,6 @@ else
 	# Skip Orange Pi's proprietary GPU userspace and module; Mesa is installed below.
 	declare -g SUN60IW2_GPU_USERSPACE="no"
 	declare -g SUN60IW2_GPU_MODULE="no"
-	PACKAGE_LIST_BOARD+=" mesa-vulkan-drivers libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libgbm1 libvulkan1 vulkan-tools mesa-utils"
 fi
 
 AIC8800_TYPE="usb"
@@ -125,24 +124,31 @@ function kernel_make_config__cubie_a7a_precreate_dtbs_dirs() {
 }
 
 
-# Open-source GPU userspace: RGX firmware (not in linux-firmware), Zink env,
-# and the latest Mesa from trixie-backports.
+# Open-source GPU: RGX firmware (not in linux-firmware) is always installed
+# for the in-tree driver. Mesa userspace goes only into non-minimal images;
+# minimal images can install it on demand.
 function post_family_tweaks__cubie_a7a_mesa_gpu() {
 	[[ "${BRANCH}" == "vendor" ]] || return 0
 	[[ "${A7A_GPU_STACK}" == "proprietary" ]] && return 0
 
 	local fw_dir="${SDCARD}/usr/lib/firmware/powervr"
-	mkdir -p "${fw_dir}" "${SDCARD}/etc/modprobe.d" "${SDCARD}/etc/environment.d"
+	mkdir -p "${fw_dir}"
 	run_host_command_logged cp -v "${SRC}/packages/blobs/firmware/powervr/rogue_36.56.104.183_v1.fw" "${fw_dir}/"
+
+	[[ "${BUILD_MINIMAL}" == "yes" ]] && return 0
+
+	mkdir -p "${SDCARD}/etc/environment.d"
 	printf 'MESA_LOADER_DRIVER_OVERRIDE=zink\nGALLIUM_DRIVER=zink\nPVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1\n' > "${SDCARD}/etc/environment.d/50-powervr-zink.conf"
 
 	if ! grep -Rqs "trixie-backports" "${SDCARD}/etc/apt/sources.list" "${SDCARD}/etc/apt/sources.list.d/" 2>/dev/null; then
 		echo "deb http://deb.debian.org/debian trixie-backports main" > "${SDCARD}/etc/apt/sources.list.d/trixie-backports.list"
 	fi
+	local packages="mesa-vulkan-drivers libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libgbm1 libvulkan1"
+	[[ "${BUILD_DESKTOP}" == "yes" ]] && packages+=" vulkan-tools mesa-utils"
 	local try
 	for try in 1 2 3; do
 		chroot_sdcard "apt-get update" && \
-			chroot_sdcard "DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing -t trixie-backports mesa-vulkan-drivers libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libgbm1 libvulkan1 vulkan-tools mesa-utils" && return 0
+			chroot_sdcard "DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing -t trixie-backports ${packages}" && return 0
 		display_alert "Mesa install failed, retrying" "attempt ${try}/3" "warn"
 		sleep 5
 	done
