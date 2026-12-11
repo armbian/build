@@ -6,9 +6,7 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	lckfb-tspi-3m-dsi-c41409463.dtbo \
 	lckfb-tspi-3m-dsi-c42388916.dtbo \
 	lckfb-tspi-4m-dsi0-c41409463.dtbo \
-	lckfb-tspi-4m-dsi0-c42388916.dtbo \
 	lckfb-tspi-4m-dsi1-c41409463.dtbo \
-	lckfb-tspi-4m-dsi1-c42388916.dtbo \
 	lckfb-tspi-4m-fan-performance.dtbo \
 	lckfb-tspi-4m-fan-quiet.dtbo \
 	lckfb-tspi-4m-msata.dtbo \
