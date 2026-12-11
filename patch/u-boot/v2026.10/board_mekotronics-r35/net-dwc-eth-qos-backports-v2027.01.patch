@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pranav Tilak <pranav.vinaytilak@amd.com>
+Date: Thu, 1 Oct 2026 15:19:44 +0530
+Subject: [PATCH 1/4] net: phy: prioritize GMII2RGMII bridge over DM-bound PHY
+ lookup
+
+phy_connect() currently checks for a DM-bound PHY before attempting
+GMII-to-RGMII bridge discovery. On boards using a GMII-to-RGMII bridge,
+the external PHY node is already DM-bound, so phy_connect_dm_bound()
+returns it first and the bridge is never selected. This skips
+xilinxgmiitorgmii_startup(), preventing the GMII-to-RGMII converter
+from being configured for the negotiated link parameters and leaving
+the GEM's MAC-side phydev pointing at the external PHY instead of the
+bridge.
+
+Check for the gmii2rgmii bridge first and fall back to the DM-bound
+lookup only when no bridge device is found, restoring the bridge as
+the MAC-side phydev on boards that have one.
+
+Fixes: 2671bd1d77ab ("net: phy: fix duplicate eth_phy binding")
+Signed-off-by: Pranav Tilak <pranav.vinaytilak@amd.com>
+(cherry picked from commit 2aae070fbcaaf4d3c1b9d3c0b547f8383b3c7960)
+---
+ drivers/net/phy/phy.c | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/net/phy/phy.c b/drivers/net/phy/phy.c
+index f2e9b2a9820..cb4fba93391 100644
+--- a/drivers/net/phy/phy.c
++++ b/drivers/net/phy/phy.c
+@@ -950,8 +950,13 @@ struct phy_device *phy_connect(struct mii_dev *bus, int addr,
+ 	struct phy_device *phydev = NULL;
+ 	uint mask = (addr >= 0) ? (1 << addr) : 0xffffffff;
+ 
++#ifdef CONFIG_PHY_XILINX_GMII2RGMII
++	phydev = phy_connect_gmii2rgmii(bus, dev);
++#endif
++
+ #ifdef CONFIG_DM_ETH_PHY
+-	phydev = phy_connect_dm_bound(bus, dev, mask);
++	if (!phydev)
++		phydev = phy_connect_dm_bound(bus, dev, mask);
+ #endif
+ 
+ #ifdef CONFIG_PHY_FIXED
+@@ -969,11 +974,6 @@ struct phy_device *phy_connect(struct mii_dev *bus, int addr,
+ 		phydev = phy_connect_phy_id(bus, dev, addr);
+ #endif
+ 
+-#ifdef CONFIG_PHY_XILINX_GMII2RGMII
+-	if (!phydev)
+-		phydev = phy_connect_gmii2rgmii(bus, dev);
+-#endif
+-
+ 	if (!phydev)
+ 		phydev = phy_find_by_mask(bus, mask);
+ 
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kongchen <3305708832@qq.com>
+Date: Tue, 22 Sep 2026 22:16:40 +0800
+Subject: [PATCH 2/4] net: dwc_eth_qos: bring PHY up before triggering DMA soft
+ reset
+
+DMA_MODE.SWR resets the whole MAC core and only self-clears once all
+of the MAC's clock domains are running.  On SoCs where the RGMII RX
+clock is sourced by the PHY (e.g. Rockchip RK3568), the RX clock
+domain stays dead until the PHY has been brought up: PHYs like the
+Maxio MAE0621A need a vendor-specific init sequence (crystal clock
+mode plus analog tuning) before they start outputting RXC at all.
+
+eqos_start() asserted SWR before phy_connect()/phy_config(), so with
+such a PHY the reset never completed, eqos_start() bailed out, and the
+PHY was never initialized -- a structural deadlock (raising swr_wait
+only delays the failure).
+
+Move the SWR, together with the us_tic_counter programming which must
+follow a successful reset, to after the PHY has been connected,
+configured and its link is up, just before eqos_adjust_link().  This
+mirrors Linux stmmac_open(), which runs stmmac_init_phy() before
+stmmac_hw_setup() (containing the DMA reset).
+
+The i.MX8M Plus GPR[1] interface-mode value latched by SWR is written
+at probe time and is not touched by phy_connect()/phy_config(), so the
+new order is safe there.
+
+On a Rockchip RK3568 board with two MAE0621A PHYs the old order always
+fails with "EQOS_DMA_MODE_SWR stuck" and no link; with this change the
+interfaces come up and pass ping.  Moving the SWR block back to its
+old position reproduces the failure.
+
+Signed-off-by: kongchen <3305708832@qq.com>
+(cherry picked from commit b1b75b676247757627d107edc9d3b6e6fa9bbeea)
+---
+ drivers/net/dwc_eth_qos.c | 51 +++++++++++++++++++++++----------------
+ 1 file changed, 30 insertions(+), 21 deletions(-)
+
+diff --git a/drivers/net/dwc_eth_qos.c b/drivers/net/dwc_eth_qos.c
+index 021315a738a..a2f95e7eb1b 100644
+--- a/drivers/net/dwc_eth_qos.c
++++ b/drivers/net/dwc_eth_qos.c
+@@ -702,21 +702,11 @@ static int eqos_start(struct udevice *dev)
+ 	eqos->reg_access_ok = true;
+ 
+ 	/*
+-	 * Assert the SWR first, the actually reset the MAC and to latch in
+-	 * e.g. i.MX8M Plus GPR[1] content, which selects interface mode.
++	 * Bring the PHY up before triggering the DMA soft reset: on SoCs
++	 * where the RGMII RX clock is sourced by the PHY (e.g. Rockchip,
++	 * with PHYs that need a vendor init to start their clock, like the
++	 * Maxio MAE0621A), DMA_MODE_SWR cannot complete until the PHY runs.
+ 	 */
+-	setbits_le32(&eqos->dma_regs->mode, EQOS_DMA_MODE_SWR);
+-
+-	if (eqos->config->ops->eqos_fix_soc_reset)
+-		eqos->config->ops->eqos_fix_soc_reset(dev);
+-
+-	ret = wait_for_bit_le32(&eqos->dma_regs->mode,
+-				EQOS_DMA_MODE_SWR, false,
+-				eqos->config->swr_wait, false);
+-	if (ret) {
+-		pr_err("EQOS_DMA_MODE_SWR stuck\n");
+-		goto err_stop_resets;
+-	}
+ 
+ 	ret = eqos->config->ops->eqos_calibrate_pads(dev);
+ 	if (ret < 0) {
+@@ -724,13 +714,6 @@ static int eqos_start(struct udevice *dev)
+ 		goto err_stop_resets;
+ 	}
+ 
+-	if (eqos->config->ops->eqos_get_tick_clk_rate) {
+-		rate = eqos->config->ops->eqos_get_tick_clk_rate(dev);
+-
+-		val = (rate / 1000000) - 1;
+-		writel(val, &eqos->mac_regs->us_tic_counter);
+-	}
+-
+ 	/*
+ 	 * if PHY was already connected and configured,
+ 	 * don't need to reconnect/reconfigure again
+@@ -786,6 +769,32 @@ static int eqos_start(struct udevice *dev)
+ 		goto err_shutdown_phy;
+ 	}
+ 
++	/*
++	 * Assert the SWR first, the actually reset the MAC and to latch in
++	 * e.g. i.MX8M Plus GPR[1] content, which selects interface mode.
++	 * The PHY is running by now, so its RX clock keeps the MAC clock
++	 * domains alive and the reset can complete.
++	 */
++	setbits_le32(&eqos->dma_regs->mode, EQOS_DMA_MODE_SWR);
++
++	if (eqos->config->ops->eqos_fix_soc_reset)
++		eqos->config->ops->eqos_fix_soc_reset(dev);
++
++	ret = wait_for_bit_le32(&eqos->dma_regs->mode,
++				EQOS_DMA_MODE_SWR, false,
++				eqos->config->swr_wait, false);
++	if (ret) {
++		pr_err("EQOS_DMA_MODE_SWR stuck\n");
++		goto err_shutdown_phy;
++	}
++
++	if (eqos->config->ops->eqos_get_tick_clk_rate) {
++		rate = eqos->config->ops->eqos_get_tick_clk_rate(dev);
++
++		val = (rate / 1000000) - 1;
++		writel(val, &eqos->mac_regs->us_tic_counter);
++	}
++
+ 	ret = eqos_adjust_link(dev);
+ 	if (ret < 0) {
+ 		pr_err("eqos_adjust_link() failed: %d\n", ret);
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonas Karlman <jonas@kwiboo.se>
+Date: Sun, 4 Oct 2026 22:13:04 +0000
+Subject: [PATCH 3/4] net: dwc_eth_qos_rockchip: Relax dependency on reset
+ controls
+
+The GMAC typically does not need to be reset prior to being operational.
+
+Remove the strict dependency on reset controls and DM_RESET being
+enabled to and allow GMAC to probe without any reset controls being
+defined in DT or the existence of a fully functional reset driver during
+SoC bringup.
+
+Signed-off-by: Jonas Karlman <jonas@kwiboo.se>
+(cherry picked from commit 82d06a3e723e96f50cde63844aaf759de14b2709)
+---
+ drivers/net/dwc_eth_qos_rockchip.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/net/dwc_eth_qos_rockchip.c b/drivers/net/dwc_eth_qos_rockchip.c
+index 0b120daebec..72137ab7b04 100644
+--- a/drivers/net/dwc_eth_qos_rockchip.c
++++ b/drivers/net/dwc_eth_qos_rockchip.c
+@@ -1351,7 +1351,7 @@ static int eqos_probe_resources_rk(struct udevice *dev)
+ 	}
+ 
+ 	ret = reset_get_bulk(dev, &data->resets);
+-	if (ret < 0)
++	if (ret && ret != -ENOENT && ret != -ENOTSUPP)
+ 		goto err_free;
+ 
+ 	reset_assert_bulk(&data->resets);
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonas Karlman <jonas@kwiboo.se>
+Date: Sun, 4 Oct 2026 22:13:05 +0000
+Subject: [PATCH 4/4] net: dwc_eth_qos_rockchip: Do not keep reset controls
+ asserted
+
+Communication with Ethernet PHYs over MDIO does not work when reset
+controls are held in asserted state. This prevents i.e. the mdio/mii
+commands from working, unless the network stack is in running state.
+
+Change to only assert the reset controls for a short period when the
+network stack is starting to allow for the mdio/mii commands to work.
+
+With reset controls held asserted (before):
+
+  => mdio read 1
+  PHY at address 1:
+  1 - 0x0
+
+  => mii info
+  PHY 0x00: OUI = 0x0000, Model = 0x00, Rev = 0x00,  10baseT, HDX
+  [...]
+  PHY 0x1F: OUI = 0x0000, Model = 0x00, Rev = 0x00,  10baseT, HDX
+
+With reset controls not helt asserted (after):
+
+  => mdio read 1
+  PHY at address 1:
+  1 - 0x7989
+
+  => mii info
+  PHY 0x00: OUI = 0x0732, Model = 0x11, Rev = 0x06,  10baseT, HDX
+  PHY 0x01: OUI = 0x0732, Model = 0x11, Rev = 0x06,  10baseT, HDX
+
+Signed-off-by: Jonas Karlman <jonas@kwiboo.se>
+(cherry picked from commit 58cf22423a0c39ab96804f34cdacbe7b201dcc33)
+---
+ drivers/net/dwc_eth_qos_rockchip.c | 17 +++++++----------
+ 1 file changed, 7 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/net/dwc_eth_qos_rockchip.c b/drivers/net/dwc_eth_qos_rockchip.c
+index 72137ab7b04..981e1959c61 100644
+--- a/drivers/net/dwc_eth_qos_rockchip.c
++++ b/drivers/net/dwc_eth_qos_rockchip.c
+@@ -1354,8 +1354,6 @@ static int eqos_probe_resources_rk(struct udevice *dev)
+ 	if (ret && ret != -ENOENT && ret != -ENOTSUPP)
+ 		goto err_free;
+ 
+-	reset_assert_bulk(&data->resets);
+-
+ 	ret = clk_get_by_name(dev, "stmmaceth", &eqos->clk_master_bus);
+ 	if (ret) {
+ 		dev_dbg(dev, "clk_get_by_name(stmmaceth) failed: %d", ret);
+@@ -1415,18 +1413,17 @@ static int eqos_remove_resources_rk(struct udevice *dev)
+ 	return 0;
+ }
+ 
+-static int eqos_stop_resets_rk(struct udevice *dev)
++static int eqos_start_resets_rk(struct udevice *dev)
+ {
+ 	struct eth_pdata *pdata = dev_get_plat(dev);
+ 	struct rockchip_platform_data *data = pdata->priv_pdata;
++	int ret;
+ 
+-	return reset_assert_bulk(&data->resets);
+-}
++	ret = reset_assert_bulk(&data->resets);
++	if (ret)
++		return ret;
+ 
+-static int eqos_start_resets_rk(struct udevice *dev)
+-{
+-	struct eth_pdata *pdata = dev_get_plat(dev);
+-	struct rockchip_platform_data *data = pdata->priv_pdata;
++	udelay(10);
+ 
+ 	return reset_deassert_bulk(&data->resets);
+ }
+@@ -1503,7 +1500,7 @@ static struct eqos_ops eqos_rockchip_ops = {
+ 	.eqos_flush_buffer = eqos_flush_buffer_generic,
+ 	.eqos_probe_resources = eqos_probe_resources_rk,
+ 	.eqos_remove_resources = eqos_remove_resources_rk,
+-	.eqos_stop_resets = eqos_stop_resets_rk,
++	.eqos_stop_resets = eqos_null_ops,
+ 	.eqos_start_resets = eqos_start_resets_rk,
+ 	.eqos_stop_clks = eqos_stop_clks_rk,
+ 	.eqos_start_clks = eqos_start_clks_rk,
