@@ -554,18 +554,23 @@ function prepare_partitions() {
 	# complement extlinux config if it exists; remove armbianEnv in this case.
 	if [[ -f "${SDCARD}/boot/extlinux/extlinux.conf" ]]; then
 		local extlinux_cmdline="${SRC_CMDLINE} ${MAIN_CMDLINE}"
-		# splash only where the boot logo shows: same rule as bootlogo in armbianEnv.txt
-		local show_logo=no
-		if [[ "${PLYMOUTH}" == "yes" ]] && [[ "${BOOT_LOGO}" == "yes" || ("${BOOT_LOGO}" == "desktop" && "${BUILD_DESKTOP}" == "yes") ]]; then
-			show_logo=yes
-		fi
-		if [[ "${show_logo}" != "yes" ]]; then
-			local -a cmdline_words kept_words=()
-			local word
-			read -r -a cmdline_words <<< "${extlinux_cmdline}"
+		# Same rule as GRUB and bcm2711: with Plymouth, the splash on all images (the logo on
+		# desktops, the progress line on CLI images); BOOT_LOGO=no keeps the messages.
+		# The splash stays off the serial console. No 'quiet': the serial console keeps the
+		# kernel messages, and the splash covers them on the screen.
+		local -a cmdline_words kept_words=()
+		local word
+		read -r -a cmdline_words <<< "${extlinux_cmdline}"
+		if [[ "${PLYMOUTH}" == "yes" && "${BOOT_LOGO}" != "no" ]]; then
+			[[ " ${extlinux_cmdline} " == *" splash "* ]] || extlinux_cmdline+=" splash"
+			[[ " ${extlinux_cmdline} " == *" plymouth.ignore-serial-consoles "* ]] || extlinux_cmdline+=" plymouth.ignore-serial-consoles"
+		else
 			for word in "${cmdline_words[@]}"; do
 				[[ "${word}" == "splash" || "${word}" == splash=* || "${word}" == plymouth.* ]] || kept_words+=("${word}")
 			done
+			# Debian's initramfs starts Plymouth also without 'splash': it then shows its
+			# text fallback over the boot messages, on the screen and the serial console.
+			[[ "${PLYMOUTH}" == "yes" ]] && kept_words+=("plymouth.enable=0")
 			extlinux_cmdline="${kept_words[*]}"
 		fi
 		echo "  append root=$rootfs $extlinux_cmdline" >> "${SDCARD}/boot/extlinux/extlinux.conf"
