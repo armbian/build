@@ -23,6 +23,22 @@ DM_FILE=/run/armbian-desktop-switch.dm
 # One package job at a time: the cleanup and armbian-desktop-translations.
 # Each one changes the package states under the apt simulation of the other.
 PKG_LOCK=/run/armbian-desktop-packages.lock
+# No service start during the install at boot. A package that starts a unit
+# ordered after multi-user.target (power-profiles-daemon) waits for the boot,
+# and the boot waits for this unit. graphical.target starts the units later.
+POLICY=/usr/sbin/policy-rc.d
+POLICY_MARK="# armbian-desktop-switch"
+
+policy_on() {
+	[[ -e "$POLICY" ]] && return 0
+	printf '#!/bin/sh\n%s: no service start during the switch\nexit 101\n' "$POLICY_MARK" > "$POLICY" && chmod 755 "$POLICY"
+}
+
+# Only the file of this script: a policy of the admin stays.
+policy_off() {
+	grep -qsxF "${POLICY_MARK}: no service start during the switch" "$POLICY" && rm -f "$POLICY"
+	return 0
+}
 
 # A message on the boot screen. Without one, on the console at boot. The
 # package output goes to the journal only.
@@ -93,6 +109,8 @@ DESKTOP="" DESKTOP_TIER="" ATTEMPT=0 AUTOLOGIN="" STAGE="" DM=""
 # shellcheck disable=SC1090
 source "$REQUEST"
 [[ "$ATTEMPT" =~ ^[0-9]+$ ]] || ATTEMPT=0
+# The policy of an attempt that a power loss stopped.
+policy_off
 
 if [[ "${1:-}" == --remove ]]; then
 	[[ "$STAGE" == remove ]] || exit 0
@@ -133,6 +151,8 @@ setup_dm() {
 		[[ "${unit}.service" != "$new" && -e "/usr/lib/systemd/system/${unit}.service" ]] && systemctl --no-block stop "${unit}.service"
 	done
 	systemctl set-default graphical.target
+	# The services of the new desktop: the install did not start them.
+	systemctl --no-block start graphical.target
 	if (( AUTOLOGIN )); then
 		# "auto" restarts the display manager, which starts after this unit: in its
 		# own unit, or the restart waits for this one.
@@ -175,12 +195,16 @@ fi
 ATTEMPT=$((ATTEMPT + 1))
 save_request
 
+policy_on
+trap policy_off EXIT
 if ! switch "$DESKTOP" "$DESKTOP_TIER" install; then
+	policy_off
 	say "The desktop switch failed. It runs again at the next start."
 	# A switch that stopped half way can have removed the display manager.
 	[[ -e /etc/systemd/system/display-manager.service ]] || link_dm
 	exit 0
 fi
+policy_off
 # The display manager name survives a reboot in the request.
 DM=$(cat "$DM_FILE" 2> /dev/null) ATTEMPT=0 STAGE=dm
 save_request
