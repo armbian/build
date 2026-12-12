@@ -48,6 +48,7 @@ APPLY_PATCHES = armbian_utils.get_from_env("APPLY_PATCHES")
 PATCHES_TO_GIT = armbian_utils.get_from_env("PATCHES_TO_GIT")
 REWRITE_PATCHES = armbian_utils.get_from_env("REWRITE_PATCHES")
 REWRITE_PATCHES_NEEDING_REBASE = armbian_utils.get_from_env("REWRITE_PATCHES_NEEDING_REBASE")
+REWRITE_PATCHES_CHECK_LORE = armbian_utils.get_from_env("REWRITE_PATCHES_CHECK_LORE")
 SPLIT_PATCHES = armbian_utils.get_from_env("SPLIT_PATCHES")
 ALLOW_RECREATE_EXISTING_FILES = armbian_utils.get_from_env("ALLOW_RECREATE_EXISTING_FILES")
 GIT_ARCHEOLOGY = armbian_utils.get_from_env("GIT_ARCHEOLOGY")
@@ -61,6 +62,7 @@ git_archeology = GIT_ARCHEOLOGY == "yes"
 fast_archeology = FAST_ARCHEOLOGY == "yes"
 rewrite_patches_in_place = REWRITE_PATCHES == "yes"
 rewrite_only_patches_needing_rebase = REWRITE_PATCHES_NEEDING_REBASE == "yes"
+patching_utils.check_message_id_on_lore = rewrite_patches_in_place and (REWRITE_PATCHES_CHECK_LORE == "yes")
 split_patches = SPLIT_PATCHES == "yes"
 # Parallel patches: only enable during rewrites when explicitly requested
 parallel_patches = rewrite_patches_in_place and (PARALLEL_PATCHES == "yes")
