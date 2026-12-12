@@ -11,6 +11,7 @@ BOOT_FDT_FILE="rockchip/rk3528-radxa-e20c.dtb"
 BOOT_SCENARIO="spl-blobs"
 IMAGE_PARTITION_TABLE="gpt"
 HAS_VIDEO_OUTPUT="no"
+DEFAULT_CONSOLE="serial"
 
 function post_family_config__radxa_e20c_mainline() {
 	[[ "${BRANCH}" == vendor* ]] && return 0
@@ -27,7 +28,7 @@ function post_family_config__radxa_e20c_mainline() {
 	declare -g BOOTDIR="u-boot-${BOARD}"
 	declare -g BOOTCONFIG="radxa-e20c-rk3528_defconfig"
 
-	# rk3528 has no mainline TF-A support.
+	# RK3528 has no mainline TF-A support.
 	declare -g UBOOT_TARGET_MAP="BL31=${RKBIN_DIR}/${BL31_BLOB} ROCKCHIP_TPL=${RKBIN_DIR}/${DDR_BLOB};;u-boot-rockchip.bin"
 	unset uboot_custom_postprocess write_uboot_platform write_uboot_platform_mtd
 
