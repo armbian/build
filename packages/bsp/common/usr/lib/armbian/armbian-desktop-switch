@@ -20,6 +20,9 @@
 
 REQUEST=/etc/armbian/desktop/switch
 DM_FILE=/run/armbian-desktop-switch.dm
+# One package job at a time: the cleanup and armbian-desktop-translations.
+# Each one changes the package states under the apt simulation of the other.
+PKG_LOCK=/run/armbian-desktop-packages.lock
 
 # A message on the boot screen. Without one, on the console at boot. The
 # package output goes to the journal only.
@@ -74,8 +77,6 @@ link_dm() {
 
 # The old desktop goes, in the background, after the new one starts.
 start_remove() {
-	# After the translation cleanup of the first boot: two package jobs at a time
-	# change the package states under the simulation of the other.
 	systemd-run --no-block --unit=armbian-desktop-cleanup -p Nice=10 -p IOSchedulingClass=idle \
 		-p After=armbian-desktop-translations.service -p After=packagekit.service \
 		/usr/lib/armbian/armbian-desktop-switch --remove
@@ -96,11 +97,18 @@ source "$REQUEST"
 if [[ "${1:-}" == --remove ]]; then
 	[[ "$STAGE" == remove ]] || exit 0
 	QUIET=1
-	if switch "$DESKTOP" "$DESKTOP_TIER" remove; then
-		rm -f "$REQUEST"
-	else
-		echo "Warning: the old desktop stays; the next start removes it" >&2
-	fi
+	exec 9> "$PKG_LOCK"
+	for try in 1 2 3; do
+		flock 9
+		if switch "$DESKTOP" "$DESKTOP_TIER" remove; then
+			rm -f "$REQUEST"
+			exit 0
+		fi
+		# Another package job (apt-daily, packagekit) can change the states.
+		flock -u 9
+		[[ $try == 3 ]] || sleep 60
+	done
+	echo "Warning: the old desktop stays; the next start removes it" >&2
 	exit 0
 fi
 
