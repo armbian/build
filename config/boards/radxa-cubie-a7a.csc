@@ -193,15 +193,24 @@ function post_family_tweaks__cubie_a7a_rtc_bind() {
 	cat > "${SDCARD}/etc/systemd/system/hym8563-rtc-bind.service" <<- 'EOD'
 		[Unit]
 		Description=Bind HYM8563 RTC when its I2C interface is ready
-		After=multi-user.target
 
 		[Service]
 		Type=oneshot
 		RemainAfterExit=yes
 		ExecStart=/bin/sh -c "modprobe rtc-hym8563 2>/dev/null; for i in $(seq 1 90); do if [ -e /sys/bus/i2c/devices/14-0051/driver ]; then exit 0; fi; echo 14-0051 > /sys/bus/i2c/drivers/rtc-hym8563/bind 2>/dev/null; sleep 2; done; [ -e /sys/bus/i2c/devices/14-0051/driver ] && exit 0; exit 1"
+	EOD
+	cat > "${SDCARD}/etc/systemd/system/hym8563-rtc-bind.timer" <<- 'EOD'
+		[Unit]
+		Description=Start the HYM8563 RTC bind retry after boot
+
+		[Timer]
+		OnBootSec=10s
+		OnUnitInactiveSec=30s
+		AccuracySec=1s
+		Unit=hym8563-rtc-bind.service
 
 		[Install]
-		WantedBy=multi-user.target
+		WantedBy=timers.target
 	EOD
-	chroot_sdcard systemctl --no-reload enable hym8563-rtc-bind.service
+	chroot_sdcard systemctl --no-reload enable hym8563-rtc-bind.timer
 }
