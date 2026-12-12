@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 20:30:00 +0000
+Subject: drm/cix: dptx: don't check or retrain the link while no stream is on
+
+Now and then a deep suspend logs
+
+  trilin_dp_link_process_link_status_update][warn]link status:[1] but ignore now
+  trilin_dp_link_process_link_status_update][ERROR]clock_recovery_ok[NO], chanel_eq_ok[NO]
+
+on the way in: 3 times in the 35 suspends my saved log covers, from a
+200-suspend soak of my 7.3.8 kernel (its copy of this driver comes from
+Sky1-Linux and has the same function) on my Orange Pi 6 (HDMI through
+the on-board DP-to-HDMI bridge), and once at a reboot. Each time it
+comes right after trilin_dp_disable() turned the stream off (the
+"trilin_dp_encoder_disable ... active_stream_cnt=0" line), with the core
+still enabled: the bridge sees the video stop, raises IRQ_HPD with clock
+recovery lost, and the HPD IRQ work reads the link status before
+trilin_dp_unprepare() turns the core off. Since DPTX_STATE_ENABLED is
+still set, the work then also runs trilin_dp_train_loop() on a link that
+is about to be switched off. The display always came back after the
+resume; this is a race in the teardown, not a link failure (whether the
+IRQ work runs before or after the core is off decides whether it is
+logged).
+
+With no stream on there is nothing to keep the link up for, and the next
+encoder enable trains the link anyway, so skip the check (and with it
+the retrain) while active_stream_cnt is 0.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ drivers/gpu/drm/cix/dptx/trilin_dptx.c |   10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/drivers/gpu/drm/cix/dptx/trilin_dptx.c b/drivers/gpu/drm/cix/dptx/trilin_dptx.c
+index 6de8a60..478c2b4 100644
+--- a/drivers/gpu/drm/cix/dptx/trilin_dptx.c
++++ b/drivers/gpu/drm/cix/dptx/trilin_dptx.c
+@@ -2433,6 +2433,16 @@ static bool trilin_dp_link_process_link_status_update(struct trilin_dp *dp)
+ 	if (!(dp->state & DPTX_STATE_ENABLED))
+ 		return false;
+ 
++	/*
++	 * With no stream on, the link is being torn down (encoder disable
++	 * before suspend or a modeset) or not trained yet. The sink sees the
++	 * video stop and raises IRQ_HPD with clock recovery lost; that is
++	 * expected, and the next enable trains the link anyway, so don't
++	 * report it or retrain a link that is about to be switched off.
++	 */
++	if (!dp->active_stream_cnt)
++		return false;
++
+ 	ret = drm_dp_dpcd_read(&dp->aux, DP_SINK_COUNT, status,
+ 			       DP_LINK_STATUS_SIZE + 2);
+ 	if (ret < 0)
+-- 
