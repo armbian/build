@@ -17,6 +17,8 @@ BOOT_FDT_FILE="allwinner/sun60i-a733-cubie-a7a.dtb"
 # driver (AW_DRM_POWERVR) with Mesa's PowerVR Vulkan driver plus Zink/KMSRO
 # for GL/GLES. "proprietary" uses Orange Pi's pvrsrvkm userspace.
 # Override with: A7A_GPU_STACK=proprietary ./compile.sh ...
+# The vendor kernel always carries both modules; MODULES selects the one to
+# load and /etc/modprobe.d blacklists the other.
 : "${A7A_GPU_STACK:=mesa}"
 
 # WiFi/BT = FCU760K (AIC8800D80 over USB), same wiring as Cubie A7Z.
@@ -27,9 +29,8 @@ if [[ "${A7A_GPU_STACK}" == "proprietary" ]]; then
 	MODULES+=" pvrsrvkm"
 else
 	MODULES+=" powervr"
-	# Skip Orange Pi's proprietary GPU userspace and module; Mesa is installed below.
+	# Skip Orange Pi's proprietary GPU userspace; Mesa is installed below.
 	declare -g SUN60IW2_GPU_USERSPACE="no"
-	declare -g SUN60IW2_GPU_MODULE="no"
 fi
 
 AIC8800_TYPE="usb"
@@ -132,6 +133,10 @@ function kernel_make_config__cubie_a7a_precreate_dtbs_dirs() {
 function post_family_tweaks__cubie_a7a_mesa_gpu() {
 	[[ "${BRANCH}" == "vendor" ]] || return 0
 	[[ "${A7A_GPU_STACK}" == "proprietary" ]] && return 0
+
+	# The kernel also carries pvrsrvkm. Block it so powervr owns the GPU node.
+	mkdir -p "${SDCARD}/etc/modprobe.d"
+	echo "blacklist pvrsrvkm" > "${SDCARD}/etc/modprobe.d/blacklist-pvrsrvkm.conf"
 
 	[[ "${BUILD_MINIMAL}" == "yes" ]] && return 0
 
