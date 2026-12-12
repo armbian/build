@@ -926,7 +926,7 @@ def prepare_patch_data(patch_obj, root_makefile_date: float, apply_options: dict
         'from_name': patch_obj.from_name,
         'from_email': patch_obj.from_email,
         'date': patch_obj.date,
-        'desc': patch_obj.desc,
+        'desc': patch_obj.desc_with_message_id(),
         'created_file_names': list(patch_obj.created_file_names) if patch_obj.created_file_names else [],
         'deleted_file_names': list(patch_obj.deleted_file_names) if patch_obj.deleted_file_names else [],
         'all_file_names_touched': list(patch_obj.all_file_names_touched) if patch_obj.all_file_names_touched else [],
