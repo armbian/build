@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 17:30:00 +0000
+Subject: rtc: rx8900: keep the update interrupt off for the whole suspend
+
+2016 turns the 1 Hz update interrupt (UIE) off at the start of
+rx8900_suspend() and flushes the work, so that a tick can't abort the
+suspend once the device is marked suspended. It had passed 90 of 90
+rtcwake deep suspends on my board, but it still aborted one suspend in a
+later 10-suspend run with the cix-7.3 copy of 2016 in (my 7.3.8 kernel,
+rtcwake -m mem -s 30):
+
+  rtc-rx8900 i2c-RX008900:00: detected rtc wakeup event, block system suspend
+  PM: Some devices failed to suspend, or early wake event detected
+
+16 ms after the tasks were frozen, and not at the minute alarm. The log
+can't show the tick itself (consoles are suspended by then); from the
+code, the most likely way is that UIE comes back on behind 2016's back:
+while an alarm is pending, every tick ends in rtc_update_irq(), whose
+irqwork (rtc_timer_do_work()) sets the next alarm through
+rx8900_set_alarm(), and that sets AIE | UIE again. An irqwork from the
+last tick before suspend that runs after the UIE write turns UIE back
+on, the next tick lands after suspended = true, and the work aborts the
+suspend. Nothing waited for that irqwork, nor for an interrupt thread
+that hadn't queued the work yet when flush_work() ran.
+
+While suspending:
+- set_alarm() and alarm_irq_enable() set AIE without UIE (UIE for an
+  update timer that really wants it stays as before);
+- turn UIE off and clear an update flag latched before that, under the
+  RTC ops lock, so no set_alarm() runs in between;
+- wait for the interrupt thread (synchronize_irq()), then the work,
+  then the RTC core's irqwork, before marking the device suspended.
+
+rx8900_resume() clears the flag, and the next alarm set turns UIE on
+again as before. A failed rx8900_suspend() now undoes its state through
+rx8900_resume(), as the PM core doesn't resume a device whose own
+suspend failed.
+
+With this patch, 200 of 200 rtcwake deep suspends on my board were
+clean (suspend_stats: 200 successes, 0 failures; no "detected rtc
+wakeup event"), and an RTC alarm set afterwards fired on time.
+
+To drop a latched update flag, the suspend writes 1 to every flag bit
+but UF instead of writing the register back as read: the flags are
+cleared by writing 0 and kept by writing 1, so a flag set between the
+read and the write (an alarm firing just then) is not lost.
+
+This is the same change as cix-7.3 4040 for current: rx8900.c is the
+same file there apart from one include. On 6.18 it is build-tested
+only (clang W=1, no warnings); the board results above are from 7.3.8.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ drivers/rtc/rtc-rx8900.c | 62 +++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 53 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/rtc/rtc-rx8900.c b/drivers/rtc/rtc-rx8900.c
+index 1deb6da..95cabd4 100755
+--- a/drivers/rtc/rtc-rx8900.c
++++ b/drivers/rtc/rtc-rx8900.c
+@@ -149,6 +149,7 @@ struct rx8900_data {
+ 	u8 ctrlreg;
+ 	unsigned exiting:1;
+ 	bool suspended;
++	bool suspending;	/* system suspend under way: no UIE for the alarm */
+ 	spinlock_t lock;
+ 	struct rtc_time last_alarm_time;
+ };
+@@ -626,7 +627,9 @@ static int rx8900_set_alarm(struct device *dev, struct rtc_wkalrm *t)
+ 		}
+ 		//set alarm interrupt enable
+ 		if ( rx8900->rtc->aie_timer.enabled ) {
+-			rx8900->ctrlreg |= RX8900_BTC_CTRL_AIE | RX8900_BTC_CTRL_UIE;
++			rx8900->ctrlreg |= RX8900_BTC_CTRL_AIE;
++			if (!rx8900->suspending)
++				rx8900->ctrlreg |= RX8900_BTC_CTRL_UIE;
+ 		}
+ 
+ 		err = rx8900_write_reg(rx8900->client, RX8900_BTC_CTRL, rx8900->ctrlreg);
+@@ -662,8 +665,11 @@ static int rx8900_alarm_irq_enable(struct device *dev, unsigned int enabled)
+ 		if ( rx8900->rtc->uie_rtctimer.enabled )
+ 			ctrl |= RX8900_BTC_CTRL_UIE;
+ 		// set alarm interrupt enable
+-		if ( rx8900->rtc->aie_timer.enabled )
+-			ctrl |= (RX8900_BTC_CTRL_AIE | RX8900_BTC_CTRL_UIE);
++		if ( rx8900->rtc->aie_timer.enabled ) {
++			ctrl |= RX8900_BTC_CTRL_AIE;
++			if (!rx8900->suspending)
++				ctrl |= RX8900_BTC_CTRL_UIE;
++		}
+ 	}
+ 	else
+ 	{
+@@ -937,6 +943,11 @@ static int rx8900_resume(struct device *dev)
+ 	int err = 0;
+ 	unsigned long irq_flags;
+ 
++	/* rx8900_set_alarm() may turn UIE on with the next alarm again */
++	mutex_lock(&rx8900->rtc->ops_lock);
++	rx8900->suspending = false;
++	mutex_unlock(&rx8900->rtc->ops_lock);
++
+ 	if (client->irq > 0 && device_may_wakeup(dev)) {
+ 		spin_lock_irqsave(&rx8900->lock, irq_flags);
+ 		rx8900->suspended = false;
+@@ -968,11 +979,11 @@ out:
+ 	return 0;
+ }
+ 
+-static int rx8900_suspend(struct device *dev)
++static int __rx8900_suspend(struct device *dev)
+ {
+ 	struct rx8900_data *rx8900 = dev_get_drvdata(dev);
+ 	struct i2c_client *client = rx8900->client;
+-	u8 extreg, ctrlreg, counter[2];
++	u8 extreg, ctrlreg, flagreg, counter[2];
+ 	int err = 0;
+ 	unsigned long irq_flags;
+ 	time64_t cur_secs, alarm_secs;
+@@ -981,11 +992,17 @@ static int rx8900_suspend(struct device *dev)
+ 	/*
+ 	 * rx8900_set_alarm() turns on the 1 Hz update interrupt (UIE) with
+ 	 * the alarm. Once the device is marked suspended, the work takes any
+-	 * interrupt as a wake event and aborts the suspend, so a tick in the
+-	 * few ms before the timer set-up below turns UIE off aborts it with
+-	 * -EBUSY. Turn UIE off unless an update timer really wants it, and let
+-	 * work that is already queued finish, before arming the wake-up.
++	 * interrupt as a wake event and aborts the suspend, so a tick after
++	 * that aborts it with -EBUSY. Turn UIE off unless an update timer
++	 * really wants it, and keep it off: each tick ends in the RTC core's
++	 * irqwork, which sets the next alarm through rx8900_set_alarm() and
++	 * would turn UIE on again, so set_alarm() leaves UIE alone while
++	 * suspending. Then drop a tick latched before UIE went off, and wait
++	 * for an interrupt thread, the work and the irqwork already under way
++	 * before arming the wake-up.
+ 	 */
++	mutex_lock(&rx8900->rtc->ops_lock);
++	rx8900->suspending = true;
+ 	if (!rx8900->rtc->uie_rtctimer.enabled) {
+ 		err = rx8900_read_reg(client, RX8900_BTC_CTRL, &ctrlreg);
+ 		if (!err && (ctrlreg & RX8900_BTC_CTRL_UIE)) {
+@@ -994,10 +1011,23 @@ static int rx8900_suspend(struct device *dev)
+ 			if (!err)
+ 				rx8900->ctrlreg &= ~RX8900_BTC_CTRL_UIE;
+ 		}
++		/*
++		 * Writing 0 clears a flag and writing 1 leaves it, so write 1
++		 * to every other bit: a flag set after the read (an alarm
++		 * that fires now) must not be cleared with UF.
++		 */
++		if (!err && !rx8900_read_reg(client, RX8900_BTC_FLAG, &flagreg) &&
++		    (flagreg & RX8900_BTC_FLAG_UF))
++			rx8900_write_reg(client, RX8900_BTC_FLAG,
++					 (u8)~RX8900_BTC_FLAG_UF);
+ 		err = 0;
+ 	}
++	mutex_unlock(&rx8900->rtc->ops_lock);
+ 
++	if (client->irq > 0)
++		synchronize_irq(client->irq);
+ 	flush_work(&rx8900->work);
++	flush_work(&rx8900->rtc->irqwork);
+ 
+ 	if (client->irq > 0 && device_may_wakeup(dev)) {
+ 		spin_lock_irqsave(&rx8900->lock, irq_flags);
+@@ -1061,6 +1091,20 @@ static int rx8900_suspend(struct device *dev)
+ 	return 0;
+ }
+ 
++/*
++ * The PM core does not resume a device whose own suspend failed: undo the
++ * suspending/suspended state and the wake-up set-up here, as a resume after
++ * an aborted suspend does.
++ */
++static int rx8900_suspend(struct device *dev)
++{
++	int err = __rx8900_suspend(dev);
++
++	if (err)
++		rx8900_resume(dev);
++	return err;
++}
++
+ static const struct dev_pm_ops rx8900_pm_ops = {
+         SET_SYSTEM_SLEEP_PM_OPS(rx8900_suspend, rx8900_resume)
+ };
+-- 
+2.43.0
+
