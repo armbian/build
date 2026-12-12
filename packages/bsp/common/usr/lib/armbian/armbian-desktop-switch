@@ -1,0 +1,214 @@
+#!/bin/bash
+#
+# Copyright (c) Authors: https://www.armbian.com/authors
+#
+# armbian-desktop-switch - replace the installed desktop with another one.
+#
+#   armbian-desktop-switch <desktop> <tier> [<locale>]
+#       From armbian-firstlogin, before it sets up the display manager.
+#       <locale>: the language that the setup sets later. The switch
+#       preloads the translations of this language only.
+#   armbian-desktop-switch
+#       At boot (armbian-desktop-switch.service): the request in
+#       /etc/armbian/desktop/switch (DESKTOP=, DESKTOP_TIER=), from the
+#       install of a live ISO. The new desktop installs, its display manager
+#       starts with the autologin of the old one. The old desktop goes
+#       later, in the background (armbian-desktop-switch --remove).
+#
+# A failed switch keeps the old desktop. At boot, a switch that a power loss
+# or a failure stopped runs again at the next boot, 3 times at most.
+
+REQUEST=/etc/armbian/desktop/switch
+DM_FILE=/run/armbian-desktop-switch.dm
+# One package job at a time: the cleanup and armbian-desktop-translations.
+# Each one changes the package states under the apt simulation of the other.
+PKG_LOCK=/run/armbian-desktop-packages.lock
+# No service start during the install at boot. A package that starts a unit
+# ordered after multi-user.target (power-profiles-daemon) waits for the boot,
+# and the boot waits for this unit. graphical.target starts the units later.
+POLICY=/usr/sbin/policy-rc.d
+POLICY_MARK="# armbian-desktop-switch"
+
+policy_on() {
+	[[ -e "$POLICY" ]] && return 0
+	printf '#!/bin/sh\n%s: no service start during the switch\nexit 101\n' "$POLICY_MARK" > "$POLICY" && chmod 755 "$POLICY"
+}
+
+# Only the file of this script: a policy of the admin stays.
+policy_off() {
+	grep -qsxF "${POLICY_MARK}: no service start during the switch" "$POLICY" && rm -f "$POLICY"
+	return 0
+}
+
+# A message on the boot screen. Without one, on the console at boot. The
+# package output goes to the journal only.
+say() {
+	echo "$1"
+	if plymouth --ping 2> /dev/null; then
+		plymouth display-message --text="$1" 2> /dev/null
+	elif [[ -n "${INVOCATION_ID:-}" && -w /dev/console && "${QUIET:-}" != 1 ]]; then
+		echo "$1" > /dev/console
+	fi
+	return 0
+}
+
+# switch <desktop> <tier> [<stage>]: the screen shows the current step.
+# The install stage writes the display manager of the new desktop to DM_FILE.
+switch() {
+	local name="$1" line step=""
+	say "Switching the desktop to ${name}. This takes a few minutes."
+	rm -f "$DM_FILE"
+	armbian-config --api module_desktops switch de="$1" tier="$2" mode=build ${3:+stage="$3"} 2>&1 | while IFS= read -r line; do
+		echo "$line"
+		case "$line" in
+			Get:*) [[ $step == download ]] || { step=download; say "Switching the desktop to ${name}: downloading ..."; } ;;
+			Unpacking*|Setting\ up*) [[ $step == install ]] || { step=install; say "Switching the desktop to ${name}: installing ..."; } ;;
+			Removing\ *:\ *packages*) step=remove; say "Switching the desktop to ${name}: removing the old desktop ..." ;;
+			Installed\ *.\ Display\ manager:\ *) echo "${line##*: }" > "$DM_FILE" ;;
+		esac
+	done
+	return "${PIPESTATUS[0]}"
+}
+
+# Write the request: DESKTOP, DESKTOP_TIER, then the state.
+save_request() {
+	printf 'DESKTOP=%q\nDESKTOP_TIER=%q\nATTEMPT=%s\nAUTOLOGIN=%s\nSTAGE=%s\nDM=%q\n' \
+		"$DESKTOP" "$DESKTOP_TIER" "$ATTEMPT" "$AUTOLOGIN" "$STAGE" "$DM" > "${REQUEST}.tmp" \
+		&& sync -f "${REQUEST}.tmp" && mv "${REQUEST}.tmp" "$REQUEST"
+}
+
+# Link the display manager <dm>, else the one that is installed.
+link_dm() {
+	local unit dm="${1:-}"
+	[[ -n "$dm" && "$dm" != none && -f "/usr/lib/systemd/system/${dm}.service" ]] || dm=""
+	if [[ -z "$dm" ]]; then
+		for unit in sddm lightdm gdm3 cosmic-greeter cutefish-dm; do
+			[[ -f "/usr/lib/systemd/system/${unit}.service" ]] && dm="$unit"
+		done
+	fi
+	[[ -n "$dm" ]] || return 1
+	ln -sf "/usr/lib/systemd/system/${dm}.service" /etc/systemd/system/display-manager.service
+	systemctl daemon-reload
+}
+
+# The old desktop goes, in the background, after the new one starts.
+start_remove() {
+	systemd-run --no-block --unit=armbian-desktop-cleanup -p Nice=10 -p IOSchedulingClass=idle \
+		-p After=armbian-desktop-translations.service -p After=packagekit.service \
+		/usr/lib/armbian/armbian-desktop-switch --remove
+}
+
+if [[ $# -ge 2 ]]; then
+	[[ -n "$3" ]] && export DESKTOP_LOCALE="$3"
+	switch "$1" "$2"
+	exit $?
+fi
+
+[[ -f "$REQUEST" ]] || exit 0
+DESKTOP="" DESKTOP_TIER="" ATTEMPT=0 AUTOLOGIN="" STAGE="" DM=""
+# shellcheck disable=SC1090
+source "$REQUEST"
+[[ "$ATTEMPT" =~ ^[0-9]+$ ]] || ATTEMPT=0
+# The policy of an attempt that a power loss stopped.
+policy_off
+
+if [[ "${1:-}" == --remove ]]; then
+	[[ "$STAGE" == remove ]] || exit 0
+	QUIET=1
+	exec 9> "$PKG_LOCK"
+	for try in 1 2 3; do
+		flock 9
+		if switch "$DESKTOP" "$DESKTOP_TIER" remove; then
+			rm -f "$REQUEST"
+			exit 0
+		fi
+		# Another package job (apt-daily, packagekit) can change the states.
+		flock -u 9
+		[[ $try == 3 ]] || sleep 60
+	done
+	echo "Warning: the old desktop stays; the next start removes it" >&2
+	exit 0
+fi
+
+if [[ -z "$DESKTOP" || -z "$DESKTOP_TIER" ]] || (( ATTEMPT >= 3 )); then
+	(( ATTEMPT >= 3 )) && say "The desktop switch failed 3 times. The installed desktop stays."
+	rm -f "$REQUEST"
+	exit 0
+fi
+
+# The display manager of the new desktop: link, stop the old one, start.
+# STAGE=dm: the install ended, this setup did not. Then STAGE=remove.
+setup_dm() {
+	local new unit
+	link_dm "$DM" || return 0
+	new=$(readlink -f /etc/systemd/system/display-manager.service)
+	new=${new##*/}
+	# The boot queued the start of the old display manager: the new link does
+	# not change that job, and the install removed the old link. Stop every
+	# other display manager, else two run: a session of the old desktop keeps
+	# the new one from starting.
+	for unit in gdm gdm3 lightdm sddm cosmic-greeter cutefish-dm; do
+		[[ "${unit}.service" != "$new" && -e "/usr/lib/systemd/system/${unit}.service" ]] && systemctl --no-block stop "${unit}.service"
+	done
+	systemctl set-default graphical.target
+	# The services of the new desktop: the install did not start them.
+	systemctl --no-block start graphical.target
+	if (( AUTOLOGIN )); then
+		# "auto" restarts the display manager, which starts after this unit: in its
+		# own unit, or the restart waits for this one.
+		systemd-run --no-block --unit=armbian-desktop-autologin armbian-config --api module_desktops auto de="$DESKTOP"
+	else
+		# This unit runs before the display manager: --no-block, or the start waits for it.
+		systemctl --no-block start display-manager.service
+	fi
+	STAGE=remove
+	save_request
+}
+
+# The install ended before a stop: set up the display manager, then remove.
+if [[ "$STAGE" == dm ]]; then
+	say "Starting the desktop ..."
+	setup_dm
+	start_remove
+	exit 0
+fi
+
+# The new desktop runs already: remove the old one in the background.
+if [[ "$STAGE" == remove ]]; then
+	ATTEMPT=$((ATTEMPT + 1))
+	save_request
+	start_remove
+	exit 0
+fi
+
+# Autologin of the old desktop. The first attempt records it: a switch that
+# stopped can have removed the old configuration.
+if [[ -z "$AUTOLOGIN" ]]; then
+	AUTOLOGIN=0
+	if grep -qsE '^[[:space:]]*AutomaticLoginEnable[[:space:]]*=[[:space:]]*true' /etc/gdm3/custom.conf /etc/gdm3/daemon.conf \
+		|| grep -qs '^autologin-user=' /etc/lightdm/lightdm.conf.d/*.conf \
+		|| grep -qs '^User=' /etc/sddm.conf.d/autologin.conf; then
+		AUTOLOGIN=1
+	fi
+fi
+# Count the attempt before the switch: a power loss during it counts too.
+ATTEMPT=$((ATTEMPT + 1))
+save_request
+
+policy_on
+trap policy_off EXIT
+if ! switch "$DESKTOP" "$DESKTOP_TIER" install; then
+	policy_off
+	say "The desktop switch failed. It runs again at the next start."
+	# A switch that stopped half way can have removed the display manager.
+	[[ -e /etc/systemd/system/display-manager.service ]] || link_dm
+	exit 0
+fi
+policy_off
+# The display manager name survives a reboot in the request.
+DM=$(cat "$DM_FILE" 2> /dev/null) ATTEMPT=0 STAGE=dm
+save_request
+say "Starting the desktop ..."
+setup_dm
+start_remove
+exit 0
