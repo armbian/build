@@ -14,7 +14,7 @@ function post_armbian_repo_customize_image__install_armbian_firstrun_gui() {
 		return 0
 	fi
 	chroot_sdcard_apt_get_install armbian-firstrun-gui
-	# INSTALL_CLONE_SUPPORTED (family config): the wizard can copy the system to another drive.
+	# INSTALL_CLONE_SUPPORTED (default "yes", main-config.sh): the wizard can copy the system to another drive.
 	# Elsewhere the resize runs at boot, as before.
 	if [[ "${INSTALL_CLONE_SUPPORTED:-no}" != "yes" ]]; then
 		display_alert "armbian-firstrun-gui" "no copy to another drive on ${BOARD}: resize at boot" "info"
