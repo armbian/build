@@ -2,6 +2,8 @@
 # Overlay names: see "Device tree overlay names" in config/boards/README.md of armbian/build.
 dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	hinlink-h88k-240x135-lcd.dtbo \
+	lckfb-tspi-1m-dsi-c42388916.dtbo \
+	lckfb-tspi-1m-exp39-4g-hub.dtbo \
 	lckfb-tspi-3m-dsi-1200x1920-10-1inch.dtbo \
 	lckfb-tspi-3m-dsi-c41409463.dtbo \
 	lckfb-tspi-3m-dsi-c42388916.dtbo \
