@@ -11,13 +11,15 @@
 #   armbian-desktop-switch
 #       At boot (armbian-desktop-switch.service): the request in
 #       /etc/armbian/desktop/switch (DESKTOP=, DESKTOP_TIER=), from the
-#       install of a live ISO. Then the display manager of the new desktop
-#       starts, with the autologin of the old one.
+#       install of a live ISO. The new desktop installs, its display manager
+#       starts with the autologin of the old one. The old desktop goes
+#       later, in the background (armbian-desktop-switch --remove).
 #
 # A failed switch keeps the old desktop. At boot, a switch that a power loss
 # or a failure stopped runs again at the next boot, 3 times at most.
 
 REQUEST=/etc/armbian/desktop/switch
+DM_FILE=/run/armbian-desktop-switch.dm
 
 # A message on the boot screen. Without one, on the console at boot. The
 # package output goes to the journal only.
@@ -25,25 +27,55 @@ say() {
 	echo "$1"
 	if plymouth --ping 2> /dev/null; then
 		plymouth display-message --text="$1" 2> /dev/null
-	elif [[ -n "${INVOCATION_ID:-}" && -w /dev/console ]]; then
+	elif [[ -n "${INVOCATION_ID:-}" && -w /dev/console && "${QUIET:-}" != 1 ]]; then
 		echo "$1" > /dev/console
 	fi
 	return 0
 }
 
-# The switch. The boot screen shows the current step.
+# switch <desktop> <tier> [<stage>]: the screen shows the current step.
+# The install stage writes the display manager of the new desktop to DM_FILE.
 switch() {
 	local name="$1" line step=""
 	say "Switching the desktop to ${name}. This takes a few minutes."
-	armbian-config --api module_desktops switch de="$1" tier="$2" mode=build 2>&1 | while IFS= read -r line; do
+	rm -f "$DM_FILE"
+	armbian-config --api module_desktops switch de="$1" tier="$2" mode=build ${3:+stage="$3"} 2>&1 | while IFS= read -r line; do
 		echo "$line"
 		case "$line" in
 			Get:*) [[ $step == download ]] || { step=download; say "Switching the desktop to ${name}: downloading ..."; } ;;
 			Unpacking*|Setting\ up*) [[ $step == install ]] || { step=install; say "Switching the desktop to ${name}: installing ..."; } ;;
 			Removing\ *:\ *packages*) step=remove; say "Switching the desktop to ${name}: removing the old desktop ..." ;;
+			Installed\ *.\ Display\ manager:\ *) echo "${line##*: }" > "$DM_FILE" ;;
 		esac
 	done
 	return "${PIPESTATUS[0]}"
+}
+
+# Write the request: DESKTOP, DESKTOP_TIER, then the state.
+save_request() {
+	printf 'DESKTOP=%q\nDESKTOP_TIER=%q\nATTEMPT=%s\nAUTOLOGIN=%s\nSTAGE=%s\n' \
+		"$DESKTOP" "$DESKTOP_TIER" "$ATTEMPT" "$AUTOLOGIN" "$STAGE" > "${REQUEST}.tmp" \
+		&& sync -f "${REQUEST}.tmp" && mv "${REQUEST}.tmp" "$REQUEST"
+}
+
+# Link the display manager <dm>, else the one that is installed.
+link_dm() {
+	local unit dm="${1:-}"
+	[[ -n "$dm" && "$dm" != none && -f "/usr/lib/systemd/system/${dm}.service" ]] || dm=""
+	if [[ -z "$dm" ]]; then
+		for unit in sddm lightdm gdm3 cosmic-greeter cutefish-dm; do
+			[[ -f "/usr/lib/systemd/system/${unit}.service" ]] && dm="$unit"
+		done
+	fi
+	[[ -n "$dm" ]] || return 1
+	ln -sf "/usr/lib/systemd/system/${dm}.service" /etc/systemd/system/display-manager.service
+	systemctl daemon-reload
+}
+
+# The old desktop goes, in the background, after the new one starts.
+start_remove() {
+	systemd-run --no-block --unit=armbian-desktop-cleanup -p Nice=10 -p IOSchedulingClass=idle \
+		/usr/lib/armbian/armbian-desktop-switch --remove
 }
 
 if [[ $# -ge 2 ]]; then
@@ -53,15 +85,36 @@ if [[ $# -ge 2 ]]; then
 fi
 
 [[ -f "$REQUEST" ]] || exit 0
-DESKTOP="" DESKTOP_TIER="" ATTEMPT=0 AUTOLOGIN=""
+DESKTOP="" DESKTOP_TIER="" ATTEMPT=0 AUTOLOGIN="" STAGE=""
 # shellcheck disable=SC1090
 source "$REQUEST"
 [[ "$ATTEMPT" =~ ^[0-9]+$ ]] || ATTEMPT=0
+
+if [[ "${1:-}" == --remove ]]; then
+	[[ "$STAGE" == remove ]] || exit 0
+	QUIET=1
+	if switch "$DESKTOP" "$DESKTOP_TIER" remove; then
+		rm -f "$REQUEST"
+	else
+		echo "Warning: the old desktop stays; the next start removes it" >&2
+	fi
+	exit 0
+fi
+
 if [[ -z "$DESKTOP" || -z "$DESKTOP_TIER" ]] || (( ATTEMPT >= 3 )); then
 	(( ATTEMPT >= 3 )) && say "The desktop switch failed 3 times. The installed desktop stays."
 	rm -f "$REQUEST"
 	exit 0
 fi
+
+# The new desktop runs already: remove the old one in the background.
+if [[ "$STAGE" == remove ]]; then
+	ATTEMPT=$((ATTEMPT + 1))
+	save_request
+	start_remove
+	exit 0
+fi
+
 # Autologin of the old desktop. The first attempt records it: a switch that
 # stopped can have removed the old configuration.
 if [[ -z "$AUTOLOGIN" ]]; then
@@ -73,32 +126,21 @@ if [[ -z "$AUTOLOGIN" ]]; then
 	fi
 fi
 # Count the attempt before the switch: a power loss during it counts too.
-sed -i -e '/^ATTEMPT=/d' -e '/^AUTOLOGIN=/d' "$REQUEST" \
-	&& printf 'ATTEMPT=%s\nAUTOLOGIN=%s\n' "$((ATTEMPT + 1))" "$AUTOLOGIN" >> "$REQUEST" && sync -f "$REQUEST"
+ATTEMPT=$((ATTEMPT + 1))
+save_request
 
-# Link the display manager that is installed. Prints its name.
-link_dm() {
-	local unit dm=""
-	for unit in sddm lightdm gdm3 cosmic-greeter cutefish-dm; do
-		[[ -f "/usr/lib/systemd/system/${unit}.service" ]] && dm="$unit"
-	done
-	[[ -n "$dm" ]] || return 1
-	ln -sf "/usr/lib/systemd/system/${dm}.service" /etc/systemd/system/display-manager.service
-	systemctl daemon-reload
-	echo "$dm"
-}
-
-if ! switch "$DESKTOP" "$DESKTOP_TIER"; then
+if ! switch "$DESKTOP" "$DESKTOP_TIER" install; then
 	say "The desktop switch failed. It runs again at the next start."
 	# A switch that stopped half way can have removed the display manager.
-	[[ -e /etc/systemd/system/display-manager.service ]] || link_dm > /dev/null
+	[[ -e /etc/systemd/system/display-manager.service ]] || link_dm
 	exit 0
 fi
-rm -f "$REQUEST"
+ATTEMPT=0 STAGE=remove
+save_request
 say "Starting the desktop ..."
 
 # The display manager of the new desktop.
-if link_dm > /dev/null; then
+if link_dm "$(cat "$DM_FILE" 2> /dev/null)"; then
 	systemctl set-default graphical.target
 	if (( AUTOLOGIN )); then
 		# "auto" restarts the display manager, which starts after this unit: in its
@@ -109,4 +151,5 @@ if link_dm > /dev/null; then
 		systemctl --no-block start display-manager.service
 	fi
 fi
+start_remove
 exit 0
