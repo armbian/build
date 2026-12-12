@@ -44,13 +44,17 @@ SRC_EXTLINUX="yes"
 # board revisions). AC101B units must leave it unset. The overlay is only
 # built for the vendor kernel, so ignore the option on edge.
 : "${A7A_AC101:=no}"
-if [[ "${A7A_AC101}" == "yes" ]]; then
+
+# BRANCH is not set yet when this file is sourced (interactive mode asks for
+# it later), so select the overlay from a post_family_config hook.
+function post_family_config__cubie_a7a_ac101_overlay() {
+	[[ "${A7A_AC101}" == "yes" ]] || return 0
 	if [[ "${BRANCH}" == "vendor" ]]; then
-		DEFAULT_OVERLAYS="cubie-a7a-ac101"
+		declare -g DEFAULT_OVERLAYS="cubie-a7a-ac101"
 	else
 		display_alert "A7A_AC101 is vendor-only" "ignoring on BRANCH=${BRANCH}" "warn"
 	fi
-fi
+}
 
 # Radxa ships AC101 or AC101B on the A7A depending on the board revision.
 # The base DT describes AC101B; AC101 units add this overlay to extlinux.conf:
