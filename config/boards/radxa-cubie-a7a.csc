@@ -69,7 +69,7 @@ SUNXI_SYS_CONFIG_FEX="${SRC}/packages/blobs/sunxi/sun60iw2/sys_config_cubie-a7a.
 # format and is not bootable from media on this board.
 SUNXI_UBOOT_MONOLITHIC="${SRC}/packages/blobs/sunxi/sun60iw2/u-boot-monolithic_cubie-a7a.bin"
 
-UBOOT_HASH_EXTRA="$(cat "${SUNXI_BOOT0_SDCARD_FEX}" "${SUNXI_SYS_CONFIG_FEX}" | sha256sum | cut -d' ' -f1)"
+UBOOT_HASH_EXTRA="$(cat "${SUNXI_BOOT0_SDCARD_FEX}" "${SUNXI_SYS_CONFIG_FEX}" "${SUNXI_UBOOT_MONOLITHIC}" | sha256sum | cut -d' ' -f1)"
 
 # The family config is sourced after the board config, so a top-level
 # write_uboot_platform would be overwritten by the family default. Install
