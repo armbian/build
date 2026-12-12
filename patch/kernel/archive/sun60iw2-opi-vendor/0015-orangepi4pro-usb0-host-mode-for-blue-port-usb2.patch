@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxim Markin <mak22223@ya.ru>
+Date: Sat, 12 Dec 2026 13:30:19 +0300
+Subject: orangepi4pro: run USB0 in host mode so the blue port's USB 2.0 lines
+ work
+
+On the Orange Pi 4 Pro the blue USB 3.0 Type-A port takes its SuperSpeed
+lanes from the DWC3/xHCI controller (usbc2), but its USB 2.0 D+/D- pair is
+wired to USB0 (usbc0, the OTG controller with ehci0/ohci0). Per the
+OPi 4 Pro V1.3 schematic (sheet 21, "USB20/USB30 HOST Port"), the stacked
+USB1 connector has:
+
+  upper (blue) port:  D+/D- = USB0-DP/DM, SSRX/SSTX = USB3_CON_RX1/TX1
+  lower (black) port: D+/D- = USB2-DP/DM (the xHCI's own USB 2.0 PHY)
+
+The two other black ports (USB20_1) hang off the FE1.1s hub on USB1
+(ehci1/ohci1).
+
+usbc0 is set to usb_port_type = <2> (OTG) with usb_detect_type = <1>
+(VBUS/ID) and usb_detect_mode = <2> (PMU notify). The otg manager only
+accepts detect mode 0 (thread) or 1 (ID IRQ) with VBUS/ID detection, and
+no usb_id_gpio is given, so probe fails at boot:
+
+  sunxi:sunxi_usbc:[INFO]: get id is fail, -61
+  sunxi:sunxi_usbc:[ERR]: ERR: usb detect mode isn't supported
+  otg manager: probe of 10.usbc0 failed with error -1
+  sunxi:ehci_sunxi:[INFO]: [sunxi-ehci0]: Not init ehci0
+  sunxi:ohci_sunxi:[INFO]: [sunxi-ohci0]: Not init ohci0
+
+ehci0/ohci0 are never started, so on the blue port only SuperSpeed
+devices enumerate: keyboards, mice and other USB 1.1/2.0 devices are not
+detected, and a USB 3.0 hub shows up without its USB 2.0 half (so the
+low/full-speed devices behind it are missing as well).
+
+Switch USB0 to host mode (usb_port_type = <1>, usb_detect_type = <0>).
+The otg manager then starts its host thread and enables ehci0/ohci0 at
+boot. USB peripheral/gadget mode on USB0 is no longer available, which it
+was not before either, since the OTG probe always failed.
+
+Host-only is also the only sensible role for USB0 on this board. Its only
+connector is the blue Type-A receptacle, which has no ID pin, and the
+Type-C connector (J3, sheet 19) carries only VBUS, CC1/CC2 (5.1k
+pull-downs) and GND: it is a power input with no USB data lines. VBUS
+for the stacked USB1 connector (VCC5V0_USB30, SGM2576 switch U24) is
+enabled by default (EN pulled up, pulled low via Q37 only when PWREN1# is
+driven high) and the usb0-vbus regulator in the DT has no GPIO, so the
+board always sources 5 V on that port. Device mode would need a
+non-standard A-to-A cable and would back-feed VBUS. BROM FEL/USB upgrade
+is unaffected, since the boot ROM does not use the kernel DT.
+
+Tested on Orange Pi 4 Pro, Armbian 26.11 trunk, 6.6.98-vendor-sun60iw2:
+a USB 2.0 keyboard plugged directly into the blue port, and a VIA VL817
+USB 3.0 hub with a keyboard, mouse and USB microphone behind it, now
+enumerate (hub on both the SuperSpeed bus and the ehci0 bus). The same
+change was first verified as a user DT overlay.
+---
+ arch/arm64/boot/dts/allwinner/sun60i-a733-orangepi-4-pro.dts | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/allwinner/sun60i-a733-orangepi-4-pro.dts b/arch/arm64/boot/dts/allwinner/sun60i-a733-orangepi-4-pro.dts
+index 5895b9f..68c81cd 100644
+--- a/arch/arm64/boot/dts/allwinner/sun60i-a733-orangepi-4-pro.dts
++++ b/arch/arm64/boot/dts/allwinner/sun60i-a733-orangepi-4-pro.dts
+@@ -1561,13 +1561,13 @@
+  */
+ &usbc0 {
+ 	device_type = "usbc0";
+-	usb_port_type = <0x2>;
++	usb_port_type = <0x1>;
+ // #ifdef TYPEC_DP
+ // 	usb_detect_type = <0x3>;
+ // #else
+ // 	usb_detect_type = <0x1>;
+ // #endif
+-	usb_detect_type = <0x1>;
++	usb_detect_type = <0x0>;
+ 	usb_detect_mode = <0x2>;
+ 	usb_id_gpio;
+ 	//enable-active-high;
+-- 
+Armbian
+
