@@ -162,9 +162,12 @@ function post_family_tweaks__cubie_a7a_mesa_gpu() {
 	fi
 	local packages="mesa-vulkan-drivers libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libgbm1 libvulkan1"
 	[[ "${BUILD_DESKTOP}" == "yes" ]] && packages+=" vulkan-tools mesa-utils"
+	# A cached rootfs can carry an older libdrm2; -t backports does not pull the
+	# release-suite upgrade that the backports Mesa packages depend on.
 	local try
 	for try in 1 2 3; do
 		if chroot_sdcard "apt-get update" && \
+			chroot_sdcard "DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing libdrm2" && \
 			chroot_sdcard "DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing -t ${apt_suite} ${packages}"; then
 			# Older releases can still resolve Mesa < 25; the GPU then falls back
 			# to software rendering instead of failing the build.
