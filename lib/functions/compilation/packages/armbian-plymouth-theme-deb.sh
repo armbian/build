@@ -71,10 +71,6 @@ compile_armbian-plymouth-theme() {
 	run_host_command_logged cp "${SRC}"/packages/plymouth-theme-armbian/armbian-line/armbian-line.script "${line_logo_dir}"/armbian-line-logo.script
 	run_host_command_logged cp "${tmp_dir}/${plymouth_theme_armbian_dir}"/usr/share/plymouth/themes/armbian-line/{fill,track}.png "${line_logo_dir}"/
 
-	# Only failures from systemd on the console: no status lines around the splash.
-	run_host_command_logged install -Dm644 "${SRC}"/packages/plymouth-theme-armbian/systemd/armbian-plymouth.conf \
-		"${tmp_dir}/${plymouth_theme_armbian_dir}"/usr/lib/systemd/system.conf.d/armbian-plymouth.conf
-
 	run_host_command_logged install -Dm755 "${SRC}"/packages/plymouth-theme-armbian/initramfs-hook \
 		"${tmp_dir}/${plymouth_theme_armbian_dir}"/usr/share/initramfs-tools/hooks/armbian-plymouth-theme
 	run_host_command_logged install -Dm755 "${SRC}"/packages/plymouth-theme-armbian/initramfs-hook-cryptroot \
