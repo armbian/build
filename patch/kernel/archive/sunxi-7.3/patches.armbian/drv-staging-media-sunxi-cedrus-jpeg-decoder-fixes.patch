@@ -26,12 +26,12 @@ Signed-off-by: Stefan Dej <meteyou@gmail.com>
 ---
  drivers/staging/media/sunxi/cedrus/cedrus.c   |   1 +
  drivers/staging/media/sunxi/cedrus/cedrus.h   |  13 +
- .../staging/media/sunxi/cedrus/cedrus_dec.c   |  53 +-
+ .../staging/media/sunxi/cedrus/cedrus_dec.c   |  58 +-
  .../staging/media/sunxi/cedrus/cedrus_dec.h   |   3 +
  .../staging/media/sunxi/cedrus/cedrus_hw.c    |   8 +-
  .../staging/media/sunxi/cedrus/cedrus_jpeg.c  | 560 ++++++++++++------
- .../staging/media/sunxi/cedrus/cedrus_video.c | 207 ++++++-
- 7 files changed, 631 insertions(+), 214 deletions(-)
+ .../staging/media/sunxi/cedrus/cedrus_video.c | 214 ++++++-
+ 7 files changed, 643 insertions(+), 214 deletions(-)
 
 diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.c b/drivers/staging/media/sunxi/cedrus/cedrus.c
 index 82f546a..b2215c5 100644
@@ -91,10 +91,10 @@ index dfb8fdd..a2c38d4 100644
  {
  	return readl(dev->base + reg);
 diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_dec.c b/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
-index fc7ba68..ddd9eec 100644
+index fc7ba68..2611cf0 100644
 --- a/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
 +++ b/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
-@@ -23,6 +23,50 @@
+@@ -23,6 +23,55 @@
  #include "cedrus_enc.h"
  #include "cedrus_hw.h"
  
@@ -119,6 +119,7 @@ index fc7ba68..ddd9eec 100644
 +	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
 +	struct vb2_v4l2_buffer *src_buf, *dst_buf;
 +	unsigned long flags;
++	bool last = false;
 +
 +	if (ctx->src_fmt.pixelformat != V4L2_PIX_FMT_JPEG) {
 +		v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev, m2m_ctx,
@@ -134,10 +135,14 @@ index fc7ba68..ddd9eec 100644
 +	if (v4l2_m2m_is_last_draining_src_buf(m2m_ctx, src_buf)) {
 +		dst_buf->flags |= V4L2_BUF_FLAG_LAST;
 +		v4l2_m2m_mark_stopped(m2m_ctx);
-+		cedrus_dec_queue_eos(ctx);
++		last = true;
 +	}
 +
 +	v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev, m2m_ctx, state);
++
++	/* Signal EOS only once the LAST buffer can be dequeued. */
++	if (last)
++		cedrus_dec_queue_eos(ctx);
 +
 +	spin_unlock_irqrestore(&ctx->drain_lock, flags);
 +}
@@ -145,7 +150,7 @@ index fc7ba68..ddd9eec 100644
  void cedrus_device_run(void *priv)
  {
  	struct cedrus_ctx *ctx = priv;
-@@ -102,8 +146,9 @@ void cedrus_device_run(void *priv)
+@@ -102,8 +151,9 @@ void cedrus_device_run(void *priv)
  
  	error = ctx->current_codec->setup(ctx, &run);
  	if (error)
@@ -157,7 +162,7 @@ index fc7ba68..ddd9eec 100644
  
  	/* Complete request(s) controls if needed. */
  
-@@ -118,8 +163,6 @@ void cedrus_device_run(void *priv)
+@@ -118,8 +168,6 @@ void cedrus_device_run(void *priv)
  
  		ctx->current_codec->trigger(ctx);
  	} else {
@@ -874,7 +879,7 @@ index 960986a..175920d 100644
 +
 +MODULE_IMPORT_NS("DMA_BUF");
 diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_video.c b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
-index e6e4a0e..7708afb 100644
+index e6e4a0e..c6e372a 100644
 --- a/drivers/staging/media/sunxi/cedrus/cedrus_video.c
 +++ b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
 @@ -104,6 +104,23 @@ static struct cedrus_format cedrus_formats[] = {
@@ -1064,7 +1069,7 @@ index e6e4a0e..7708afb 100644
  	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
  };
  
-@@ -572,9 +703,23 @@ static int cedrus_buf_prepare(struct vb2_buffer *vb)
+@@ -572,7 +703,9 @@ static int cedrus_buf_prepare(struct vb2_buffer *vb)
  static int cedrus_start_streaming(struct vb2_queue *vq, unsigned int count)
  {
  	struct cedrus_ctx *ctx = vb2_get_drv_priv(vq);
@@ -1073,22 +1078,34 @@ index e6e4a0e..7708afb 100644
 +	unsigned long flags;
  	int ret = 0;
  
+ 	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
+@@ -587,6 +720,25 @@ static int cedrus_start_streaming(struct vb2_queue *vq, unsigned int count)
+ 		}
+ 	}
+ 
 +	spin_lock_irqsave(&ctx->drain_lock, flags);
 +
 +	v4l2_m2m_update_start_streaming_state(m2m_ctx, vq);
 +
-+	/* Restarting the OUTPUT queue after a drain resumes decoding. */
-+	if (V4L2_TYPE_IS_OUTPUT(vq->type) && v4l2_m2m_has_stopped(m2m_ctx)) {
++	/*
++	 * Restarting the OUTPUT queue resumes decoding after a drain. It
++	 * also ends a drain that still waits for a capture buffer to flag
++	 * as LAST, so that buffer does not end the new stream. Done only
++	 * once the start can no longer fail, so that a failed restart
++	 * keeps the stopped state.
++	 */
++	if (V4L2_TYPE_IS_OUTPUT(vq->type) &&
++	    (v4l2_m2m_has_stopped(m2m_ctx) || m2m_ctx->is_draining)) {
 +		v4l2_m2m_clear_state(m2m_ctx);
 +		vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(m2m_ctx));
 +	}
 +
 +	spin_unlock_irqrestore(&ctx->drain_lock, flags);
 +
- 	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
- 		ret = pm_runtime_resume_and_get(dev->dev);
- 		if (ret < 0)
-@@ -600,7 +745,10 @@ err_cleanup:
+ 	return 0;
+ 
+ err_pm:
+@@ -600,7 +752,10 @@ err_cleanup:
  static void cedrus_stop_streaming(struct vb2_queue *vq)
  {
  	struct cedrus_ctx *ctx = vb2_get_drv_priv(vq);
@@ -1099,7 +1116,7 @@ index e6e4a0e..7708afb 100644
  
  	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
  		if (ctx->current_codec->stop)
-@@ -610,14 +758,55 @@ static void cedrus_stop_streaming(struct vb2_queue *vq)
+@@ -610,14 +765,55 @@ static void cedrus_stop_streaming(struct vb2_queue *vq)
  	}
  
  	cedrus_queue_cleanup(vq, VB2_BUF_STATE_ERROR);
@@ -1156,7 +1173,7 @@ index e6e4a0e..7708afb 100644
  }
  
  static void cedrus_buf_request_complete(struct vb2_buffer *vb)
-@@ -645,6 +834,7 @@ int cedrus_queue_init(void *priv, struct vb2_queue *src_vq,
+@@ -645,6 +841,7 @@ int cedrus_queue_init(void *priv, struct vb2_queue *src_vq,
  
  	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
  	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
@@ -1164,7 +1181,7 @@ index e6e4a0e..7708afb 100644
  	src_vq->drv_priv = ctx;
  	src_vq->buf_struct_size = sizeof(struct cedrus_buffer);
  	src_vq->ops = &cedrus_qops;
-@@ -653,14 +843,7 @@ int cedrus_queue_init(void *priv, struct vb2_queue *src_vq,
+@@ -653,14 +850,7 @@ int cedrus_queue_init(void *priv, struct vb2_queue *src_vq,
  	src_vq->lock = &ctx->dev->dev_mutex;
  	src_vq->dev = ctx->dev->dev;
  	src_vq->supports_requests = true;
