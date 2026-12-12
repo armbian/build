@@ -10,12 +10,16 @@
 import email.errors
 import email.header
 import email.utils
+import http.client
 import logging
 import mailbox
 import os
 import re
 import subprocess
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import git  # GitPython
 from unidecode import unidecode
@@ -40,6 +44,29 @@ index_rewrite_regexp: re.Pattern = re.compile(r"index ([0-9a-f]{12})\.\.([0-9a-f
 # What follows the description separator in a patch: optional diffstat lines (they start
 # with a space) and blank lines, then a file diff (a git header, or a "--- "/"+++ " pair).
 patch_start_regexp: re.Pattern = re.compile(r"(?:[ ][^\n]*\n|\n)*(?:diff --git |--- \S[^\n]*\n\+\+\+ )")
+
+# Set by patching.py: look Message-Ids up on lore.kernel.org (only when rewriting patches).
+check_message_id_on_lore: bool = False
+lore_lookups: dict[str, bool] = {}
+
+
+def message_id_on_lore(message_id: str) -> bool:
+	"""True only when lore.kernel.org confirms it has the message; False when it doesn't or can't be asked."""
+	if message_id not in lore_lookups:
+		url = f"https://lore.kernel.org/all/{urllib.parse.quote(message_id, safe='@+=')}/raw"
+		request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "armbian-patching"})
+		try:
+			with urllib.request.urlopen(request, timeout=10):
+				found = True
+		except urllib.error.HTTPError as e:
+			found = False
+			if e.code != 404:
+				log.warning(f"lore.kernel.org lookup of <{message_id}>: HTTP {e.code}, unknown; keeping Message-Id:")
+		except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+			found = False
+			log.warning(f"lore.kernel.org lookup of <{message_id}>: {e}, unknown; keeping Message-Id:")
+		lore_lookups[message_id] = found
+	return lore_lookups[message_id]
 
 
 # Callback used for rewriting index lines.
@@ -231,7 +258,8 @@ class PatchFileInDir:
 
 			patches.append(PatchInPatchFile(
 				self, counter, patch_contents, desc,
-				header_to_str(msg['From']), header_to_str(msg['Subject']), header_to_str(msg['Date'])))
+				header_to_str(msg['From']), header_to_str(msg['Subject']), header_to_str(msg['Date']),
+				header_to_str(msg['Message-Id'])))
 
 			counter += 1
 
@@ -303,7 +331,7 @@ def parse_patch_stdout_for_files(stdout_output: str):
 
 class PatchInPatchFile:
 
-	def __init__(self, parent: PatchFileInDir, counter: int, diff: str, desc, from_hdr, sbj_hdr, date_hdr):
+	def __init__(self, parent: PatchFileInDir, counter: int, diff: str, desc, from_hdr, sbj_hdr, date_hdr, msgid_hdr=None):
 		self.problems: list[str] = []
 		self.applied_ok: bool = False
 		self.rewritten_patch: str | None = None
@@ -323,6 +351,15 @@ class PatchInPatchFile:
 			None, None)
 		self.subject: str = downgrade_to_ascii(fix_patch_subject(sbj_hdr)) if sbj_hdr is not None else None
 		self.date = email.utils.parsedate_to_datetime(date_hdr) if date_hdr is not None else None
+		self.message_id: str | None = None
+		if msgid_hdr is not None:
+			# The id is what is inside <...>; RFC 5322 allows a comment around it.
+			msgid_match = re.search(r"<([^<>\s]+)>", msgid_hdr)
+			msgid_words = msgid_hdr.split()
+			if msgid_match:
+				self.message_id = msgid_match.group(1)
+			elif msgid_words:
+				self.message_id = msgid_words[0]
 
 		self.patched_file_stats_dict: dict = {}
 		self.total_additions: int = 0
@@ -559,11 +596,11 @@ class PatchInPatchFile:
 			log.warning(f"Rescue: adding all changed files to git for {self}")
 			repo.git.add(repo.working_tree_dir)
 
-		desc_no_none = self.desc if self.desc is not None else ""
+		desc_no_none = self.desc_with_message_id()
 		commit_message = f"{self.subject}\n\n{desc_no_none}"
 
 		if add_rebase_tags:
-			commit_message = f"{self.parent.relative_dirs_and_base_file_name}(:{self.counter})\n\nOriginal-Subject: {self.subject}\n{self.desc}"
+			commit_message = f"{self.parent.relative_dirs_and_base_file_name}(:{self.counter})\n\nOriginal-Subject: {self.subject}\n{desc_no_none}"
 			commit_message = f"{commit_message}\n{self.patch_rebase_tags_desc()}"
 
 		author: git.Actor = git.Actor(self.from_name, self.from_email)
@@ -617,6 +654,43 @@ class PatchInPatchFile:
 					f"Commit {commit.hexsha} ended up empty; source patch is {self} at {self.parent.full_file_path()}(:{self.counter})")
 			all_commits.append({"commit_hash": commit.hexsha, "patch": self})
 		return all_commits
+
+	# The rewrite keeps only the commit message, so the Message-Id moves there: a Link: trailer
+	# if the lore lookup finds the message, else a Message-Id: trailer. A Link: to another message stays.
+	def desc_with_message_id(self) -> str:
+		desc = self.desc if self.desc is not None else ""
+		if self.message_id is None:
+			return desc
+		# A reference is a whole <...> id or word as written, or a path segment of a URL or slashed word (up to its
+		# ? or #), raw or percent-decoded: "fix@example.org" matches neither "prefix=fix@example.org",
+		# <a/fix@example.org> nor <fix%40example.org>.
+		literals, segments = [], []
+		for bracketed in re.findall(r"<([^<>\s]+)>", desc):
+			literals.append(bracketed)
+			if "://" in bracketed:
+				segments.extend(re.split(r"[?#]", bracketed, maxsplit=1)[0].split("/"))
+		for word in re.split(r"[\s\"'()\[\]]+", re.sub(r"<[^<>\s]+>", " ", desc)):
+			word = word.strip(",;")
+			literals.append(word)
+			if "/" in word:
+				segments.extend(re.split(r"[?#]", word, maxsplit=1)[0].split("/"))
+		if self.message_id in literals or any(self.message_id in (seg, urllib.parse.unquote(seg)) for seg in segments):
+			return desc
+		if check_message_id_on_lore and message_id_on_lore(self.message_id):
+			trailer = f"Link: https://patch.msgid.link/{urllib.parse.quote(self.message_id, safe='@+=')}"
+		else:
+			trailer = f"Message-Id: <{self.message_id}>"
+		stripped = re.sub(r"(?:\n[ \t]*)+\Z", "", desc)
+		if stripped.strip() == "":
+			return trailer
+		# git decides whether the text ends in a trailer block, so its trailers stay in that block. The description
+		# has no subject line, so a placeholder one keeps git from taking the first line for it.
+		proc = subprocess.run(
+			["git", "interpret-trailers", "--parse", "--no-divider"],
+			input=f"subject\n\n{stripped}\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", check=True)
+		if proc.stdout.strip():
+			return f"{stripped}\n{trailer}"
+		return f"{stripped}\n\n{trailer}"
 
 	def patch_rebase_tags_desc(self):
 		tags = {}
