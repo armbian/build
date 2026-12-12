@@ -1,0 +1,89 @@
+#!/bin/bash
+#
+# Copyright (c) Authors: https://www.armbian.com/authors
+#
+# armbian-desktop-switch - replace the installed desktop with another one.
+#
+#   armbian-desktop-switch <desktop> <tier> [<locale>]
+#       From armbian-firstlogin, before it sets up the display manager.
+#       <locale>: the language that the setup sets later. The switch
+#       preloads the translations of this language only.
+#   armbian-desktop-switch
+#       At boot (armbian-desktop-switch.service): the request in
+#       /etc/armbian/desktop/switch (DESKTOP=, DESKTOP_TIER=), from the
+#       install of a live ISO. Then the display manager of the new desktop
+#       starts, with the autologin of the old one.
+#
+# A failed switch keeps the old desktop.
+
+REQUEST=/etc/armbian/desktop/switch
+
+# A message on the boot screen, when it shows.
+say() {
+	echo "$1"
+	plymouth --ping 2> /dev/null && plymouth display-message --text="$1" 2> /dev/null
+	return 0
+}
+
+# The switch. The boot screen shows the current step.
+switch() {
+	local name="$1" line step=""
+	say "Switching the desktop to ${name}. This takes a few minutes."
+	armbian-config --api module_desktops switch de="$1" tier="$2" mode=build 2>&1 | while IFS= read -r line; do
+		echo "$line"
+		case "$line" in
+			Get:*) [[ $step == download ]] || { step=download; say "Switching the desktop to ${name}: downloading ..."; } ;;
+			Unpacking*|Setting\ up*) [[ $step == install ]] || { step=install; say "Switching the desktop to ${name}: installing ..."; } ;;
+			Removing\ *:\ *packages*) step=remove; say "Switching the desktop to ${name}: removing the old desktop ..." ;;
+		esac
+	done
+	return "${PIPESTATUS[0]}"
+}
+
+if [[ $# -ge 2 ]]; then
+	[[ -n "$3" ]] && export DESKTOP_LOCALE="$3"
+	switch "$1" "$2"
+	exit $?
+fi
+
+[[ -f "$REQUEST" ]] || exit 0
+DESKTOP="" DESKTOP_TIER=""
+# shellcheck disable=SC1090
+source "$REQUEST"
+# One attempt: a failed switch must not run at each boot.
+rm -f "$REQUEST"
+[[ -n "$DESKTOP" && -n "$DESKTOP_TIER" ]] || exit 0
+
+# Autologin of the old desktop.
+autologin=0
+if grep -qsE '^[[:space:]]*AutomaticLoginEnable[[:space:]]*=[[:space:]]*true' /etc/gdm3/custom.conf /etc/gdm3/daemon.conf \
+	|| grep -qs '^autologin-user=' /etc/lightdm/lightdm.conf.d/*.conf \
+	|| grep -qs '^User=' /etc/sddm.conf.d/autologin.conf; then
+	autologin=1
+fi
+
+if ! switch "$DESKTOP" "$DESKTOP_TIER"; then
+	say "The desktop switch failed. The installed desktop stays."
+	exit 0
+fi
+say "Starting the desktop ..."
+
+# The display manager of the new desktop.
+dm=""
+for unit in sddm lightdm gdm3 cosmic-greeter cutefish-dm; do
+	[[ -f "/usr/lib/systemd/system/${unit}.service" || -f "/lib/systemd/system/${unit}.service" ]] && dm="$unit"
+done
+if [[ -n "$dm" ]]; then
+	ln -sf "/usr/lib/systemd/system/${dm}.service" /etc/systemd/system/display-manager.service
+	systemctl set-default graphical.target
+	systemctl daemon-reload
+	if (( autologin )); then
+		# "auto" restarts the display manager, which starts after this unit: in its
+		# own unit, or the restart waits for this one.
+		systemd-run --no-block --unit=armbian-desktop-autologin armbian-config --api module_desktops auto de="$DESKTOP"
+	else
+		# This unit runs before the display manager: --no-block, or the start waits for it.
+		systemctl --no-block start display-manager.service
+	fi
+fi
+exit 0
