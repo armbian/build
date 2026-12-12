@@ -16,7 +16,7 @@ compile_armbian-plymouth-theme() {
 	declare plymouth_theme_armbian_dir="armbian-plymouth-theme"
 	mkdir -p "${tmp_dir}/${plymouth_theme_armbian_dir}"
 
-	run_host_command_logged mkdir -p "${tmp_dir}/${plymouth_theme_armbian_dir}"/{DEBIAN,usr/share/plymouth/themes/armbian,usr/share/plymouth/themes/armbian-line}
+	run_host_command_logged mkdir -p "${tmp_dir}/${plymouth_theme_armbian_dir}"/{DEBIAN,usr/share/plymouth/themes/armbian,usr/share/plymouth/themes/armbian-line,usr/share/plymouth/themes/armbian-line-logo}
 
 	cd "${tmp_dir}/${plymouth_theme_armbian_dir}" || exit_with_error "can't change directory"
 
@@ -63,6 +63,13 @@ compile_armbian-plymouth-theme() {
 		"${tmp_dir}/${plymouth_theme_armbian_dir}"/usr/share/plymouth/themes/armbian-line/fill.png
 	run_host_command_logged convert -size 1x1 "xc:#2a2a2a" \
 		"${tmp_dir}/${plymouth_theme_armbian_dir}"/usr/share/plymouth/themes/armbian-line/track.png
+
+	# armbian-line-logo: the same script and colors, plus the Armbian wordmark over the line.
+	# logo.png: rsvg-convert -w 1200 logo.svg; logo.svg is the BSP armbian-logo-text-dark.svg with the reds as the line's orange (#f26522).
+	declare line_logo_dir="${tmp_dir}/${plymouth_theme_armbian_dir}/usr/share/plymouth/themes/armbian-line-logo"
+	run_host_command_logged cp "${SRC}"/packages/plymouth-theme-armbian/armbian-line-logo/{armbian-line-logo.plymouth,logo.png} "${line_logo_dir}"/
+	run_host_command_logged cp "${SRC}"/packages/plymouth-theme-armbian/armbian-line/armbian-line.script "${line_logo_dir}"/armbian-line-logo.script
+	run_host_command_logged cp "${tmp_dir}/${plymouth_theme_armbian_dir}"/usr/share/plymouth/themes/armbian-line/{fill,track}.png "${line_logo_dir}"/
 
 	# Only failures from systemd on the console: no status lines around the splash.
 	run_host_command_logged install -Dm644 "${SRC}"/packages/plymouth-theme-armbian/systemd/armbian-plymouth.conf \
