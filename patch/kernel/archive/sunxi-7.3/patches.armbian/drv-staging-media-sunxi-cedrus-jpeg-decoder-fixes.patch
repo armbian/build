@@ -30,8 +30,8 @@ Signed-off-by: Stefan Dej <meteyou@gmail.com>
  .../staging/media/sunxi/cedrus/cedrus_dec.h   |   3 +
  .../staging/media/sunxi/cedrus/cedrus_hw.c    |   8 +-
  .../staging/media/sunxi/cedrus/cedrus_jpeg.c  | 560 ++++++++++++------
- .../staging/media/sunxi/cedrus/cedrus_video.c | 214 ++++++-
- 7 files changed, 643 insertions(+), 214 deletions(-)
+ .../staging/media/sunxi/cedrus/cedrus_video.c | 236 +++++++-
+ 7 files changed, 665 insertions(+), 214 deletions(-)
 
 diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.c b/drivers/staging/media/sunxi/cedrus/cedrus.c
 index 82f546a..b2215c5 100644
@@ -879,7 +879,7 @@ index 960986a..175920d 100644
 +
 +MODULE_IMPORT_NS("DMA_BUF");
 diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_video.c b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
-index e6e4a0e..c6e372a 100644
+index e6e4a0e..d538059 100644
 --- a/drivers/staging/media/sunxi/cedrus/cedrus_video.c
 +++ b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
 @@ -104,6 +104,23 @@ static struct cedrus_format cedrus_formats[] = {
@@ -929,7 +929,15 @@ index e6e4a0e..c6e372a 100644
  		if (index == f->index)
  			break;
  
-@@ -338,6 +364,12 @@ static int cedrus_try_fmt_vid_out_p(struct cedrus_ctx *ctx,
+@@ -331,6 +357,7 @@ static int cedrus_try_fmt_vid_out_p(struct cedrus_ctx *ctx,
+ 	struct cedrus_format *fmt =
+ 		cedrus_find_format(ctx, pix_fmt->pixelformat,
+ 				   CEDRUS_DECODE_SRC);
++	u32 sizeimage = pix_fmt->sizeimage;
+ 
+ 	if (!fmt)
+ 		return -EINVAL;
+@@ -338,6 +365,24 @@ static int cedrus_try_fmt_vid_out_p(struct cedrus_ctx *ctx,
  	pix_fmt->pixelformat = fmt->pixelformat;
  	cedrus_prepare_format(pix_fmt);
  
@@ -937,12 +945,24 @@ index e6e4a0e..c6e372a 100644
 +	if (pix_fmt->pixelformat == V4L2_PIX_FMT_JPEG) {
 +		pix_fmt->width = min(pix_fmt->width, CEDRUS_JPEG_MAX_WIDTH);
 +		pix_fmt->height = min(pix_fmt->height, CEDRUS_JPEG_MAX_HEIGHT);
++
++		/*
++		 * A client that leaves the size to the driver needs room
++		 * for a whole frame, not the 1 KiB minimum of the other
++		 * coded formats. Use the size of the decoded NV12 frame;
++		 * camera JPEG frames are far smaller.
++		 */
++		if (!sizeimage)
++			pix_fmt->sizeimage =
++				max_t(u32, SZ_1K,
++				      ALIGN(pix_fmt->width, 16) *
++				      ALIGN(pix_fmt->height, 16) * 3 / 2);
 +	}
 +
  	return 0;
  }
  
-@@ -387,6 +419,23 @@ static int cedrus_s_fmt_vid_out_p(struct cedrus_ctx *ctx,
+@@ -387,6 +432,23 @@ static int cedrus_s_fmt_vid_out_p(struct cedrus_ctx *ctx,
  
  	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT);
  
@@ -966,7 +986,19 @@ index e6e4a0e..c6e372a 100644
  	switch (ctx->src_fmt.pixelformat) {
  	case V4L2_PIX_FMT_H264_SLICE:
  	case V4L2_PIX_FMT_HEVC_SLICE:
-@@ -462,6 +511,88 @@ static int cedrus_s_fmt_vid_out(struct file *file, void *priv,
+@@ -459,9 +521,100 @@ static int cedrus_s_fmt_vid_out(struct file *file, void *priv,
+ 	if (vb2_is_busy(peer_vq))
+ 		return -EBUSY;
+ 
++	/*
++	 * Allocated JPEG source buffers were sized for the current
++	 * sizeimage; a new default for a larger frame would make QBUF
++	 * reject them, so keep the current size.
++	 */
++	if (vb2_is_busy(vq) && !f->fmt.pix.sizeimage &&
++	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_JPEG)
++		f->fmt.pix.sizeimage = ctx->src_fmt.sizeimage;
++
  	return cedrus_s_fmt_vid_out_p(cedrus_file2ctx(file), &f->fmt.pix);
  }
  
@@ -1055,7 +1087,7 @@ index e6e4a0e..c6e372a 100644
  const struct v4l2_ioctl_ops cedrus_ioctl_ops = {
  	.vidioc_querycap		= cedrus_querycap,
  
-@@ -486,10 +617,10 @@ const struct v4l2_ioctl_ops cedrus_ioctl_ops = {
+@@ -486,10 +639,10 @@ const struct v4l2_ioctl_ops cedrus_ioctl_ops = {
  	.vidioc_streamon		= v4l2_m2m_ioctl_streamon,
  	.vidioc_streamoff		= v4l2_m2m_ioctl_streamoff,
  
@@ -1069,7 +1101,7 @@ index e6e4a0e..c6e372a 100644
  	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
  };
  
-@@ -572,7 +703,9 @@ static int cedrus_buf_prepare(struct vb2_buffer *vb)
+@@ -572,7 +725,9 @@ static int cedrus_buf_prepare(struct vb2_buffer *vb)
  static int cedrus_start_streaming(struct vb2_queue *vq, unsigned int count)
  {
  	struct cedrus_ctx *ctx = vb2_get_drv_priv(vq);
@@ -1079,7 +1111,7 @@ index e6e4a0e..c6e372a 100644
  	int ret = 0;
  
  	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
-@@ -587,6 +720,25 @@ static int cedrus_start_streaming(struct vb2_queue *vq, unsigned int count)
+@@ -587,6 +742,25 @@ static int cedrus_start_streaming(struct vb2_queue *vq, unsigned int count)
  		}
  	}
  
@@ -1105,7 +1137,7 @@ index e6e4a0e..c6e372a 100644
  	return 0;
  
  err_pm:
-@@ -600,7 +752,10 @@ err_cleanup:
+@@ -600,7 +774,10 @@ err_cleanup:
  static void cedrus_stop_streaming(struct vb2_queue *vq)
  {
  	struct cedrus_ctx *ctx = vb2_get_drv_priv(vq);
@@ -1116,7 +1148,7 @@ index e6e4a0e..c6e372a 100644
  
  	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
  		if (ctx->current_codec->stop)
-@@ -610,14 +765,55 @@ static void cedrus_stop_streaming(struct vb2_queue *vq)
+@@ -610,14 +787,55 @@ static void cedrus_stop_streaming(struct vb2_queue *vq)
  	}
  
  	cedrus_queue_cleanup(vq, VB2_BUF_STATE_ERROR);
@@ -1173,7 +1205,7 @@ index e6e4a0e..c6e372a 100644
  }
  
  static void cedrus_buf_request_complete(struct vb2_buffer *vb)
-@@ -645,6 +841,7 @@ int cedrus_queue_init(void *priv, struct vb2_queue *src_vq,
+@@ -645,6 +863,7 @@ int cedrus_queue_init(void *priv, struct vb2_queue *src_vq,
  
  	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
  	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
@@ -1181,7 +1213,7 @@ index e6e4a0e..c6e372a 100644
  	src_vq->drv_priv = ctx;
  	src_vq->buf_struct_size = sizeof(struct cedrus_buffer);
  	src_vq->ops = &cedrus_qops;
-@@ -653,14 +850,7 @@ int cedrus_queue_init(void *priv, struct vb2_queue *src_vq,
+@@ -653,14 +872,7 @@ int cedrus_queue_init(void *priv, struct vb2_queue *src_vq,
  	src_vq->lock = &ctx->dev->dev_mutex;
  	src_vq->dev = ctx->dev->dev;
  	src_vq->supports_requests = true;
