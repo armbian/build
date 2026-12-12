@@ -25,13 +25,13 @@ Tested with real UVC webcam MJPEG frames on H618 and H616.
 Signed-off-by: Stefan Dej <meteyou@gmail.com>
 ---
  drivers/staging/media/sunxi/cedrus/cedrus.c   |   1 +
- drivers/staging/media/sunxi/cedrus/cedrus.h   |  13 +
+ drivers/staging/media/sunxi/cedrus/cedrus.h   |  15 +
  .../staging/media/sunxi/cedrus/cedrus_dec.c   |  58 +-
  .../staging/media/sunxi/cedrus/cedrus_dec.h   |   3 +
  .../staging/media/sunxi/cedrus/cedrus_hw.c    |   8 +-
  .../staging/media/sunxi/cedrus/cedrus_jpeg.c  | 560 ++++++++++++------
- .../staging/media/sunxi/cedrus/cedrus_video.c | 242 +++++++-
- 7 files changed, 671 insertions(+), 214 deletions(-)
+ .../staging/media/sunxi/cedrus/cedrus_video.c | 271 ++++++++-
+ 7 files changed, 701 insertions(+), 215 deletions(-)
 
 diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.c b/drivers/staging/media/sunxi/cedrus/cedrus.c
 index 82f546a..b2215c5 100644
@@ -46,7 +46,7 @@ index 82f546a..b2215c5 100644
  	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(dev->m2m_dev, ctx,
  					    &cedrus_queue_init);
 diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.h b/drivers/staging/media/sunxi/cedrus/cedrus.h
-index dfb8fdd..a2c38d4 100644
+index dfb8fdd..df0a245 100644
 --- a/drivers/staging/media/sunxi/cedrus/cedrus.h
 +++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
 @@ -38,6 +38,10 @@
@@ -60,16 +60,18 @@ index dfb8fdd..a2c38d4 100644
  enum cedrus_irq_status {
  	CEDRUS_IRQ_NONE,
  	CEDRUS_IRQ_ERROR,
-@@ -128,6 +132,8 @@ struct cedrus_ctx {
+@@ -128,6 +132,10 @@ struct cedrus_ctx {
  	bool				is_encoder;
  	struct cedrus_enc_ctx		*enc;
  	unsigned int			bit_depth;
 +	/* Serializes the m2m drain state with job completion. */
 +	spinlock_t			drain_lock;
++	/* LAST capture buffers from before an OUTPUT restart, not dequeued */
++	unsigned int			stale_last;
  
  	struct v4l2_ctrl_handler	hdl;
  	struct v4l2_ctrl		**ctrls;
-@@ -162,6 +168,7 @@ struct cedrus_ctx {
+@@ -162,6 +170,7 @@ struct cedrus_ctx {
  		} vp8;
  		struct {
  			unsigned int	subsampling;
@@ -77,7 +79,7 @@ index dfb8fdd..a2c38d4 100644
  		} jpeg;
  	} codec;
  };
-@@ -244,6 +251,12 @@ static inline void cedrus_write(struct cedrus_dev *dev, u32 reg, u32 val)
+@@ -244,6 +253,12 @@ static inline void cedrus_write(struct cedrus_dev *dev, u32 reg, u32 val)
  	writel(val, dev->base + reg);
  }
  
@@ -879,7 +881,7 @@ index 960986a..175920d 100644
 +
 +MODULE_IMPORT_NS("DMA_BUF");
 diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_video.c b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
-index e6e4a0e..b78fe5b 100644
+index e6e4a0e..43a90f0 100644
 --- a/drivers/staging/media/sunxi/cedrus/cedrus_video.c
 +++ b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
 @@ -104,6 +104,23 @@ static struct cedrus_format cedrus_formats[] = {
@@ -994,7 +996,7 @@ index e6e4a0e..b78fe5b 100644
  
  	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
  	/*
-@@ -459,9 +522,105 @@ static int cedrus_s_fmt_vid_out(struct file *file, void *priv,
+@@ -459,9 +522,125 @@ static int cedrus_s_fmt_vid_out(struct file *file, void *priv,
  	if (vb2_is_busy(peer_vq))
  		return -EBUSY;
  
@@ -1088,6 +1090,26 @@ index e6e4a0e..b78fe5b 100644
 +	return ret;
 +}
 +
++/*
++ * A LAST buffer completed before an OUTPUT restart does not end the new
++ * session: drop the EPIPE state that dequeuing it sets.
++ */
++static int cedrus_dqbuf(struct file *file, void *priv, struct v4l2_buffer *b)
++{
++	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
++	struct vb2_queue *dst_vq = v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx);
++	int ret;
++
++	ret = v4l2_m2m_ioctl_dqbuf(file, priv, b);
++	if (!ret && V4L2_TYPE_IS_CAPTURE(b->type) &&
++	    (b->flags & V4L2_BUF_FLAG_LAST) && ctx->stale_last) {
++		ctx->stale_last--;
++		vb2_clear_last_buffer_dequeued(dst_vq);
++	}
++
++	return ret;
++}
++
 +static int cedrus_subscribe_event(struct v4l2_fh *fh,
 +				  const struct v4l2_event_subscription *sub)
 +{
@@ -1100,7 +1122,16 @@ index e6e4a0e..b78fe5b 100644
  const struct v4l2_ioctl_ops cedrus_ioctl_ops = {
  	.vidioc_querycap		= cedrus_querycap,
  
-@@ -486,10 +645,10 @@ const struct v4l2_ioctl_ops cedrus_ioctl_ops = {
+@@ -478,7 +657,7 @@ const struct v4l2_ioctl_ops cedrus_ioctl_ops = {
+ 	.vidioc_reqbufs			= v4l2_m2m_ioctl_reqbufs,
+ 	.vidioc_querybuf		= v4l2_m2m_ioctl_querybuf,
+ 	.vidioc_qbuf			= v4l2_m2m_ioctl_qbuf,
+-	.vidioc_dqbuf			= v4l2_m2m_ioctl_dqbuf,
++	.vidioc_dqbuf			= cedrus_dqbuf,
+ 	.vidioc_prepare_buf		= v4l2_m2m_ioctl_prepare_buf,
+ 	.vidioc_create_bufs		= v4l2_m2m_ioctl_create_bufs,
+ 	.vidioc_expbuf			= v4l2_m2m_ioctl_expbuf,
+@@ -486,10 +665,10 @@ const struct v4l2_ioctl_ops cedrus_ioctl_ops = {
  	.vidioc_streamon		= v4l2_m2m_ioctl_streamon,
  	.vidioc_streamoff		= v4l2_m2m_ioctl_streamoff,
  
@@ -1114,17 +1145,18 @@ index e6e4a0e..b78fe5b 100644
  	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
  };
  
-@@ -572,7 +731,9 @@ static int cedrus_buf_prepare(struct vb2_buffer *vb)
+@@ -572,7 +751,10 @@ static int cedrus_buf_prepare(struct vb2_buffer *vb)
  static int cedrus_start_streaming(struct vb2_queue *vq, unsigned int count)
  {
  	struct cedrus_ctx *ctx = vb2_get_drv_priv(vq);
 +	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
++	struct vb2_queue *dst_vq = v4l2_m2m_get_dst_vq(m2m_ctx);
  	struct cedrus_dev *dev = ctx->dev;
 +	unsigned long flags;
  	int ret = 0;
  
  	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
-@@ -587,6 +748,25 @@ static int cedrus_start_streaming(struct vb2_queue *vq, unsigned int count)
+@@ -587,6 +769,28 @@ static int cedrus_start_streaming(struct vb2_queue *vq, unsigned int count)
  		}
  	}
  
@@ -1141,8 +1173,11 @@ index e6e4a0e..b78fe5b 100644
 +	 */
 +	if (V4L2_TYPE_IS_OUTPUT(vq->type) &&
 +	    (v4l2_m2m_has_stopped(m2m_ctx) || m2m_ctx->is_draining)) {
++		if (v4l2_m2m_has_stopped(m2m_ctx) &&
++		    !dst_vq->last_buffer_dequeued)
++			ctx->stale_last++;
 +		v4l2_m2m_clear_state(m2m_ctx);
-+		vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(m2m_ctx));
++		vb2_clear_last_buffer_dequeued(dst_vq);
 +	}
 +
 +	spin_unlock_irqrestore(&ctx->drain_lock, flags);
@@ -1150,7 +1185,7 @@ index e6e4a0e..b78fe5b 100644
  	return 0;
  
  err_pm:
-@@ -600,7 +780,10 @@ err_cleanup:
+@@ -600,7 +804,10 @@ err_cleanup:
  static void cedrus_stop_streaming(struct vb2_queue *vq)
  {
  	struct cedrus_ctx *ctx = vb2_get_drv_priv(vq);
@@ -1161,7 +1196,7 @@ index e6e4a0e..b78fe5b 100644
  
  	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
  		if (ctx->current_codec->stop)
-@@ -610,14 +793,55 @@ static void cedrus_stop_streaming(struct vb2_queue *vq)
+@@ -610,14 +817,58 @@ static void cedrus_stop_streaming(struct vb2_queue *vq)
  	}
  
  	cedrus_queue_cleanup(vq, VB2_BUF_STATE_ERROR);
@@ -1180,6 +1215,9 @@ index e6e4a0e..b78fe5b 100644
 +	    v4l2_m2m_has_stopped(m2m_ctx))
 +		cedrus_dec_queue_eos(ctx);
 +
++	if (V4L2_TYPE_IS_CAPTURE(vq->type))
++		ctx->stale_last = 0;
++
 +	spin_unlock_irqrestore(&ctx->drain_lock, flags);
  }
  
@@ -1195,8 +1233,7 @@ index e6e4a0e..b78fe5b 100644
 +		v4l2_m2m_buf_queue(m2m_ctx, vbuf);
 +		return;
 +	}
- 
--	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, vbuf);
++
 +	spin_lock_irqsave(&ctx->drain_lock, flags);
 +
 +	/*
@@ -1213,12 +1250,13 @@ index e6e4a0e..b78fe5b 100644
 +	} else {
 +		v4l2_m2m_buf_queue(m2m_ctx, vbuf);
 +	}
-+
+ 
+-	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, vbuf);
 +	spin_unlock_irqrestore(&ctx->drain_lock, flags);
  }
  
  static void cedrus_buf_request_complete(struct vb2_buffer *vb)
-@@ -645,6 +869,7 @@ int cedrus_queue_init(void *priv, struct vb2_queue *src_vq,
+@@ -645,6 +896,7 @@ int cedrus_queue_init(void *priv, struct vb2_queue *src_vq,
  
  	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
  	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
@@ -1226,7 +1264,7 @@ index e6e4a0e..b78fe5b 100644
  	src_vq->drv_priv = ctx;
  	src_vq->buf_struct_size = sizeof(struct cedrus_buffer);
  	src_vq->ops = &cedrus_qops;
-@@ -653,14 +878,7 @@ int cedrus_queue_init(void *priv, struct vb2_queue *src_vq,
+@@ -653,14 +905,7 @@ int cedrus_queue_init(void *priv, struct vb2_queue *src_vq,
  	src_vq->lock = &ctx->dev->dev_mutex;
  	src_vq->dev = ctx->dev->dev;
  	src_vq->supports_requests = true;
