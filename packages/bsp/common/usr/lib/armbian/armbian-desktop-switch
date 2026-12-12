@@ -53,8 +53,8 @@ switch() {
 
 # Write the request: DESKTOP, DESKTOP_TIER, then the state.
 save_request() {
-	printf 'DESKTOP=%q\nDESKTOP_TIER=%q\nATTEMPT=%s\nAUTOLOGIN=%s\nSTAGE=%s\n' \
-		"$DESKTOP" "$DESKTOP_TIER" "$ATTEMPT" "$AUTOLOGIN" "$STAGE" > "${REQUEST}.tmp" \
+	printf 'DESKTOP=%q\nDESKTOP_TIER=%q\nATTEMPT=%s\nAUTOLOGIN=%s\nSTAGE=%s\nDM=%q\n' \
+		"$DESKTOP" "$DESKTOP_TIER" "$ATTEMPT" "$AUTOLOGIN" "$STAGE" "$DM" > "${REQUEST}.tmp" \
 		&& sync -f "${REQUEST}.tmp" && mv "${REQUEST}.tmp" "$REQUEST"
 }
 
@@ -88,7 +88,7 @@ if [[ $# -ge 2 ]]; then
 fi
 
 [[ -f "$REQUEST" ]] || exit 0
-DESKTOP="" DESKTOP_TIER="" ATTEMPT=0 AUTOLOGIN="" STAGE=""
+DESKTOP="" DESKTOP_TIER="" ATTEMPT=0 AUTOLOGIN="" STAGE="" DM=""
 # shellcheck disable=SC1090
 source "$REQUEST"
 [[ "$ATTEMPT" =~ ^[0-9]+$ ]] || ATTEMPT=0
@@ -107,6 +107,39 @@ fi
 if [[ -z "$DESKTOP" || -z "$DESKTOP_TIER" ]] || (( ATTEMPT >= 3 )); then
 	(( ATTEMPT >= 3 )) && say "The desktop switch failed 3 times. The installed desktop stays."
 	rm -f "$REQUEST"
+	exit 0
+fi
+
+# The display manager of the new desktop: link, stop the old one, start.
+# STAGE=dm: the install ended, this setup did not. Then STAGE=remove.
+setup_dm() {
+	local old new
+	# The boot queued the start of the old display manager: the new link does
+	# not change that job. Stop it, else both start.
+	old=$(readlink -f /etc/systemd/system/display-manager.service 2> /dev/null)
+	old=${old##*/}
+	link_dm "$DM" || return 0
+	new=$(readlink -f /etc/systemd/system/display-manager.service)
+	new=${new##*/}
+	[[ -n "$old" && "$old" != "$new" ]] && systemctl --no-block stop "$old"
+	systemctl set-default graphical.target
+	if (( AUTOLOGIN )); then
+		# "auto" restarts the display manager, which starts after this unit: in its
+		# own unit, or the restart waits for this one.
+		systemd-run --no-block --unit=armbian-desktop-autologin armbian-config --api module_desktops auto de="$DESKTOP"
+	else
+		# This unit runs before the display manager: --no-block, or the start waits for it.
+		systemctl --no-block start display-manager.service
+	fi
+	STAGE=remove
+	save_request
+}
+
+# The install ended before a stop: set up the display manager, then remove.
+if [[ "$STAGE" == dm ]]; then
+	say "Starting the desktop ..."
+	setup_dm
+	start_remove
 	exit 0
 fi
 
@@ -131,9 +164,6 @@ fi
 # Count the attempt before the switch: a power loss during it counts too.
 ATTEMPT=$((ATTEMPT + 1))
 save_request
-# The display manager of the old desktop. The boot queued its start already.
-old_dm=$(readlink -f /etc/systemd/system/display-manager.service 2> /dev/null)
-old_dm=${old_dm##*/}
 
 if ! switch "$DESKTOP" "$DESKTOP_TIER" install; then
 	say "The desktop switch failed. It runs again at the next start."
@@ -141,26 +171,10 @@ if ! switch "$DESKTOP" "$DESKTOP_TIER" install; then
 	[[ -e /etc/systemd/system/display-manager.service ]] || link_dm
 	exit 0
 fi
-ATTEMPT=0 STAGE=remove
+# The display manager name survives a reboot in the request.
+DM=$(cat "$DM_FILE" 2> /dev/null) ATTEMPT=0 STAGE=dm
 save_request
 say "Starting the desktop ..."
-
-# The display manager of the new desktop.
-if link_dm "$(cat "$DM_FILE" 2> /dev/null)"; then
-	# The boot queued the start of the old display manager: the new link does
-	# not change that job. Stop it, else both start.
-	new_dm=$(readlink -f /etc/systemd/system/display-manager.service)
-	new_dm=${new_dm##*/}
-	[[ -n "$old_dm" && "$old_dm" != "$new_dm" ]] && systemctl --no-block stop "$old_dm"
-	systemctl set-default graphical.target
-	if (( AUTOLOGIN )); then
-		# "auto" restarts the display manager, which starts after this unit: in its
-		# own unit, or the restart waits for this one.
-		systemd-run --no-block --unit=armbian-desktop-autologin armbian-config --api module_desktops auto de="$DESKTOP"
-	else
-		# This unit runs before the display manager: --no-block, or the start waits for it.
-		systemctl --no-block start display-manager.service
-	fi
-fi
+setup_dm
 start_remove
 exit 0
