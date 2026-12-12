@@ -166,9 +166,9 @@ function post_family_tweaks__cubie_a7a_mesa_gpu() {
 	# release-suite upgrade that the backports Mesa packages depend on.
 	local try
 	for try in 1 2 3; do
-		if chroot_sdcard "apt-get update" && \
-			chroot_sdcard "DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing libdrm2" && \
-			chroot_sdcard "DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing -t ${apt_suite} ${packages}"; then
+		if chroot_sdcard_apt_get_update && \
+			chroot_sdcard_apt_get_install libdrm2 && \
+			chroot_sdcard_apt_get_install -t "${apt_suite}" ${packages}; then
 			# Older releases can still resolve Mesa < 25; the GPU then falls back
 			# to software rendering instead of failing the build.
 			if [[ ! -f "${SDCARD}/usr/share/vulkan/icd.d/powervr_mesa_icd.json" ]]; then
