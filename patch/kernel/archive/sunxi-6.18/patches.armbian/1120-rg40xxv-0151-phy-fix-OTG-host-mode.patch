@@ -1,0 +1,181 @@
+From 914fa33237bafdea2281e410b0cd363a3b49e781 Mon Sep 17 00:00:00 2001
+From: Philippe Simons <simons.philippe@gmail.com>
+Date: Sat, 18 Jan 2025 20:05:27 +0100
+Subject: [PATCH] phy: fix OTG host mode
+
+Recent Allwinner SoCs shares the phy0 between a MUSB controller and a HCI controllers.
+---
+ drivers/phy/allwinner/phy-sun4i-usb.c | 44 +++++++++++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+
+diff --git a/drivers/phy/allwinner/phy-sun4i-usb.c b/drivers/phy/allwinner/phy-sun4i-usb.c
+index b0f19e950..a1777b272 100644
+--- a/drivers/phy/allwinner/phy-sun4i-usb.c
++++ b/drivers/phy/allwinner/phy-sun4i-usb.c
+@@ -135,5 +135,8 @@ struct sun4i_usb_phy_data {
+ 	bool vbus_power_nb_registered;
+ 	bool force_session_end;
++	/* phy0 consumers and a bounded VBUS-enable retry */
++	int phy0_users;
++	int vbus_retry;
+ 	int id_det_irq;
+ 	int vbus_det_irq;
+ 	int id_det;
+@@ -353,4 +356,5 @@ static int sun4i_usb_phy_init(struct phy *_phy)
+ 	if (phy->index == 0) {
++		data->phy0_users++;
+ 		data->phy0_init = true;
+ 
+ 		/* Enable pull-ups */
+@@ -384,5 +388,15 @@ static int sun4i_usb_phy_exit(struct phy *_phy)
+ 		sun4i_usb_phy0_update_iscr(_phy, ISCR_ID_PULLUP_EN, 0);
+ 		data->phy0_init = false;
++
++		/* Last consumer gone: never leave VBUS powered after unbind. */
++		if (--data->phy0_users <= 0) {
++			data->phy0_users = 0;
++			if (data->cfg->phy0_dual_route && phy->vbus &&
++			    phy->regulator_on) {
++				regulator_disable(phy->vbus);
++				phy->regulator_on = false;
++			}
++		}
+ 	}
+ 
+ 	if (data->cfg->needs_phy2_siddq && phy->index != 2) {
+@@ -465,6 +479,10 @@ static int sun4i_usb_phy_power_on(struct phy *_phy)
+ 	struct sun4i_usb_phy_data *data = to_sun4i_usb_phy_data(phy);
+ 	int ret;
+ 
++	/* phy0 power is controlled by sun4i_usb_phy0_reroute and id_det state */
++	if (phy->index == 0 && data->cfg->phy0_dual_route)
++		return 0;
++
+ 	if (!phy->vbus || phy->regulator_on)
+ 		return 0;
+ 
+@@ -493,6 +511,10 @@ static int sun4i_usb_phy_power_off(struct phy *_phy)
+ 	struct sun4i_usb_phy *phy = phy_get_drvdata(_phy);
+ 	struct sun4i_usb_phy_data *data = to_sun4i_usb_phy_data(phy);
+ 
++	/* phy0 power is controlled by sun4i_usb_phy0_reroute and id_det state */
++	if (phy->index == 0 && data->cfg->phy0_dual_route)
++		return 0;
++
+ 	if (!phy->vbus || !phy->regulator_on)
+ 		return 0;
+ 
+@@ -536,6 +558,17 @@ static int sun4i_usb_phy_set_mode(struct phy *_phy,
+ 		return -EINVAL;
+ 	}
+ 
++	if (data->cfg->phy0_dual_route) {
++		/*
++		 * On dual-route SoCs the mux route selects the controller.
++		 * Ignore requests from the other controller. Host-only boards
++		 * have no OTG role change, so keep their host mode request.
++		 */
++		if (!(new_mode == USB_DR_MODE_HOST &&
++		      data->dr_mode == USB_DR_MODE_HOST))
++			return 0;
++	}
++
+ 	if (new_mode != data->dr_mode) {
+ 		dev_info(&_phy->dev, "Changing dr_mode to %d\n", new_mode);
+ 		data->dr_mode = new_mode;
+@@ -567,15 +601,45 @@ static const struct phy_ops sun4i_usb_phy_ops = {
+ 
+ static void sun4i_usb_phy0_reroute(struct sun4i_usb_phy_data *data, int id_det)
+ {
++	struct phy *phy0 = data->phys[0].phy;
++	struct sun4i_usb_phy *phy;
+ 	u32 regval;
+ 
++	if (!phy0)
++		return;
++
++	phy = phy_get_drvdata(phy0);
+ 	regval = readl(data->base + REG_PHY_OTGCTL);
+ 	if (id_det == 0) {
+ 		/* Host mode. Route phy0 to EHCI/OHCI */
+ 		regval &= ~OTGCTL_ROUTE_MUSB;
++
++		/* Enable VBUS reg, unless an external supply is present. */
++		if (!(sun4i_usb_phy0_have_vbus_det(data) && data->vbus_det) &&
++		    phy->vbus && !phy->regulator_on) {
++			if (regulator_enable(phy->vbus)) {
++				dev_err(&phy->phy->dev,
++					"Failed to enable VBUS regulator\n");
++				/* Keep the transition pending and retry later. */
++				if (data->vbus_retry < 5) {
++					data->vbus_retry++;
++					queue_delayed_work(system_wq, &data->detect,
++						msecs_to_jiffies(100 << data->vbus_retry));
++				}
++			} else {
++				phy->regulator_on = true;
++				data->vbus_retry = 0;
++			}
++		}
+ 	} else {
+ 		/* Peripheral mode. Route phy0 to MUSB */
+ 		regval |= OTGCTL_ROUTE_MUSB;
++		
++		/* Disable VBUS reg */
++		if (phy->vbus && phy->regulator_on) {
++			regulator_disable(phy->vbus);
++			phy->regulator_on = false;
++		}
+ 	}
+ 	writel(regval, data->base + REG_PHY_OTGCTL);
+ }
+@@ -603,5 +666,35 @@ static void sun4i_usb_phy0_id_vbus_det_scan(struct work_struct *work)
+ 		return;
+ 	}
+ 
++	/*
++	 * Dual-route PHYs can see VBUS from an external supply.  Only then
++	 * turn off the internal regulator, to avoid backfeeding it.  Boards
++	 * that supply VBUS themselves keep the regulator on, and non
++	 * dual-route PHYs keep their existing poll_vbusen behaviour.
++	 */
++	if (data->cfg->phy0_dual_route && sun4i_usb_phy0_have_vbus_det(data)) {
++		if (vbus_det > 0 && phy->vbus && phy->regulator_on) {
++			regulator_disable(phy->vbus);
++			phy->regulator_on = false;
++		} else if (!vbus_det && !id_det && phy->vbus &&
++			   !phy->regulator_on) {
++			/* External VBUS is gone: restore local host power. */
++			if (regulator_enable(phy->vbus)) {
++				dev_err(&phy->phy->dev,
++					"Failed to restore the VBUS regulator\n");
++				if (data->vbus_retry < 5) {
++					data->vbus_retry++;
++					queue_delayed_work(system_wq,
++						&data->detect,
++						msecs_to_jiffies(100 <<
++							data->vbus_retry));
++				}
++			} else {
++				phy->regulator_on = true;
++				data->vbus_retry = 0;
++			}
++		}
++	}
++
+ 	force_session_end = data->force_session_end;
+ 	data->force_session_end = false;
+@@ -616,6 +691,10 @@ static void sun4i_usb_phy0_id_vbus_det_scan(struct work_struct *work)
+ 			sun4i_usb_phy0_reroute(data, id_det);
+ 	}
+ 
++	if (data->cfg->phy0_dual_route && data->vbus_retry && !id_det &&
++	    phy->vbus && !phy->regulator_on)
++		sun4i_usb_phy0_reroute(data, id_det);
++
+ 	if (vbus_notify)
+ 		extcon_set_state_sync(data->extcon, EXTCON_USB, vbus_det);
+ 
+-- 
+2.47.1
+
