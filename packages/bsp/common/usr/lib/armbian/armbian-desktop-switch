@@ -19,6 +19,9 @@
 #       then write the request. The next start switches.
 #   armbian-desktop-switch --cancel
 #       Remove a request that did not start.
+#   armbian-desktop-switch --autologin
+#       In its own unit, after the install at boot: the autologin of the old
+#       desktop for the new one, then the remove stage.
 #
 # A failed switch keeps the old desktop. At boot, a switch that a power loss
 # or a failure stopped runs again at the next boot, 3 times at most.
@@ -185,6 +188,15 @@ if [[ "${1:-}" == --remove ]]; then
 	exit 0
 fi
 
+# The autologin of the old desktop for the new one, then the remove stage.
+if [[ "${1:-}" == --autologin ]]; then
+	[[ "$STAGE" == dm ]] || exit 0
+	armbian-config --api module_desktops auto de="$DESKTOP" || echo "Warning: no autologin for ${DESKTOP}" >&2
+	STAGE=remove
+	save_request
+	exit $?
+fi
+
 if [[ -z "$DESKTOP" || -z "$DESKTOP_TIER" ]] || (( ATTEMPT >= 3 )); then
 	(( ATTEMPT >= 3 )) && say "The desktop switch failed 3 times. The installed desktop stays."
 	rm -f "$REQUEST"
@@ -213,12 +225,14 @@ setup_dm() {
 	systemctl --no-block start graphical.target
 	if (( AUTOLOGIN )); then
 		# "auto" restarts the display manager, which starts after this unit: in its
-		# own unit, or the restart waits for this one.
-		systemd-run --no-block --unit=armbian-desktop-autologin armbian-config --api module_desktops auto de="$DESKTOP"
-	else
-		# This unit runs before the display manager: --no-block, or the start waits for it.
-		systemctl --no-block start display-manager.service
+		# own unit, or the restart waits for this one. That unit saves the remove
+		# stage after the autologin setup: a stop before keeps STAGE=dm.
+		systemd-run --no-block --unit=armbian-desktop-autologin -p Type=oneshot \
+			/usr/lib/armbian/armbian-desktop-switch --autologin
+		return $?
 	fi
+	# This unit runs before the display manager: --no-block, or the start waits for it.
+	systemctl --no-block start display-manager.service
 	STAGE=remove
 	# Without the record, the cleanup would skip: the next start does it.
 	if ! save_request; then
