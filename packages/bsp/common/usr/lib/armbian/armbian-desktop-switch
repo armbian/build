@@ -82,8 +82,8 @@ switch() {
 
 # Write the request: DESKTOP, DESKTOP_TIER, then the state.
 save_request() {
-	printf 'DESKTOP=%q\nDESKTOP_TIER=%q\nATTEMPT=%s\nAUTOLOGIN=%s\nSTAGE=%s\nDM=%q\n' \
-		"$DESKTOP" "$DESKTOP_TIER" "$ATTEMPT" "$AUTOLOGIN" "$STAGE" "$DM" > "${REQUEST}.tmp" \
+	printf 'DESKTOP=%q\nDESKTOP_TIER=%q\nATTEMPT=%s\nAUTOLOGIN=%s\nAUTOLOGIN_USER=%q\nSTAGE=%s\nDM=%q\n' \
+		"$DESKTOP" "$DESKTOP_TIER" "$ATTEMPT" "$AUTOLOGIN" "$AUTOLOGIN_USER" "$STAGE" "$DM" > "${REQUEST}.tmp" \
 		&& sync -f "${REQUEST}.tmp" && mv "${REQUEST}.tmp" "$REQUEST"
 }
 
@@ -145,7 +145,7 @@ if [[ "${1:-}" == --request || "${1:-}" == --cancel ]]; then
 	# A new request replaces an old one only after its download.
 	armbian-config --api module_desktops switch de="$DESKTOP" tier="$DESKTOP_TIER" stage=download || exit 1
 	mkdir -p "${REQUEST%/*}"
-	ATTEMPT=0 AUTOLOGIN="" STAGE="" DM=""
+	ATTEMPT=0 AUTOLOGIN="" AUTOLOGIN_USER="" STAGE="" DM=""
 	save_request || exit 1
 	echo "The desktop switches to ${DESKTOP} at the next start."
 	exit 0
@@ -163,7 +163,7 @@ if [[ "${1:-}" != --remove ]]; then
 	flock 8
 fi
 [[ -f "$REQUEST" ]] || exit 0
-DESKTOP="" DESKTOP_TIER="" ATTEMPT=0 AUTOLOGIN="" STAGE="" DM=""
+DESKTOP="" DESKTOP_TIER="" ATTEMPT=0 AUTOLOGIN="" AUTOLOGIN_USER="" STAGE="" DM=""
 # shellcheck disable=SC1090
 source "$REQUEST"
 [[ "$ATTEMPT" =~ ^[0-9]+$ ]] || ATTEMPT=0
@@ -171,6 +171,23 @@ source "$REQUEST"
 policy_off
 
 if [[ "${1:-}" == --remove ]]; then
+	# The old desktop stays until the new display manager runs. A failed
+	# start keeps STAGE=dm: the next start sets it up again.
+	if [[ "$STAGE" == dm || "$STAGE" == remove ]]; then
+		for try in $(seq 60); do
+			systemctl is-active --quiet display-manager.service && break
+			sleep 2
+		done
+		if ! systemctl is-active --quiet display-manager.service; then
+			echo "Warning: the display manager does not run; the old desktop stays" >&2
+			exit 0
+		fi
+	fi
+	# Without autologin, the running display manager ends the setup.
+	if [[ "$STAGE" == dm ]] && (( ! AUTOLOGIN )); then
+		STAGE=remove
+		save_request || exit 1
+	fi
 	[[ "$STAGE" == remove ]] || exit 0
 	QUIET=1
 	exec 9> "$PKG_LOCK"
@@ -191,7 +208,15 @@ fi
 # The autologin of the old desktop for the new one, then the remove stage.
 if [[ "${1:-}" == --autologin ]]; then
 	[[ "$STAGE" == dm ]] || exit 0
-	if ! armbian-config --api module_desktops auto de="$DESKTOP"; then
+	# Only the account of the old autologin. module_desktop_getuser prefers
+	# SUDO_USER; without it, the first account would get the autologin.
+	if [[ ! "$AUTOLOGIN_USER" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]] || ! id -u "$AUTOLOGIN_USER" > /dev/null 2>&1; then
+		echo "Warning: the autologin account is unknown; the greeter asks for the password" >&2
+		STAGE=remove
+		save_request
+		exit $?
+	fi
+	if ! SUDO_USER="$AUTOLOGIN_USER" armbian-config --api module_desktops auto de="$DESKTOP"; then
 		# The next start sets it up again. After 3 failures the old desktop
 		# goes anyway: the greeter asks for the password.
 		ATTEMPT=$((ATTEMPT + 1))
@@ -243,13 +268,8 @@ setup_dm() {
 		return $?
 	fi
 	# This unit runs before the display manager: --no-block, or the start waits for it.
+	# The cleanup saves STAGE=remove when the display manager runs.
 	systemctl --no-block start display-manager.service
-	STAGE=remove
-	# Without the record, the cleanup would skip: the next start does it.
-	if ! save_request; then
-		echo "Warning: the request is not saved; the next start removes the old desktop" >&2
-		return 1
-	fi
 }
 
 # The install ended before a stop: set up the display manager, then remove.
@@ -270,12 +290,14 @@ fi
 # Autologin of the old desktop. The first attempt records it: a switch that
 # stopped can have removed the old configuration.
 if [[ -z "$AUTOLOGIN" ]]; then
-	AUTOLOGIN=0
-	if grep -qsE '^[[:space:]]*AutomaticLoginEnable[[:space:]]*=[[:space:]]*true' /etc/gdm3/custom.conf /etc/gdm3/daemon.conf \
-		|| grep -qs '^autologin-user=' /etc/lightdm/lightdm.conf.d/*.conf \
-		|| grep -qs '^User=' /etc/sddm.conf.d/autologin.conf; then
-		AUTOLOGIN=1
+	AUTOLOGIN=0 AUTOLOGIN_USER=""
+	if grep -qsE '^[[:space:]]*AutomaticLoginEnable[[:space:]]*=[[:space:]]*true' /etc/gdm3/custom.conf /etc/gdm3/daemon.conf; then
+		AUTOLOGIN_USER=$(sed -nE 's/^[[:space:]]*AutomaticLogin[[:space:]]*=[[:space:]]*([^[:space:]]+).*/\1/p' /etc/gdm3/custom.conf /etc/gdm3/daemon.conf 2> /dev/null | tail -1)
+	else
+		AUTOLOGIN_USER=$(sed -n 's/^autologin-user=//p' /etc/lightdm/lightdm.conf.d/*.conf 2> /dev/null | tail -1)
+		[[ -n "$AUTOLOGIN_USER" ]] || AUTOLOGIN_USER=$(sed -n 's/^User=//p' /etc/sddm.conf.d/autologin.conf 2> /dev/null | tail -1)
 	fi
+	[[ -n "$AUTOLOGIN_USER" ]] && AUTOLOGIN=1
 fi
 # Count the attempt before the switch: a power loss during it counts too.
 # STAGE=install: a running install cannot be cancelled.
