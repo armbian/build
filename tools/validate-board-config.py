@@ -187,7 +187,9 @@ def validate(path: Path) -> list[Finding]:
         warn("INTRODUCED", "recommended, year the board first shipped (e.g. 2023)")
 
     if not fields.get("KERNEL_TEST_TARGET"):
-        warn("KERNEL_TEST_TARGET", "recommended, comma-separated list of branches to test (e.g. current,edge)")
+        warn("KERNEL_TEST_TARGET", "recommended, the kernel branch of the images (e.g. current)")
+    elif "," in fields["KERNEL_TEST_TARGET"]:
+        warn("KERNEL_TEST_TARGET", "one branch: the first-run wizard offers the others")
 
     return findings
 
