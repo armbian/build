@@ -44,6 +44,8 @@
 #   ISO_BTRFS_COMPRESS="zstd:9" - btrfs compression of the root image
 #   ISO_TIMEOUT=1      - grub wait in seconds; the menu is hidden, Esc shows it (0 = no wait)
 #   ISO_KEEP_IMG=no    - keep the .img alongside the .iso (default: drop it)
+#   ISO_SUPPORTED=yes  - family: a UEFI family outside uefi-* with the grub extension
+#   ISO_CMDLINE_EXTRA="..." - family: kernel arguments for the live boot
 #
 
 # btrfs-progs and armbian-snapshots: armbian-install clones the btrfs root image.
@@ -56,8 +58,9 @@ function extension_prepare_config__prepare_image_output_iso_config() {
 	# uefi-riscv64 / ...). Gate on BOARDFAMILY, not BOARD, so qemu-uefi-x86
 	# (BOARDFAMILY=uefi-x86, but BOARD starts with qemu-) is covered. On anything
 	# else, warn and disable rather than error.
-	if [[ "${BOARDFAMILY}" != uefi* ]]; then
-		display_alert "Extension: ${EXTENSION}: disabled" "only supported on UEFI boards (BOARDFAMILY=uefi*), not '${BOARDFAMILY}'" "wrn"
+	# A UEFI family with the grub extension can opt in with ISO_SUPPORTED=yes.
+	if [[ "${BOARDFAMILY}" != uefi* && "${ISO_SUPPORTED}" != "yes" ]]; then
+		display_alert "Extension: ${EXTENSION}: disabled" "only supported on UEFI boards (BOARDFAMILY=uefi* or ISO_SUPPORTED=yes), not '${BOARDFAMILY}'" "wrn"
 		declare -g SKIP_ISO="yes"
 		return 0
 	fi
@@ -495,6 +498,8 @@ function pre_umount_final_image__800_build_image_output_iso() {
 		iso_cmdline+=" loglevel=6"
 	fi
 	# console=tty1 last: it becomes /dev/console, which Plymouth uses.
+	# Board arguments, for example the quirks of the SoC firmware.
+	[[ -n "${ISO_CMDLINE_EXTRA}" ]] && iso_cmdline+=" ${ISO_CMDLINE_EXTRA}"
 	iso_cmdline+=" console=ttyS0,115200 console=ttyAMA0,115200 console=tty1"
 	cat > "${MOUNT}/tmp/image-output-iso-grub.cfg" <<- GRUBCFG
 		set default=0
