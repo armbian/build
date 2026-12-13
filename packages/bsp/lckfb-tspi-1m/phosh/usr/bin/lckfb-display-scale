@@ -1,0 +1,176 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Display scale for the Phosh session on the LCKFB 3.1in MIPI DSI screen.
+#
+# Phosh offers only 100% in Settings > Displays on a 480x800 panel: it lists
+# a scale only if the logical size stays at least 360x720 in area, which
+# 480x800 at 125% (384x640) does not. phoc accepts any scale from its
+# config file, so this tool writes the chosen scale for the DSI output
+# into /etc/phosh/phoc.ini through pkexec. phosh-session reads that file
+# instead of /usr/share/phosh/phoc.ini when it exists; the scale applies
+# from the next Phosh login.
+#
+# The file is generated from /usr/share/phosh/phoc.ini each time, so the
+# package defaults stay current. 100% removes it again.
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+import gi
+
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+TEMPLATE = "/usr/share/phosh/phoc.ini"
+TARGET = "/etc/phosh/phoc.ini"
+MARKER = "# Written by lckfb-display-scale"
+SCALES = [1.0, 1.25, 1.5, 1.75, 2.0]
+DEFAULT_OUTPUT = "DSI-1"
+
+# Runs as root with the generated file as $1 (or nothing to remove the
+# override). Nothing from the user is interpolated into it. A file not
+# written by this tool is kept as phoc.ini.orig before it is replaced.
+PRIV_SCRIPT = f"""set -e
+t={TARGET}
+if [ -f "$t" ] && ! grep -qx '{MARKER}' "$t" && [ ! -e "$t.orig" ]; then
+    cp -p "$t" "$t.orig"
+fi
+if [ $# -eq 1 ]; then
+    install -D -m 0644 "$1" "$t"
+else
+    rm -f "$t"
+fi
+"""
+
+
+def dsi_output():
+    """Connector name of the DSI monitor, e.g. DSI-1."""
+    display = Gdk.Display.get_default()
+    if display is not None:
+        monitors = display.get_monitors()
+        for i in range(monitors.get_n_items()):
+            name = monitors.get_item(i).get_connector() or ""
+            if re.fullmatch(r"DSI-[0-9]+", name):
+                return name
+    return DEFAULT_OUTPUT
+
+
+def is_output_header(line, output):
+    return line.strip() == f"[output:{output}]"
+
+
+def current_scale(output):
+    """Scale set for output in the phoc.ini phosh-session uses, or 1.0."""
+    path = TARGET if os.path.exists(TARGET) else TEMPLATE
+    kf = GLib.KeyFile()
+    try:
+        kf.load_from_file(path, GLib.KeyFileFlags.NONE)
+        return float(kf.get_value(f"output:{output}", "scale"))
+    except (GLib.Error, ValueError):
+        return 1.0
+
+
+def generate(output, scale):
+    """phoc.ini text: the package file without its own section for output, plus ours."""
+    try:
+        with open(TEMPLATE, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    kept, skipping = [], False
+    for line in lines:
+        if line.lstrip().startswith("["):
+            skipping = is_output_header(line, output)
+        if not skipping:
+            kept.append(line)
+    text = [MARKER, f"# Generated from {TEMPLATE}; run lckfb-display-scale to change.", ""]
+    text += kept
+    text += ["", f"[output:{output}]", f"scale = {scale:.2f}", ""]
+    return "\n".join(text)
+
+
+def save(output, scale):
+    """Write the override for scale (1.0 removes it). True on success."""
+    if scale not in SCALES or not re.fullmatch(r"DSI-[0-9]+", output):
+        return False
+    if scale == 1.0:
+        cmd = ["pkexec", "/bin/sh", "-c", PRIV_SCRIPT, "sh"]
+        return subprocess.run(cmd).returncode == 0
+    fd, tmp = tempfile.mkstemp(prefix="lckfb-phoc-", suffix=".ini")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(generate(output, scale))
+        cmd = ["pkexec", "/bin/sh", "-c", PRIV_SCRIPT, "sh", tmp]
+        return subprocess.run(cmd).returncode == 0
+    finally:
+        os.unlink(tmp)
+
+
+class ScaleWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Display Scale")
+        self.set_default_size(480, 640)
+        self.output = dsi_output()
+        current = current_scale(self.output)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(box, f"set_margin_{side}")(18)
+
+        title = Gtk.Label(label=f"Phosh scale for {self.output}", xalign=0, wrap=True)
+        title.add_css_class("title-2")
+        box.append(title)
+        hint = Gtk.Label(
+            label="Larger makes text and buttons bigger. Applies to the Phosh session after you log out and back in.",
+            xalign=0,
+            wrap=True,
+        )
+        box.append(hint)
+
+        self.buttons = {}
+        group = None
+        for s in SCALES:
+            b = Gtk.ToggleButton(label=f"{round(s * 100)}%")
+            b.set_size_request(-1, 56)
+            if group is not None:
+                b.set_group(group)
+            group = group or b
+            self.buttons[s] = b
+            box.append(b)
+        nearest = min(SCALES, key=lambda s: abs(s - current))
+        self.buttons[nearest].set_active(True)
+
+        apply = Gtk.Button(label="Apply")
+        apply.add_css_class("suggested-action")
+        apply.set_size_request(-1, 56)
+        apply.connect("clicked", self.on_apply)
+        box.append(apply)
+
+        self.status = Gtk.Label(xalign=0, wrap=True)
+        box.append(self.status)
+
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.set_child(box)
+        self.set_child(scroll)
+
+    def on_apply(self, _button):
+        scale = next(s for s, b in self.buttons.items() if b.get_active())
+        if save(self.output, scale):
+            self.status.set_label(f"Saved {round(scale * 100)}%. Log out and back in to Phosh to use it.")
+        else:
+            self.status.set_label("Not saved (cancelled or failed).")
+
+
+def main():
+    app = Gtk.Application(application_id="org.armbian.LckfbDisplayScale")
+    app.connect("activate", lambda a: ScaleWindow(a).present())
+    return app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:06:09 +0000
+Subject: rtc: rx8900: turn the update interrupt off before arming the
+ suspend wake-up
+
+rx8900_set_alarm() and rx8900_alarm_irq_enable() turn on the 1 Hz update
+interrupt (UIE) whenever the alarm timer is enabled, so after
+"rtcwake -m mem -s 30" the chip interrupts every second until the
+suspend. rx8900_suspend() first marks the device suspended and arms the
+wake-up, and only then (after flush_work() and several I2C transfers)
+reprograms the chip and turns UIE off. A tick in that window reaches
+rx8900_work() with suspended set, which calls pm_system_wakeup() and
+aborts the whole suspend:
+
+  rtc-rx8900 i2c-RX008900:00: detected rtc wakeup event, block system suspend
+  PM: Some devices failed to suspend, or early wake event detected
+
+On my board this aborted 1 of 30 rtcwake deep suspends (suspend_stats:
+fail 1, EBUSY in "suspend").
+
+Turn UIE off first (unless an update timer really wants it), let work
+that is already queued finish, and only then mark the device suspended
+and arm the wake-up. The alarm itself still uses the fixed-cycle timer
+or AIE as before.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ drivers/rtc/rtc-rx8900.c | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/rtc/rtc-rx8900.c b/drivers/rtc/rtc-rx8900.c
+index e93ae68ca..228ec443c 100755
+--- a/drivers/rtc/rtc-rx8900.c
++++ b/drivers/rtc/rtc-rx8900.c
+@@ -998,6 +998,27 @@ static int rx8900_suspend(struct device *dev)
+ 	time64_t cur_secs, alarm_secs;
+ 	struct rtc_time tm;
+ 
++	/*
++	 * rx8900_set_alarm() turns on the 1 Hz update interrupt (UIE) with
++	 * the alarm. Once the device is marked suspended, the work takes any
++	 * interrupt as a wake event and aborts the suspend, so a tick in the
++	 * few ms before the timer set-up below turns UIE off aborts it with
++	 * -EBUSY. Turn UIE off unless an update timer really wants it, and let
++	 * work that is already queued finish, before arming the wake-up.
++	 */
++	if (!rx8900->rtc->uie_rtctimer.enabled) {
++		err = rx8900_read_reg(client, RX8900_BTC_CTRL, &ctrlreg);
++		if (!err && (ctrlreg & RX8900_BTC_CTRL_UIE)) {
++			ctrlreg &= ~RX8900_BTC_CTRL_UIE;
++			err = rx8900_write_reg(client, RX8900_BTC_CTRL, ctrlreg);
++			if (!err)
++				rx8900->ctrlreg &= ~RX8900_BTC_CTRL_UIE;
++		}
++		err = 0;
++	}
++
++	flush_work(&rx8900->work);
++
+ 	if (client->irq > 0 && device_may_wakeup(dev)) {
+ 		spin_lock_irqsave(&rx8900->lock, irq_flags);
+ #ifdef CONFIG_SOC_CIX
+@@ -1010,8 +1031,6 @@ static int rx8900_suspend(struct device *dev)
+ 
+ 	dev_dbg(&client->dev, "%s: seconds_alarm_values=%d\n", __func__, seconds_alarm_values);
+ 
+-	flush_work(&rx8900->work);
+-
+ 	if (rx8900_get_time(&client->dev, &tm) < 0) {
+ 		dev_warn(&client->dev, "Failed to get current time\n");
+ 		return 0;
