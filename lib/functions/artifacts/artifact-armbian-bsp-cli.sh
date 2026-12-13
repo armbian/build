@@ -59,8 +59,9 @@ function artifact_armbian-bsp-cli_prepare_version() {
 		"has_extlinux: ${bootscript_info[has_extlinux]}"
 		"UBOOT_FW_ENV: ${UBOOT_FW_ENV}"                               # not included in bootscript
 		"KEEP_ORIGINAL_OS_RELEASE: ${KEEP_ORIGINAL_OS_RELEASE:-"no"}" # /etc/os-release
-		# /etc/armbian-release as the package writes it, without the build repository commit: it changes with every commit
-		"armbian-release: $(armbian_bsp_cli_release_file | sed '/^BUILD_REPOSITORY_COMMIT=/d')"
+		# /etc/armbian-release as the package writes it, without the build repository URL and commit: the commit changes with every
+		# commit, and neither is known when only gathering config (CONFIG_DEFS_ONLY=yes, eg. the CI matrix), so the version would differ
+		"armbian-release: $(armbian_bsp_cli_release_file | sed -E '/^BUILD_REPOSITORY_(URL|COMMIT)=/d')"
 		"board files: ${hash_board_files}"
 		"hash_vars_no_normalize: ${hash_vars_no_normalize}" # The non-normalized part, above
 	)
