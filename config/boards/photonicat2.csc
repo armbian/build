@@ -21,10 +21,10 @@ enable_extension "uboot-btrfs"
 
 # Mainline U-Boot
 function post_family_config__photonicat2_mainline_uboot() {
-	display_alert "$BOARD" "Using Mainline U-Boot v2026.04" "info"
+	display_alert "$BOARD" "Using Mainline U-Boot v2026.10" "info"
 	declare -g BOOTSOURCE='https://github.com/u-boot/u-boot.git'
-	declare -g BOOTBRANCH='tag:v2026.04'
-	declare -g BOOTPATCHDIR='v2026.04'
+	declare -g BOOTBRANCH='tag:v2026.10'
+	declare -g BOOTPATCHDIR='v2026.10'
 	declare -g BOOTDIR="u-boot-${BOARD}"
 
 	# Use binman for Mainline U-Boot
