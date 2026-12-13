@@ -191,3 +191,10 @@ function post_family_tweaks__meko_r58x_pro_lcd_clock_service_in_image() {
 	chroot_sdcard systemctl --no-reload enable "lcd-clock.timer"
 	return 0
 }
+
+# armbian-firmware's qcom/ (~330 MiB: Qualcomm laptop/phone SoCs) is useless here (WiFi/BT is Broadcom): drop it from the image.
+# The next armbian-firmware upgrade puts it back.
+function post_customize_image__meko_r58x_pro_drop_qcom_firmware() {
+	display_alert "$BOARD" "dropping /usr/lib/firmware/qcom from the image" "info"
+	rm -rf "${SDCARD:?}/usr/lib/firmware/qcom"
+}
