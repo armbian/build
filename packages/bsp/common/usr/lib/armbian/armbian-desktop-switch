@@ -24,6 +24,8 @@
 # or a failure stopped runs again at the next boot, 3 times at most.
 
 REQUEST=/etc/armbian/desktop/switch
+# One writer of the request at a time: --request, --cancel and the install at boot.
+REQUEST_LOCK=/run/armbian-desktop-switch.request.lock
 DM_FILE=/run/armbian-desktop-switch.dm
 # One package job at a time: the cleanup and armbian-desktop-translations.
 # Each one changes the package states under the apt simulation of the other.
@@ -110,10 +112,12 @@ if [[ "${1:-}" == --request || "${1:-}" == --cancel ]]; then
 		echo "Error: run as root" >&2
 		exit 1
 	fi
+	exec 8> "$REQUEST_LOCK"
 	STAGE=""
 	# shellcheck disable=SC1090
 	[[ -f "$REQUEST" ]] && STAGE=$(source "$REQUEST" && echo "$STAGE")
-	if [[ -n "$STAGE" ]]; then
+	# A started switch keeps its request: the next start needs it.
+	if ! flock -n 8 || [[ -n "$STAGE" ]]; then
 		echo "Error: a desktop switch runs already" >&2
 		exit 1
 	fi
@@ -238,14 +242,22 @@ if [[ -z "$AUTOLOGIN" ]]; then
 		AUTOLOGIN=1
 	fi
 fi
+exec 8> "$REQUEST_LOCK"
+flock 8
+# A cancel can remove the request before the lock.
+[[ -f "$REQUEST" ]] || exit 0
 # Count the attempt before the switch: a power loss during it counts too.
-ATTEMPT=$((ATTEMPT + 1))
+# STAGE=install: a running install cannot be cancelled.
+ATTEMPT=$((ATTEMPT + 1)) STAGE=install
 save_request
 
 policy_on
 trap policy_off EXIT
 if ! switch "$DESKTOP" "$DESKTOP_TIER" install; then
 	policy_off
+	# Until the next start, the user can cancel the switch.
+	STAGE=""
+	save_request
 	say "The desktop switch failed. It runs again at the next start."
 	# A switch that stopped half way can have removed the display manager.
 	[[ -e /etc/systemd/system/display-manager.service ]] || link_dm
