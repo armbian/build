@@ -39,6 +39,13 @@ function post_family_config__photonicat2_mainline_uboot() {
 	}
 }
 
+# Enable PCIe ASPM L1 on the Wi-Fi card and NVMe SSD. The kernel default policy is performance.
+# Saves 0.33 W on battery. The root ports have no L1 substates, so powersupersave gains nothing.
+function pre_install_kernel_debs__photonicat2_pcie_aspm() {
+	display_alert "$BOARD" "Enabling PCIe ASPM powersave policy" "info"
+	run_host_command_logged echo "extraargs=pcie_aspm.policy=powersave" ">>" "${SDCARD}"/boot/armbianEnv.txt
+}
+
 # Install USB hub watchdog (recovers onboard USB hubs after warm-reboot drop)
 function post_family_tweaks_bsp__install_photonicat2_usb_hub_watchdog() {
 	display_alert "$BOARD" "Installing Photonicat2 USB hub watchdog" "info"
