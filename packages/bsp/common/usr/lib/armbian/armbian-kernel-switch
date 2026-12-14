@@ -28,6 +28,11 @@ value() {
 	sed -nE "s/^$1='?([a-z0-9]+)'?\$/\1/p" "$REQUEST" | tail -1
 }
 
+# Write the failure record for the login message.
+record_failure() {
+	printf 'KERNEL=%s\n' "$KERNEL" > "$FAILED" && sync "$FAILED" 2> /dev/null
+}
+
 KERNEL=$(value KERNEL)
 ATTEMPT=$(value ATTEMPT)
 ATTEMPT=${ATTEMPT:-0}
@@ -37,28 +42,29 @@ if [[ -z "$KERNEL" ]]; then
 	exit 0
 fi
 # The last attempt did not end: a power loss or a timeout. Record the failure.
+# Keep the request when the record cannot be written: the next start tries again.
 if ((ATTEMPT >= 3)); then
-	printf 'KERNEL=%s\n' "$KERNEL" > "$FAILED"
-	rm -f "$REQUEST"
+	record_failure && rm -f "$REQUEST"
 	exit 0
 fi
 
 # Count the attempt before the switch: a power loss during it counts too.
 # Through a new file: a failed write must not leave an empty request.
+# Sync the file before the rename and the directory after it: power loss safe.
 if ! printf 'KERNEL=%s\nATTEMPT=%s\n' "$KERNEL" "$((ATTEMPT + 1))" > "${REQUEST}.new" ||
-	! mv -f "${REQUEST}.new" "$REQUEST"; then
+	! sync "${REQUEST}.new" ||
+	! mv -f "${REQUEST}.new" "$REQUEST" ||
+	! sync "${REQUEST%/*}"; then
 	say "The kernel switch cannot save its state. The installed kernel stays."
 	exit 0
 fi
-sync "$REQUEST" 2> /dev/null
 
 say "Switching the kernel to ${KERNEL}. This takes a few minutes."
 # No terminal on stdin: the install does not ask for a reboot.
 if ! armbian-config --api module_armbian_firmware install "$KERNEL" < /dev/null; then
 	if ((ATTEMPT + 1 >= 3)); then
 		say "The kernel switch failed 3 times. The installed kernel stays."
-		printf 'KERNEL=%s\n' "$KERNEL" > "$FAILED"
-		rm -f "$REQUEST"
+		record_failure && rm -f "$REQUEST"
 	else
 		say "The kernel switch failed. It runs again at the next start."
 	fi
