@@ -63,6 +63,7 @@ function artifact_armbian-bsp-cli_prepare_version() {
 		# commit, and neither is known when only gathering config (CONFIG_DEFS_ONLY=yes, eg. the CI matrix), so the version would differ
 		"armbian-release: $(armbian_bsp_cli_release_file | sed -E '/^BUILD_REPOSITORY_(URL|COMMIT)=/d')"
 		"board files: ${hash_board_files}"
+		"EXTRA_BSPDEPS: ${EXTRA_BSPDEPS}" # DEBIAN/control Depends
 		"hash_vars_no_normalize: ${hash_vars_no_normalize}" # The non-normalized part, above
 	)
 	declare hash_variables="undetermined" # will be set by calculate_hash_for_variables(), which normalizes the input
