@@ -50,9 +50,9 @@ drop_unsupported_releases() {
 		supported_releases=()
 	else
 		log "Cleanup: dropping unsupported releases"
-		# Same release list publishing() uses. The old `grep -rw <files>` had no
-		# pattern, so grep took the first file as the pattern, matched nothing, and
-		# every release was treated as unsupported and unpublished on each update.
+		# Same release list publishing() uses: eos releases stay published. The old
+		# `grep -rw <files>` had no pattern, so grep took the first file as the
+		# pattern, matched nothing, and unpublished every release on each update.
 		supported_releases=($(grep -l . config/distributions/*/support | cut -d"/" -f3))
 	fi
 
@@ -344,13 +344,52 @@ adding_packages() {
 #   $2 - Input folder containing packages
 #   $3 - Output folder for published repository
 #   $4 - GPG password for signing
+#   $5 - Support status from config/distributions/<release>/support
 process_release() {
 	local release="$1"
 	local input_folder="$2"
 	local output_folder="$3"
 	local gpg_password="$4"
+	local support="${5:-}"
 
 	log "Processing release: $release"
+
+	# An end-of-support (eos) release is published again, but gets no new packages:
+	# main comes from its own snapshot, utils and desktop keep their snapshots.
+	local main_snapshot="${COMMON_SNAPSHOT:?}"
+	# Not "snapshot show": it fails when the source snapshot is dropped.
+	local main_frozen="" snapshot_list
+	if ! snapshot_list=$(aptly snapshot list -config="${CONFIG}" -raw); then
+		log "ERROR: cannot list snapshots"
+		return 1
+	fi
+	awk '{print $(NF)}' <<< "$snapshot_list" | grep -qx "${release}-main" && main_frozen=1
+	if [[ "$support" == eos ]]; then
+		main_snapshot="${release}-main"
+		if [[ -z "$main_frozen" ]]; then
+			# First run as eos: keep the main that the release publishes now.
+			local published published_main
+			if ! published=$(aptly publish list -config="${CONFIG}" -raw); then
+				log "ERROR: cannot list published releases"
+				return 1
+			fi
+			if ! awk '{print $NF}' <<< "$published" | grep -qx "${release}"; then
+				log "Release $release is eos and not published: skipping"
+				return 0
+			fi
+			if ! published_main=$(aptly publish show -config="${CONFIG}" "${release}"); then
+				log "ERROR: cannot show the publish of $release"
+				return 1
+			fi
+			published_main=$(awk '$1 == "main:" {print $2}' <<< "$published_main")
+			if [[ -z "$published_main" ]]; then
+				log "ERROR: published $release has no main component"
+				return 1
+			fi
+			log "Freezing main of $release from ${published_main}"
+			run_aptly -config="${CONFIG}" snapshot merge "$main_snapshot" "$published_main"
+		fi
+	fi
 
 	# Create release-specific repositories if they don't exist
 	if [[ -z $(aptly repo list -config="${CONFIG}" -raw | awk '{print $(NF)}' | grep "${release}-utils") ]]; then
@@ -366,8 +405,10 @@ process_release() {
 	run_aptly db cleanup -config="${CONFIG}"
 
 	# Add packages ONLY from release-specific extra folders
-	adding_packages "${release}-utils" "/extra/${release}-utils" "release utils" "$input_folder"
-	adding_packages "${release}-desktop" "/extra/${release}-desktop" "release desktop" "$input_folder"
+	if [[ "$support" != eos ]]; then
+		adding_packages "${release}-utils" "/extra/${release}-utils" "release utils" "$input_folder"
+		adding_packages "${release}-desktop" "/extra/${release}-desktop" "release desktop" "$input_folder"
+	fi
 
 	# Run db cleanup again after adding packages to remove any old package files
 	# This is critical after removing old versions of packages to prevent
@@ -409,15 +450,29 @@ process_release() {
 		run_aptly publish drop -config="${CONFIG}" "${release}"
 	fi
 
+	# Supported again: drop the frozen main, so a later eos run freezes the main of that time.
+	if [[ "$support" != eos && -n "$main_frozen" ]]; then
+		log "Dropping frozen main of $release"
+		run_aptly -config="${CONFIG}" snapshot drop "${release}-main"
+	fi
+
 	# Always drop and recreate snapshots for fresh publish
 	# This ensures that even empty repos are properly published
-	if [[ -n $(aptly snapshot list -config="${CONFIG}" -raw | awk '{print $(NF)}' | grep "${release}-utils") ]]; then
+	# An eos release keeps its snapshots: they are created below only when missing.
+	local utils_snapshot_exists="" desktop_snapshot_exists=""
+	local snapshots
+	snapshots=$(aptly snapshot list -config="${CONFIG}" -raw | awk '{print $(NF)}')
+	grep -qx "${release}-utils" <<< "$snapshots" && utils_snapshot_exists=1
+	grep -qx "${release}-desktop" <<< "$snapshots" && desktop_snapshot_exists=1
+	if [[ "$support" != eos && -n "$utils_snapshot_exists" ]]; then
 		log "Dropping existing ${release}-utils snapshot"
 		run_aptly -config="${CONFIG}" snapshot drop "${release}-utils"
+		utils_snapshot_exists=""
 	fi
-	if [[ -n $(aptly snapshot list -config="${CONFIG}" -raw | awk '{print $(NF)}' | grep "${release}-desktop") ]]; then
+	if [[ "$support" != eos && -n "$desktop_snapshot_exists" ]]; then
 		log "Dropping existing ${release}-desktop snapshot"
 		run_aptly -config="${CONFIG}" snapshot drop "${release}-desktop"
+		desktop_snapshot_exists=""
 	fi
 
 	# Create snapshots for all repos (even empty ones) to ensure they're included in publish
@@ -426,17 +481,21 @@ process_release() {
 
 	# Add common/main component
 	components_to_publish=("main")
-	snapshots_to_publish=("${COMMON_SNAPSHOT:?}")
+	snapshots_to_publish=("${main_snapshot}")
 
 	# Always create utils snapshot and include in publish (even if empty)
-	log "Creating ${release}-utils snapshot (packages: $utils_count)"
-	run_aptly -config="${CONFIG}" snapshot create "${release}-utils" from repo "${release}-utils"
+	if [[ -z "$utils_snapshot_exists" ]]; then
+		log "Creating ${release}-utils snapshot (packages: $utils_count)"
+		run_aptly -config="${CONFIG}" snapshot create "${release}-utils" from repo "${release}-utils"
+	fi
 	components_to_publish+=("${release}-utils")
 	snapshots_to_publish+=("${release}-utils")
 
 	# Always create desktop snapshot and include in publish (even if empty)
-	log "Creating ${release}-desktop snapshot (packages: $desktop_count)"
-	run_aptly -config="${CONFIG}" snapshot create "${release}-desktop" from repo "${release}-desktop"
+	if [[ -z "$desktop_snapshot_exists" ]]; then
+		log "Creating ${release}-desktop snapshot (packages: $desktop_count)"
+		run_aptly -config="${CONFIG}" snapshot create "${release}-desktop" from repo "${release}-desktop"
+	fi
 	components_to_publish+=("${release}-desktop")
 	snapshots_to_publish+=("${release}-desktop")
 
@@ -572,29 +631,30 @@ publishing() {
 	log "Creating common snapshot ${COMMON_SNAPSHOT}"
 	run_aptly -config="${CONFIG}" snapshot create "${COMMON_SNAPSHOT}" from repo "common"
 
-	# Get all distributions
-	local distributions=($(grep -rw config/distributions/*/support -ve '' | cut -d"/" -f3))
+	# All releases with a support status. An eos release is published with its frozen packages.
+	local distributions=($(grep -l . config/distributions/*/support | cut -d"/" -f3))
 
 	# Process releases sequentially
 	log "Processing ${#distributions[@]} releases sequentially"
 	for release in "${distributions[@]}"; do
 		# Stop before finalization: a failed release (e.g. signing) must not end in a
 		# written public/control and a successful exit.
-		if ! process_release "$release" "$1" "$2" "$4"; then
+		if ! process_release "$release" "$1" "$2" "$4" "$(< "config/distributions/${release}/support")"; then
 			log "ERROR: processing release $release failed, aborting"
 			exit 1
 		fi
 	done
 
 	# Drop common snapshots from earlier runs (including the old fixed-name "common")
-	# now that every supported release publishes ${COMMON_SNAPSHOT}. Not fatal: a
-	# snapshot still referenced by some publish is kept and retried next run.
+	# now that every supported release publishes ${COMMON_SNAPSHOT}. -force: a frozen
+	# eos main is made from one of them; aptly still refuses a published snapshot.
+	# Not fatal: a snapshot still referenced by some publish is kept and retried next run.
 	local old_snapshot
 	for old_snapshot in $(aptly snapshot list -config="${CONFIG}" -raw | awk '{print $(NF)}' | grep -E '^common(-[0-9]+-[0-9]+)?$'); do
 		[[ "$old_snapshot" == "$COMMON_SNAPSHOT" ]] && continue
 		if [[ "$DRY_RUN" == true ]]; then
 			log "[DRY-RUN] Would drop old common snapshot ${old_snapshot}"
-		elif aptly -config="${CONFIG}" snapshot drop "$old_snapshot" > /dev/null 2>&1; then
+		elif aptly -config="${CONFIG}" snapshot drop -force "$old_snapshot" > /dev/null 2>&1; then
 			log "Dropped old common snapshot ${old_snapshot}"
 		else
 			log "WARNING: could not drop old common snapshot ${old_snapshot} (still published?)"
