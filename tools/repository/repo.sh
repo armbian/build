@@ -358,8 +358,12 @@ process_release() {
 	# main comes from its own snapshot, utils and desktop keep their snapshots.
 	local main_snapshot="${COMMON_SNAPSHOT:?}"
 	# Not "snapshot show": it fails when the source snapshot is dropped.
-	local main_frozen=""
-	aptly snapshot list -config="${CONFIG}" -raw | awk '{print $(NF)}' | grep -qx "${release}-main" && main_frozen=1
+	local main_frozen="" snapshot_list
+	if ! snapshot_list=$(aptly snapshot list -config="${CONFIG}" -raw); then
+		log "ERROR: cannot list snapshots"
+		return 1
+	fi
+	awk '{print $(NF)}' <<< "$snapshot_list" | grep -qx "${release}-main" && main_frozen=1
 	if [[ "$support" == eos ]]; then
 		main_snapshot="${release}-main"
 		if [[ -z "$main_frozen" ]]; then
