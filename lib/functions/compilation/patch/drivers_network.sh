@@ -437,13 +437,13 @@ driver_rtw88() {
 		# rtw_dbg(RTW_DBG_TX).
 		process_patch_file "${SRC}/patch/misc/rtw88/hack/003-rtw88-decrease-the-log-level-of-tx-report.patch" "applying"
 
-		# 005/006 fix RX stalls on RTL8821CS SDIO. 005 is the RX-descriptor
-		# validation from v7.3-rc4; 006 acknowledges HISR before processing,
-		# so an RX request raised during the drain is not cleared away.
-		# Without them the link drops every few seconds with BEACON-LOSS and
-		# reason=4 even at -30 dBm.
+		# 006 fixes RX stalls on RTL8821CS SDIO: acknowledge HISR before
+		# processing, so an RX request raised while the FIFO is drained is
+		# not cleared away.  Without it the link drops every few seconds
+		# with BEACON-LOSS and reason=4 even at -30 dBm.
+		# 6.18.68 already carries the RX-descriptor validation (former 005),
+		# so only 006 is applied here.
 		if linux-version compare "${version}" ge 6.18 && linux-version compare "${version}" lt 6.19; then
-			process_patch_file "${SRC}/patch/misc/rtw88/hack/005-rtw88-sdio-validate-rx-descriptors.patch" "applying"
 			process_patch_file "${SRC}/patch/misc/rtw88/hack/006-rtw88-sdio-ack-hisr-before-processing.patch" "applying"
 		fi
 		display_alert "Added" "Upstream wireless RTW88 drivers" "info"
