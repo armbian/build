@@ -230,7 +230,6 @@ jobs:
           script: |
             const missingRequired = process.env.MISSING_REQUIRED === 'true';
             const optionalMissing = process.env.OPTIONAL_MISSING === 'true';
-            const hasFindings = missingRequired || optionalMissing;
 
             // The PR dropped its last new board config: the validation step is
             // skipped, so there is nothing to report, but a stale comment may
@@ -260,6 +259,13 @@ jobs:
             ${footer}
             `;
 
+            const resolvedBody =
+            `${MARKER}
+            ### ✅ Board assets present
+
+            All board assets are in **${process.env.WEBSITE_REPO}**.
+            `;
+
             // A later push can change the result. Keep one comment per PR and
             // make it match the current state.
             try {
@@ -276,7 +282,15 @@ jobs:
                  comment.body.trimStart().startsWith('### 🚫 Missing required board assets'))
               );
 
-              if (hasFindings) {
+              // Hide the comment as resolved, or show it again.
+              const setHidden = async (comment, hidden) => {
+                const mutation = hidden
+                  ? `mutation($id: ID!) { minimizeComment(input: {subjectId: $id, classifier: RESOLVED}) { clientMutationId } }`
+                  : `mutation($id: ID!) { unminimizeComment(input: {subjectId: $id}) { clientMutationId } }`;
+                await github.graphql(mutation, { id: comment.node_id });
+              };
+
+              if (missingRequired || (optionalMissing && !botComment)) {
                 if (botComment) {
                   await github.rest.issues.updateComment({
                     owner: context.repo.owner,
@@ -284,6 +298,7 @@ jobs:
                     comment_id: botComment.id,
                     body
                   });
+                  await setHidden(botComment, false);
                 } else {
                   await github.rest.issues.createComment({
                     owner: context.repo.owner,
@@ -292,16 +307,26 @@ jobs:
                     body
                   });
                 }
-              } else if (botComment && (noNewBoards || validated)) {
-                // Nothing is missing any more. Drop the comment when the
-                // validation really ran, or when the PR no longer adds a board.
-                // A crashed validation writes no outputs and must not look like
-                // an all-clear.
+              } else if (botComment && noNewBoards) {
+                // The PR no longer adds a board: the comment has no subject.
                 await github.rest.issues.deleteComment({
                   owner: context.repo.owner,
                   repo: context.repo.repo,
                   comment_id: botComment.id,
                 });
+              } else if (botComment && validated) {
+                // The required assets are present. Keep the comment, with the
+                // current state. Hide it as resolved when it reported a missing
+                // required asset, or when nothing is missing. A crashed validation
+                // writes no outputs and must not look like an all-clear.
+                const wasRequired = botComment.body.includes('### 🚫 Missing required board assets');
+                await github.rest.issues.updateComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  comment_id: botComment.id,
+                  body: optionalMissing ? body : resolvedBody
+                });
+                if (wasRequired || !optionalMissing) await setHidden(botComment, true);
               }
             } catch (error) {
               // Never fail this step. A missing required asset already failed
