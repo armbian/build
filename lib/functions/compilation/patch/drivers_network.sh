@@ -429,7 +429,22 @@ driver_rtw88() {
 		display_alert "Adding" "Upstream wireless RTW88 drivers" "info"
 		if [[ -f "${SRC}/patch/misc/rtw88/${version}/001-drivers-net-wireless-realtek-rtw88-upstream-wireless.patch" ]]; then
 			process_patch_file "${SRC}/patch/misc/rtw88/${version}/001-drivers-net-wireless-realtek-rtw88-upstream-wireless.patch" "applying"
-			process_patch_file "${SRC}/patch/misc/rtw88/hack/003-rtw88-decrease-the-log-level-of-tx-report.patch" "applying"
+		fi
+
+		# rtw88 is in-tree from 6.1 on, so kernels without their own 001/
+		# backport (6.18, ...) still need 003: it demotes
+		# "failed to get tx report from firmware" from rtw_warn() to
+		# rtw_dbg(RTW_DBG_TX).
+		process_patch_file "${SRC}/patch/misc/rtw88/hack/003-rtw88-decrease-the-log-level-of-tx-report.patch" "applying"
+
+		# 005/006 fix RX stalls on RTL8821CS SDIO. 005 is the RX-descriptor
+		# validation from v7.3-rc4; 006 acknowledges HISR before processing,
+		# so an RX request raised during the drain is not cleared away.
+		# Without them the link drops every few seconds with BEACON-LOSS and
+		# reason=4 even at -30 dBm.
+		if linux-version compare "${version}" ge 6.18 && linux-version compare "${version}" lt 6.19; then
+			process_patch_file "${SRC}/patch/misc/rtw88/hack/005-rtw88-sdio-validate-rx-descriptors.patch" "applying"
+			process_patch_file "${SRC}/patch/misc/rtw88/hack/006-rtw88-sdio-ack-hisr-before-processing.patch" "applying"
 		fi
 		display_alert "Added" "Upstream wireless RTW88 drivers" "info"
 	fi

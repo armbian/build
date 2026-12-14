@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Armbian rtw88 backport <armbian@localhost>
+Date: Tue, 29 Sep 2026 02:00:00 +0800
+Subject: [PATCH] wifi: rtw88: sdio: reject invalid RX descriptors in
+ rxfifo_recv
+
+Backport of the RX-descriptor validation that upstream carries from
+linux v7.3-rc4 (drivers/net/wireless/realtek/rtw88/{rx.c,rx.h,sdio.c}).
+Nothing else from 7.3 is backported.
+
+rtw_sdio_rxfifo_recv() parses each RX descriptor without validating it
+and advances the loop with rx_len -= curr_pkt_len, where
+curr_pkt_len = ALIGN(pkt_offset + pkt_stat->pkt_len, 8).  A descriptor
+whose pkt_len decodes to 0 therefore makes curr_pkt_len 0, rx_len never
+decreases and the while (true) loop never terminates: it keeps walking
+past the end of the skb while rtw_sdio_rx_isr() holds the SDIO bus and
+the RX path is dead until something else resets it.
+
+Make rtw_rx_query_rx_desc() return int and reject descriptors with an
+out-of-range rate, a bogus drv_info_sz / phy_status combination, an
+oversized pkt_len or pkt_len <= FCS_LEN, and make rtw_sdio_rxfifo_recv()
+bail out of the receive loop when the descriptor is rejected.
+
+The companion change from the same upstream series is intentionally NOT
+included: clearing REG_SDIO_HISR_RX_REQUEST from the local copy in
+rtw_sdio_handle_interrupt().  Linux 6.18.53 already carries it, and
+patching it again fails with "Hunk #2 FAILED".
+
+Note for debugging: the prebuilt kernel shipped in the current image was
+built from a tree that lacked that line even though 6.18.53 has it -
+objdump of the device's own rtw88_sdio.ko shows rtw_sdio_handle_interrupt
+writing the unmodified hisr back.  Rebuilding is what picks it up.
+---
+diff -ruN a/drivers/net/wireless/realtek/rtw88/rx.c b/drivers/net/wireless/realtek/rtw88/rx.c
+--- a/drivers/net/wireless/realtek/rtw88/rx.c	2026-09-29 01:55:14.395729615 +0800
++++ b/drivers/net/wireless/realtek/rtw88/rx.c	2026-09-29 01:55:31.893066197 +0800
+@@ -3,6 +3,7 @@
+  */
+ 
+ #include "main.h"
++#include "mac.h"
+ #include "rx.h"
+ #include "ps.h"
+ #include "debug.h"
+@@ -261,7 +262,7 @@
+ 	}
+ }
+ 
+-void rtw_rx_query_rx_desc(struct rtw_dev *rtwdev, void *rx_desc8,
++int rtw_rx_query_rx_desc(struct rtw_dev *rtwdev, void *rx_desc8,
+ 			  struct rtw_rx_pkt_stat *pkt_stat,
+ 			  struct ieee80211_rx_status *rx_status)
+ {
+@@ -295,12 +296,28 @@
+ 
+ 	pkt_stat->tsf_low = le32_get_bits(rx_desc->w5, RTW_RX_DESC_W5_TSFL);
+ 
++	if (unlikely(pkt_stat->rate >= DESC_RATE_MAX))
++		return -EINVAL;
++
++	if (unlikely(pkt_stat->drv_info_sz &&
++		     pkt_stat->drv_info_sz != PHY_STATUS_SIZE))
++		return -EINVAL;
++
++	if (unlikely(pkt_stat->phy_status && !pkt_stat->drv_info_sz))
++		return -EINVAL;
++
++	if (unlikely(pkt_stat->pkt_len > IEEE80211_MAX_MPDU_LEN_VHT_11454))
++		return -EINVAL;
++
+ 	/* drv_info_sz is in unit of 8-bytes */
+ 	pkt_stat->drv_info_sz *= 8;
+ 
+ 	/* c2h cmd pkt's rx/phy status is not interested */
+ 	if (pkt_stat->is_c2h)
+-		return;
++		return 0;
++
++	if (unlikely(pkt_stat->pkt_len <= FCS_LEN))
++		return -EINVAL;
+ 
+ 	phy_status = rx_desc8 + desc_sz + pkt_stat->shift;
+ 	hdr = phy_status + pkt_stat->drv_info_sz;
+@@ -310,5 +327,7 @@
+ 		rtwdev->chip->ops->query_phy_status(rtwdev, phy_status, pkt_stat);
+ 
+ 	rtw_rx_fill_rx_status(rtwdev, pkt_stat, hdr, rx_status);
++
++	return 0;
+ }
+ EXPORT_SYMBOL(rtw_rx_query_rx_desc);
+diff -ruN a/drivers/net/wireless/realtek/rtw88/rx.h b/drivers/net/wireless/realtek/rtw88/rx.h
+--- a/drivers/net/wireless/realtek/rtw88/rx.h	2026-09-29 01:55:14.398729439 +0800
++++ b/drivers/net/wireless/realtek/rtw88/rx.h	2026-09-29 01:55:31.893114319 +0800
+@@ -45,7 +45,7 @@
+ 
+ void rtw_rx_stats(struct rtw_dev *rtwdev, struct ieee80211_vif *vif,
+ 		  struct sk_buff *skb);
+-void rtw_rx_query_rx_desc(struct rtw_dev *rtwdev, void *rx_desc8,
++int rtw_rx_query_rx_desc(struct rtw_dev *rtwdev, void *rx_desc8,
+ 			  struct rtw_rx_pkt_stat *pkt_stat,
+ 			  struct ieee80211_rx_status *rx_status);
+ void rtw_update_rx_freq_from_ie(struct rtw_dev *rtwdev, struct sk_buff *skb,
+diff -ruN a/drivers/net/wireless/realtek/rtw88/sdio.c b/drivers/net/wireless/realtek/rtw88/sdio.c
+--- a/drivers/net/wireless/realtek/rtw88/sdio.c	2026-09-29 01:55:14.401729263 +0800
++++ b/drivers/net/wireless/realtek/rtw88/sdio.c	2026-09-29 01:55:31.893179003 +0800
+@@ -995,7 +995,13 @@
+ 
+ 	while (true) {
+ 		rx_desc = skb->data;
+-		rtw_rx_query_rx_desc(rtwdev, rx_desc, &pkt_stat, &rx_status);
++		ret = rtw_rx_query_rx_desc(rtwdev, rx_desc,
++					   &pkt_stat, &rx_status);
++		if (ret) {
++			dev_kfree_skb_any(skb);
++			return;
++		}
++
+ 		pkt_offset = pkt_desc_sz + pkt_stat.drv_info_sz +
+ 			     pkt_stat.shift;
+ 
