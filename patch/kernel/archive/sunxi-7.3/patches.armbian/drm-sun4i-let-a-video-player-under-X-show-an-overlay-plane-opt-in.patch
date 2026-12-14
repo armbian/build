@@ -1,0 +1,803 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "D.R.racer" <drracer@seznam.cz>
+Date: Sat, 28 Nov 2026 19:25:38 +0100
+Subject: drm/sun4i: let a video player under X show an overlay plane (opt-in)
+
+Under an X server, which holds DRM master, a video player cannot put
+decoded frames on a hardware overlay plane: SETPLANE is master-only. On
+the A10/A20 that is the only way to show cedrus-decoded video without a
+copy: the display frontend scales and converts the tiled NV12 frames,
+while the Mali GPU cannot sample them and the CPU is too slow to copy
+1080p. A VDPAU driver that shows the decoded frames on an overlay plane
+plays 1080p H.264 in an X window at about 27 % CPU on an A20.
+
+This is off by default. Enable it on the kernel command line, e.g. in
+/boot/armbianEnv.txt:
+
+  extraargs=sun4i_backend.client_planes=0xa
+
+Security: when enabled, any authenticated client of the DRM device (in
+practice any X client that authenticates through DRI2, and any
+CAP_SYS_ADMIN process) can claim these layers, not only the video
+player. Layer 3 covers everything on screen, the lock screen included,
+and a client that holds both layers keeps the player from using them
+until it exits. Enable it only on single-user desktops.
+
+The two parts are one patch because the sun4i part needs the core part.
+
+1. drm: let an authenticated non-master show a driver-designated overlay
+   plane
+
+Allow SETPLANE for planes a driver marks with drm_plane.client_overlay.
+SETPLANE becomes DRM_AUTH; a non-master may only
+- use such an overlay plane, and only while the master it opened the
+  device under is the current one (after a switch to another X server,
+  e.g. a user switch, a player of the old session cannot put a layer
+  over the new one; it may again once its X server is back),
+- show framebuffers it created itself,
+- claim a plane that shows nothing, or keep using its own (-EBUSY when
+  the plane shows a framebuffer of someone else),
+- disable a plane it owns.
+The plane keeps a reference to the framebuffer its owner set, and it is
+the owner's while it shows that framebuffer, also after a CLOSEFB of it
+(the owner may set the closed one again while it is still shown, not
+after an RMFB).
+Ownership ends when the client disables the plane, when the master sets
+or disables it (with SETPLANE, or found later: the plane shows another
+framebuffer), and when the client's file closes (the plane is then
+disabled if it still shows the client's framebuffer). Drivers call
+drm_plane_client_disable_all() from master_drop, so a client plane does
+not outlive the master (VT switch); it disables only planes that still
+show the framebuffer their owner set. If disabling fails, the plane
+stays on screen until the next master drop or a SETPLANE of the master,
+also when the client's file has closed (and the client itself cannot
+disable it while another master is current). ATOMIC and OBJ_SETPROPERTY
+stay master-only.
+
+The checks of a client SETPLANE run under the modeset locks of its
+commit, so a commit of the master cannot change the plane in between.
+The commit runs under master_mutex, so a racing master drop cannot leave
+a client plane on screen; opening and closing files of the device waits
+meanwhile (about one frame). A client's commit does not wait for plane
+fences under master_mutex: those of its framebuffer are waited for
+before the lock is taken, and if the commit finds an unsignalled one
+where drm_atomic_helper_commit() would wait for it (also of another
+plane in the commit, e.g. the primary plane that X still renders into),
+it fails internally, the lock is dropped and that fence waited for. So a
+slow producer of the picture does not hold up master changes. Both waits
+are interruptible. The retry waits for new fences of the master's planes
+under the lock, like a commit of the master, so that an X server that
+keeps rendering cannot starve the client. This needs
+drm_atomic_helper_commit(); the acquire context tells it that the commit
+is a client's. Still under master_mutex: the commit's vblank wait,
+commits of the master on the same CRTC that it has to wait for (pending
+flips, a blocking commit waiting for its fences), and on a retry the
+fences of the master's planes.
+
+Without a driver that sets client_overlay, a non-master SETPLANE still
+fails with -EACCES; it is now checked after the plane, CRTC and
+framebuffer lookups, so an invalid ID gives -ENOENT first. Closing a
+file takes master_mutex only if the file owns a client plane.
+
+2. drm/sun4i: offer overlay layers to non-master clients
+
+Mark the backend layers in the sun4i_backend.client_planes mask as
+client overlays (default 0 = none; 0xa = layer 1, the lowest overlay,
+for the video, and layer 3, the topmost and the one alpha layer the
+A10/A20 backend allows above the video, for the player's on-screen
+display; 0x2 = video only), and disable them when the DRM master is
+dropped.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/gpu/drm/drm_atomic_helper.c |  39 +++-
+ drivers/gpu/drm/drm_crtc_internal.h |   1 +
+ drivers/gpu/drm/drm_file.c          |   1 +
+ drivers/gpu/drm/drm_ioctl.c         |   2 +-
+ drivers/gpu/drm/drm_plane.c         | 330 +++++++++++++++++++++++++++-
+ drivers/gpu/drm/sun4i/sun4i_drv.c   |   8 +
+ drivers/gpu/drm/sun4i/sun4i_layer.c |  15 ++
+ include/drm/drm_modeset_lock.h      |  28 +++
+ include/drm/drm_plane.h             |  48 ++++
+ 9 files changed, 466 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/drm_atomic_helper.c b/drivers/gpu/drm/drm_atomic_helper.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/drm_atomic_helper.c
++++ b/drivers/gpu/drm/drm_atomic_helper.c
+@@ -2230,6 +2230,40 @@ void drm_atomic_helper_async_commit(struct drm_device *dev,
+ }
+ EXPORT_SYMBOL(drm_atomic_helper_async_commit);
+ 
++/*
++ * The SETPLANE of a non-master client holds master_mutex (see
++ * drm_mode_setplane()), so its commit must not wait for plane fences, also
++ * not for those of other planes in the commit (e.g. the master's primary
++ * plane): it hands an unsignalled one to the caller, which waits for it
++ * without the lock and tries again. On that retry, the fences of planes that
++ * are not client overlays (the master's) are waited for by the commit.
++ */
++static bool client_fence_pending(struct drm_device *dev,
++				 struct drm_atomic_commit *state)
++{
++	struct drm_plane *plane;
++	struct drm_plane_state *new_plane_state;
++	int i;
++
++	if (!state->acquire_ctx || !state->acquire_ctx->client_nowait)
++		return false;
++
++	for_each_new_plane_in_state(state, plane, new_plane_state, i) {
++		if (state->acquire_ctx->client_wait_master &&
++		    !plane->client_overlay)
++			continue;
++		if (new_plane_state->fence &&
++		    !dma_fence_is_signaled(new_plane_state->fence)) {
++			set_fence_deadline(dev, state);
++			state->acquire_ctx->client_fence =
++				dma_fence_get(new_plane_state->fence);
++			return true;
++		}
++	}
++
++	return false;
++}
++
+ /**
+  * drm_atomic_helper_commit - commit validated state object
+  * @dev: DRM device
+@@ -2276,7 +2310,10 @@ int drm_atomic_helper_commit(struct drm_device *dev,
+ 		return ret;
+ 
+ 	if (!nonblock) {
+-		ret = drm_atomic_helper_wait_for_fences(dev, state, true);
++		if (client_fence_pending(dev, state))
++			ret = -EAGAIN;
++		else
++			ret = drm_atomic_helper_wait_for_fences(dev, state, true);
+ 		if (ret)
+ 			goto err;
+ 	}
+diff --git a/drivers/gpu/drm/drm_crtc_internal.h b/drivers/gpu/drm/drm_crtc_internal.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/drm_crtc_internal.h
++++ b/drivers/gpu/drm/drm_crtc_internal.h
+@@ -214,6 +214,7 @@ int drm_framebuffer_check_src_coords(uint32_t src_x, uint32_t src_y,
+ 				     uint32_t src_w, uint32_t src_h,
+ 				     const struct drm_framebuffer *fb);
+ void drm_fb_release(struct drm_file *file_priv);
++void drm_plane_client_release(struct drm_file *file_priv);
+ 
+ int drm_mode_addfb(struct drm_device *dev, struct drm_mode_fb_cmd *or,
+ 		   struct drm_file *file_priv);
+diff --git a/drivers/gpu/drm/drm_file.c b/drivers/gpu/drm/drm_file.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/drm_file.c
++++ b/drivers/gpu/drm/drm_file.c
+@@ -251,6 +251,7 @@ void drm_file_free(struct drm_file *file)
+ 
+ 	if (drm_core_check_feature(dev, DRIVER_MODESET)) {
+ 		drm_fb_release(file);
++		drm_plane_client_release(file);
+ 		drm_property_destroy_user_blobs(dev, file);
+ 	}
+ 
+diff --git a/drivers/gpu/drm/drm_ioctl.c b/drivers/gpu/drm/drm_ioctl.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/drm_ioctl.c
++++ b/drivers/gpu/drm/drm_ioctl.c
+@@ -686,7 +686,7 @@ static const struct drm_ioctl_desc drm_ioctls[] = {
+ 	DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETCRTC, drm_mode_getcrtc, 0),
+ 	DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETCRTC, drm_mode_setcrtc, DRM_MASTER),
+ 	DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETPLANE, drm_mode_getplane, 0),
+-	DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETPLANE, drm_mode_setplane, DRM_MASTER),
++	DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETPLANE, drm_mode_setplane, DRM_AUTH),
+ 	DRM_IOCTL_DEF(DRM_IOCTL_MODE_CURSOR, drm_mode_cursor_ioctl, DRM_MASTER),
+ 	DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETGAMMA, drm_mode_gamma_get_ioctl, 0),
+ 	DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETGAMMA, drm_mode_gamma_set_ioctl, DRM_MASTER),
+diff --git a/drivers/gpu/drm/drm_plane.c b/drivers/gpu/drm/drm_plane.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/drm_plane.c
++++ b/drivers/gpu/drm/drm_plane.c
+@@ -20,18 +20,24 @@
+  * OF THIS SOFTWARE.
+  */
+ 
++#include <linux/dma-fence.h>
++#include <linux/dma-resv.h>
+ #include <linux/export.h>
++#include <linux/sched/signal.h>
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>
+ 
+ #include <drm/drm_plane.h>
++#include <drm/drm_auth.h>
+ #include <drm/drm_drv.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_framebuffer.h>
++#include <drm/drm_gem.h>
+ #include <drm/drm_file.h>
+ #include <drm/drm_crtc.h>
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_managed.h>
++#include <drm/drm_modeset_lock.h>
+ #include <drm/drm_vblank.h>
+ 
+ #include "drm_crtc_internal.h"
+@@ -704,6 +710,10 @@ void drm_plane_cleanup(struct drm_plane *plane)
+ 	if (plane->state && plane->funcs->atomic_destroy_state)
+ 		plane->funcs->atomic_destroy_state(plane, plane->state);
+ 
++	/* the plane is destroyed: drop the reference it holds */
++	if (plane->client_fb)
++		drm_framebuffer_put(plane->client_fb);
++
+ 	kfree(plane->name);
+ 
+ 	memset(plane, 0, sizeof(*plane));
+@@ -1103,6 +1113,18 @@ static int __setplane_atomic(struct drm_plane *plane,
+ 					  src_x, src_y, src_w, src_h, ctx);
+ }
+ 
++static int drm_plane_client_check(struct drm_plane *plane,
++				  struct drm_file *file_priv,
++				  struct drm_framebuffer *fb);
++
++/*
++ * @client: the non-master file of a client SETPLANE, else NULL. Instead of
++ * waiting for an unsignalled plane fence, its commit fails with -EAGAIN and
++ * *@fence holds a reference to that fence, which the caller puts; else
++ * *@fence is NULL. @waited: the caller has waited for such a fence; the
++ * commit then waits for those of the master's planes (see
++ * &drm_modeset_acquire_ctx.client_wait_master).
++ */
+ static int setplane_internal(struct drm_plane *plane,
+ 			     struct drm_crtc *crtc,
+ 			     struct drm_framebuffer *fb,
+@@ -1110,7 +1132,9 @@ static int setplane_internal(struct drm_plane *plane,
+ 			     uint32_t crtc_w, uint32_t crtc_h,
+ 			     /* src_{x,y,w,h} values are 16.16 fixed point */
+ 			     uint32_t src_x, uint32_t src_y,
+-			     uint32_t src_w, uint32_t src_h)
++			     uint32_t src_w, uint32_t src_h,
++			     struct drm_file *client, bool waited,
++			     struct dma_fence **fence)
+ {
+ 	struct drm_modeset_acquire_ctx ctx;
+ 	int ret;
+@@ -1118,20 +1142,266 @@ static int setplane_internal(struct drm_plane *plane,
+ 	DRM_MODESET_LOCK_ALL_BEGIN(plane->dev, ctx,
+ 				   DRM_MODESET_ACQUIRE_INTERRUPTIBLE, ret);
+ 
+-	if (drm_drv_uses_atomic_modeset(plane->dev))
++	ctx.client_nowait = client != NULL;
++	ctx.client_wait_master = waited;
++	/* Set only with -EAGAIN, which ends the loop; defensive. */
++	dma_fence_put(ctx.client_fence);
++	ctx.client_fence = NULL;
++
++	/*
++	 * Under the modeset locks, so that no commit of the master changes
++	 * the plane between the check and the commit; repeated after a
++	 * backoff.
++	 */
++	if (client)
++		ret = drm_plane_client_check(plane, client, fb);
++	if (!ret && drm_drv_uses_atomic_modeset(plane->dev))
+ 		ret = __setplane_atomic(plane, crtc, fb,
+ 					crtc_x, crtc_y, crtc_w, crtc_h,
+ 					src_x, src_y, src_w, src_h, &ctx);
+-	else
++	else if (!ret)
+ 		ret = __setplane_internal(plane, crtc, fb,
+ 					  crtc_x, crtc_y, crtc_w, crtc_h,
+ 					  src_x, src_y, src_w, src_h, &ctx);
+ 
+ 	DRM_MODESET_LOCK_ALL_END(plane->dev, ctx, ret);
+ 
++	*fence = ctx.client_fence;
++
+ 	return ret;
+ }
+ 
++/* A client may only show framebuffers it created itself. */
++static bool drm_plane_client_owns_fb(struct drm_file *file_priv,
++				     struct drm_framebuffer *fb)
++{
++	struct drm_framebuffer *f;
++	bool found = false;
++
++	mutex_lock(&file_priv->fbs_lock);
++	list_for_each_entry(f, &file_priv->fbs, filp_head) {
++		if (f == fb) {
++			found = true;
++			break;
++		}
++	}
++	mutex_unlock(&file_priv->fbs_lock);
++
++	return found;
++}
++
++/*
++ * Wait for the write fences of a framebuffer (the ones its commit waits for);
++ * 0, or a negative error code from an interrupted wait.
++ */
++static int drm_plane_client_fb_fences(struct drm_framebuffer *fb)
++{
++	unsigned int i;
++	long ret;
++
++	for (i = 0; i < fb->format->num_planes; i++) {
++		if (!fb->obj[i])
++			continue;
++		ret = dma_resv_wait_timeout(fb->obj[i]->resv,
++					    DMA_RESV_USAGE_WRITE, true,
++					    MAX_SCHEDULE_TIMEOUT);
++		if (ret < 0)
++			return ret;
++	}
++
++	return 0;
++}
++
++/*
++ * Take master_mutex for a SETPLANE on a client overlay plane. For a client,
++ * wait for the write fences of its framebuffer first, without the lock, so
++ * that a slow producer of the picture does not hold up master changes. The
++ * commit does not wait for a fence that comes later; see drm_mode_setplane().
++ */
++static int drm_plane_client_lock(struct drm_device *dev,
++				 struct drm_file *file_priv,
++				 struct drm_framebuffer *fb)
++{
++	int ret;
++
++	if (fb && !drm_is_current_master(file_priv)) {
++		ret = drm_plane_client_fb_fences(fb);
++		if (ret)
++			return ret;
++	}
++
++	return mutex_lock_interruptible(&dev->master_mutex);
++}
++
++/* Set or clear the owner of a client plane and the framebuffer it set. */
++static void drm_plane_client_set_owner(struct drm_plane *plane,
++				       struct drm_file *owner,
++				       struct drm_framebuffer *fb)
++{
++	lockdep_assert_held(&plane->dev->master_mutex);
++
++	if (fb)
++		drm_framebuffer_get(fb);
++	if (plane->client_fb)
++		drm_framebuffer_put(plane->client_fb);
++	plane->client_owner = owner;
++	plane->client_fb = fb;
++}
++
++/*
++ * Does the plane show a framebuffer other than the one @file_priv set on it?
++ * Compared with the referenced client_fb, not with the file's framebuffer
++ * list: after CLOSEFB the framebuffer stays on the plane but leaves the list.
++ */
++static bool drm_plane_shows_other_fb(struct drm_plane *plane,
++				     struct drm_file *file_priv)
++{
++	drm_modeset_lock_assert_held(&plane->mutex);
++
++	return plane->state && plane->state->fb &&
++	       (plane->client_owner != file_priv ||
++		plane->state->fb != plane->client_fb);
++}
++
++/*
++ * A non-master client may only show its own framebuffers on a driver-designated
++ * overlay plane, only while the master it opened the device under is the
++ * current one (not after a switch to another X server), and only on a plane
++ * that is idle or already its own. Only the owner may disable it. An owner
++ * whose plane was turned off by someone else (master, RMFB) no longer blocks
++ * others; an owner whose plane the master has taken over by other means than
++ * SETPLANE (e.g. an atomic commit) loses its ownership, unless the plane still
++ * shows the owner's framebuffer.
++ */
++static int drm_plane_client_check(struct drm_plane *plane,
++				  struct drm_file *file_priv,
++				  struct drm_framebuffer *fb)
++{
++	struct drm_device *dev = plane->dev;
++
++	lockdep_assert_held(&dev->master_mutex);
++	drm_modeset_lock_assert_held(&plane->mutex);
++
++	if (!plane->client_overlay || plane->type != DRM_PLANE_TYPE_OVERLAY ||
++	    !drm_drv_uses_atomic_modeset(dev))
++		return -EACCES;
++	if (!dev->master || file_priv->master != dev->master)
++		return -EACCES;
++	/*
++	 * Its own framebuffer; after a CLOSEFB also the closed one, while the
++	 * plane still shows it (not after an RMFB, which turned the plane off).
++	 */
++	if (fb && !(plane->client_owner == file_priv && fb == plane->client_fb &&
++		    plane->state && plane->state->fb == fb) &&
++	    !drm_plane_client_owns_fb(file_priv, fb))
++		return -EACCES;
++	if (drm_plane_shows_other_fb(plane, file_priv)) {
++		if (plane->client_owner == file_priv)
++			drm_plane_client_set_owner(plane, NULL, NULL);
++		return -EBUSY;
++	}
++	if (plane->client_owner != file_priv && !fb)
++		return -EACCES;
++
++	return 0;
++}
++
++/*
++ * End the ownership of the client planes of @owner (of all owners and of
++ * planes left without one if NULL), and disable those that still show the
++ * framebuffer their owner set. Compare with the referenced client_fb: the
++ * owner's fbs list must not be walked here, its file may be closing. If
++ * disabling fails, a master drop keeps the ownership, so that the next one
++ * tries again; a closing file leaves the plane without an owner but keeps
++ * client_fb, so that the next master drop tries again.
++ */
++static void drm_plane_client_disable(struct drm_device *dev,
++				     struct drm_file *owner)
++{
++	struct drm_modeset_acquire_ctx ctx;
++	struct drm_plane *plane;
++	int ret;
++
++	lockdep_assert_held(&dev->master_mutex);
++
++	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
++	drm_for_each_plane(plane, dev) {
++		if (!plane->client_fb ||
++		    (owner && plane->client_owner != owner))
++			continue;
++		if (plane->state && plane->state->fb &&
++		    plane->state->fb == plane->client_fb) {
++			ret = plane->funcs->disable_plane(plane, &ctx);
++			if (ret == -EDEADLK)
++				break;
++			if (ret) {
++				drm_warn(dev, "failed to disable client overlay plane %s: %d\n",
++					 plane->name, ret);
++				if (owner)
++					drm_plane_client_set_owner(plane, NULL,
++								   plane->client_fb);
++				continue;
++			}
++		}
++		drm_plane_client_set_owner(plane, NULL, NULL);
++	}
++	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
++}
++
++/* Called from drm_file_free() after drm_fb_release(). */
++void drm_plane_client_release(struct drm_file *file_priv)
++{
++	struct drm_device *dev = file_priv->minor->dev;
++	struct drm_plane *plane;
++	bool owner = false;
++
++	/*
++	 * Only this file sets itself as an owner, and it is being freed: if
++	 * it owns no plane now, it cannot become an owner, and the common
++	 * case needs no lock. drm_fb_release() has taken the file's
++	 * framebuffers off the screen; a framebuffer closed with CLOSEFB
++	 * while on the plane is disabled here.
++	 */
++	drm_for_each_plane(plane, dev)
++		if (READ_ONCE(plane->client_owner) == file_priv)
++			owner = true;
++	if (!owner)
++		return;
++
++	mutex_lock(&dev->master_mutex);
++	drm_plane_client_disable(dev, file_priv);
++	mutex_unlock(&dev->master_mutex);
++}
++
++/**
++ * drm_plane_client_disable_all - disable overlay planes shown by non-masters
++ * @dev: DRM device
++ *
++ * Drivers that set &drm_plane.client_overlay call this from their
++ * &drm_driver.master_drop hook, so a client's plane does not stay on screen
++ * when the master goes away (e.g. VT switch). The client loses the plane: its
++ * SETPLANE gets -EACCES until its own master is the current one again, and a
++ * SETPLANE with a framebuffer then claims the plane again. Only planes that
++ * still show the framebuffer their owner set are disabled, also those whose
++ * owner's file closed while disabling failed. If disabling fails, the plane
++ * stays on screen until the next master drop tries again. Called with
++ * &drm_device.master_mutex held.
++ */
++void drm_plane_client_disable_all(struct drm_device *dev)
++{
++	struct drm_plane *plane;
++	bool any = false;
++
++	lockdep_assert_held(&dev->master_mutex);
++
++	drm_for_each_plane(plane, dev)
++		if (plane->client_fb)
++			any = true;
++	if (any)
++		drm_plane_client_disable(dev, NULL);
++}
++EXPORT_SYMBOL(drm_plane_client_disable_all);
++
+ int drm_mode_setplane(struct drm_device *dev, void *data,
+ 		      struct drm_file *file_priv)
+ {
+@@ -1139,6 +1409,8 @@ int drm_mode_setplane(struct drm_device *dev, void *data,
+ 	struct drm_plane *plane;
+ 	struct drm_crtc *crtc = NULL;
+ 	struct drm_framebuffer *fb = NULL;
++	struct dma_fence *fence;
++	bool client, locked, waited = false;
+ 	int ret;
+ 
+ 	if (!drm_core_check_feature(dev, DRIVER_MODESET))
+@@ -1172,12 +1444,62 @@ int drm_mode_setplane(struct drm_device *dev, void *data,
+ 		}
+ 	}
+ 
++	/*
++	 * The IOCTL is DRM_AUTH; anything but a client overlay needs master.
++	 * master_mutex is held across the (vblank-synchronous) commit on
++	 * client overlays, so a racing master drop cannot leave a client plane
++	 * on screen. Meanwhile opening and closing files of the device and
++	 * master changes wait: about one frame, longer on a stalled CRTC or
++	 * while a commit of the master waits for its fences. The fences of a
++	 * client's framebuffer are waited for before; if the commit finds an
++	 * unsignalled plane fence (also one of another plane in the commit),
++	 * it fails with -EAGAIN, and the lock is dropped to wait for it. The
++	 * retry waits for new fences of the master's planes under the lock,
++	 * like a commit of the master, so the master cannot starve the client.
++	 */
++	locked = plane->client_overlay;
++retry:
++	if (locked) {
++		ret = drm_plane_client_lock(dev, file_priv, fb);
++		if (ret) {
++			locked = false;
++			goto out;
++		}
++	}
++	client = !drm_is_current_master(file_priv);
++	if (client && !locked) {
++		ret = -EACCES;
++		goto out;
++	}
++
+ 	ret = setplane_internal(plane, crtc, fb,
+ 				plane_req->crtc_x, plane_req->crtc_y,
+ 				plane_req->crtc_w, plane_req->crtc_h,
+ 				plane_req->src_x, plane_req->src_y,
+-				plane_req->src_w, plane_req->src_h);
++				plane_req->src_w, plane_req->src_h,
++				client ? file_priv : NULL, waited, &fence);
++	if (ret == -EAGAIN && fence) {
++		mutex_unlock(&dev->master_mutex);
++		ret = dma_fence_wait(fence, true);
++		dma_fence_put(fence);
++		if (!ret && signal_pending(current))
++			ret = -ERESTARTSYS;
++		if (ret) {
++			locked = false;
++			goto out;
++		}
++		waited = true;
++		goto retry;
++	}
++	dma_fence_put(fence);
+ 
++	/* A master taking over or disabling the plane ends client ownership. */
++	if (locked && !ret)
++		drm_plane_client_set_owner(plane, client && fb ? file_priv : NULL,
++					   client ? fb : NULL);
++out:
++	if (locked)
++		mutex_unlock(&dev->master_mutex);
+ 	if (fb)
+ 		drm_framebuffer_put(fb);
+ 
+diff --git a/drivers/gpu/drm/sun4i/sun4i_drv.c b/drivers/gpu/drm/sun4i/sun4i_drv.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_drv.c
++++ b/drivers/gpu/drm/sun4i/sun4i_drv.c
+@@ -22,6 +22,7 @@
+ #include <drm/drm_gem_dma_helper.h>
+ #include <drm/drm_module.h>
+ #include <drm/drm_of.h>
++#include <drm/drm_plane.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_vblank.h>
+@@ -44,6 +45,12 @@ static int drm_sun4i_gem_dumb_create(struct drm_file *file_priv,
+ 
+ DEFINE_DRM_GEM_DMA_FOPS(sun4i_drv_fops);
+ 
++static void sun4i_drv_master_drop(struct drm_device *drm,
++				  struct drm_file *file_priv)
++{
++	drm_plane_client_disable_all(drm);
++}
++
+ static const struct drm_driver sun4i_drv_driver = {
+ 	.driver_features	= DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
+ 
+@@ -53,6 +60,7 @@ static const struct drm_driver sun4i_drv_driver = {
+ 	.desc			= "Allwinner sun4i Display Engine",
+ 	.major			= 1,
+ 	.minor			= 0,
++	.master_drop		= sun4i_drv_master_drop,
+ 
+ 	/* GEM Operations */
+ 	DRM_GEM_DMA_DRIVER_OPS_WITH_DUMB_CREATE(drm_sun4i_gem_dumb_create),
+diff --git a/drivers/gpu/drm/sun4i/sun4i_layer.c b/drivers/gpu/drm/sun4i/sun4i_layer.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_layer.c
++++ b/drivers/gpu/drm/sun4i/sun4i_layer.c
+@@ -6,6 +6,8 @@
+  * Maxime Ripard <maxime.ripard@free-electrons.com>
+  */
+ 
++#include <linux/module.h>
++
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_blend.h>
+@@ -187,6 +189,16 @@ static const uint64_t sun4i_layer_modifiers[] = {
+ 	DRM_FORMAT_MOD_INVALID
+ };
+ 
++/*
++ * Overlay layers an authenticated non-master client (e.g. a video player
++ * under X) may show with SETPLANE, by layer id. Off by default: any such
++ * client could then cover the screen. 0xa = layer 1 (video, lowest overlay)
++ * and layer 3 (OSD, topmost). Layer 0 is the primary and never eligible.
++ */
++static unsigned int client_planes;
++module_param(client_planes, uint, 0444);
++MODULE_PARM_DESC(client_planes, "Bitmask of overlay layers non-master clients may use (default 0 = none, 0xa = layers 1 and 3)");
++
+ static struct sun4i_layer *sun4i_layer_init_one(struct drm_device *drm,
+ 						struct sun4i_backend *backend,
+ 						enum drm_plane_type type,
+@@ -228,6 +240,9 @@ static struct sun4i_layer *sun4i_layer_init_one(struct drm_device *drm,
+ 	drm_plane_create_zpos_property(&layer->plane, layer->id,
+ 				       0, SUN4I_BACKEND_NUM_LAYERS - 1);
+ 
++	layer->plane.client_overlay = type == DRM_PLANE_TYPE_OVERLAY &&
++				      (client_planes & BIT(id));
++
+ 	return layer;
+ }
+ 
+diff --git a/include/drm/drm_modeset_lock.h b/include/drm/drm_modeset_lock.h
+index 111111111111..222222222222 100644
+--- a/include/drm/drm_modeset_lock.h
++++ b/include/drm/drm_modeset_lock.h
+@@ -28,6 +28,7 @@
+ #include <linux/stackdepot.h>
+ #include <linux/ww_mutex.h>
+ 
++struct dma_fence;
+ struct drm_modeset_lock;
+ 
+ /**
+@@ -38,6 +39,12 @@ struct drm_modeset_lock;
+  * @locked: list of held locks
+  * @trylock_only: trylock mode used in atomic contexts/panic notifiers
+  * @interruptible: whether interruptible locking should be used.
++ * @client_nowait: the commit is a client SETPLANE that holds master_mutex;
++ *	drm_atomic_helper_commit() does not wait for its plane fences
++ * @client_fence: when such a commit failed with -EAGAIN, the unsignalled
++ *	plane fence it found, with a reference for the caller
++ * @client_wait_master: such a commit waits for the fences of planes that
++ *	are not client overlays
+  *
+  * Each thread competing for a set of locks must use one acquire
+  * ctx.  And if any lock fxn returns -EDEADLK, it must backoff and
+@@ -72,6 +79,27 @@ struct drm_modeset_acquire_ctx {
+ 
+ 	/* Perform interruptible waits on this context. */
+ 	bool interruptible;
++
++	/*
++	 * Set for the SETPLANE of a non-master client on a client overlay
++	 * plane, whose caller holds &drm_device.master_mutex:
++	 * drm_atomic_helper_commit() then does not wait for an unsignalled
++	 * plane fence, but stores a reference to it in @client_fence and
++	 * fails with -EAGAIN.
++	 */
++	bool client_nowait;
++
++	/* See @client_nowait; the caller waits for it and puts it. */
++	struct dma_fence *client_fence;
++
++	/*
++	 * Set on the retry of such a commit after the caller has waited for
++	 * a fence: it then waits for the fences of the master's planes (no
++	 * client overlay) like a commit of the master, so that a master that
++	 * keeps rendering into its plane cannot starve the client. Fences on
++	 * client overlay planes are still handed to the caller.
++	 */
++	bool client_wait_master;
+ };
+ 
+ /**
+diff --git a/include/drm/drm_plane.h b/include/drm/drm_plane.h
+index 111111111111..222222222222 100644
+--- a/include/drm/drm_plane.h
++++ b/include/drm/drm_plane.h
+@@ -835,6 +835,52 @@ struct drm_plane {
+ 	 * @kmsg_panic: Used to register a panic notifier for this plane
+ 	 */
+ 	struct kmsg_dumper kmsg_panic;
++
++	/**
++	 * @client_overlay:
++	 *
++	 * Driver opt-in (atomic drivers only): an authenticated client that
++	 * is not the master may show this overlay plane with the legacy
++	 * SETPLANE IOCTL while its own master is the current one, e.g. a
++	 * video player under an X server that keeps the primary plane. One
++	 * client at a time; the plane is disabled when the master is dropped
++	 * (see drm_plane_client_disable_all()). Only
++	 * drm_atomic_helper_commit() honours
++	 * &drm_modeset_acquire_ctx.client_nowait; with another commit
++	 * function the client's commit waits for its fences under
++	 * master_mutex.
++	 */
++	bool client_overlay;
++
++	/**
++	 * @client_owner:
++	 *
++	 * Non-master file currently showing this @client_overlay plane, or
++	 * NULL (also while @client_fb is left from an owner whose file closed
++	 * while disabling the plane failed). Protected by
++	 * &drm_device.master_mutex.
++	 */
++	struct drm_file *client_owner;
++
++	/**
++	 * @client_fb:
++	 *
++	 * Framebuffer that @client_owner last set on this plane, with a
++	 * reference held while the plane has an owner (see below for the one
++	 * case without), or NULL. The reference
++	 * is dropped when the ownership ends: a SETPLANE by the owner that
++	 * sets or disables the plane or gets -EBUSY, a SETPLANE by the master
++	 * or by another client, the close of the owner's file,
++	 * drm_plane_client_disable_all(), and drm_plane_cleanup(). After an
++	 * RMFB of this framebuffer the plane is off but the reference stays
++	 * until one of these; the owner cannot set it again. The plane counts
++	 * as the owner's while it shows this framebuffer, also after a CLOSEFB
++	 * of it, and the close of the owner's file disables it then. If that
++	 * fails, the reference stays without an owner until the plane is set
++	 * or the next master drop disables it. Protected by
++	 * &drm_device.master_mutex.
++	 */
++	struct drm_framebuffer *client_fb;
+ };
+ 
+ #define obj_to_plane(x) container_of(x, struct drm_plane, base)
+@@ -964,6 +1010,8 @@ static inline u32 drm_plane_mask(const struct drm_plane *plane)
+ struct drm_plane * drm_plane_from_index(struct drm_device *dev, int idx);
+ void drm_plane_force_disable(struct drm_plane *plane);
+ 
++void drm_plane_client_disable_all(struct drm_device *dev);
++
+ int drm_mode_plane_set_obj_prop(struct drm_plane *plane,
+ 				       struct drm_property *property,
+ 				       uint64_t value);
+-- 
+Armbian

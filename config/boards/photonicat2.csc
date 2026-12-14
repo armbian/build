@@ -21,10 +21,10 @@ enable_extension "uboot-btrfs"
 
 # Mainline U-Boot
 function post_family_config__photonicat2_mainline_uboot() {
-	display_alert "$BOARD" "Using Mainline U-Boot v2026.04" "info"
+	display_alert "$BOARD" "Using Mainline U-Boot v2026.10" "info"
 	declare -g BOOTSOURCE='https://github.com/u-boot/u-boot.git'
-	declare -g BOOTBRANCH='tag:v2026.04'
-	declare -g BOOTPATCHDIR='v2026.04'
+	declare -g BOOTBRANCH='tag:v2026.10'
+	declare -g BOOTPATCHDIR='v2026.10'
 	declare -g BOOTDIR="u-boot-${BOARD}"
 
 	# Use binman for Mainline U-Boot
@@ -37,6 +37,13 @@ function post_family_config__photonicat2_mainline_uboot() {
 	function write_uboot_platform() {
 		dd "if=$1/u-boot-rockchip.bin" "of=$2" bs=32k seek=1 conv=notrunc status=none
 	}
+}
+
+# Enable PCIe ASPM L1 on the Wi-Fi card and NVMe SSD. The kernel default policy is performance.
+# Saves 0.33 W on battery. The root ports have no L1 substates, so powersupersave gains nothing.
+function pre_install_kernel_debs__photonicat2_pcie_aspm() {
+	display_alert "$BOARD" "Enabling PCIe ASPM powersave policy" "info"
+	run_host_command_logged echo "extraargs=pcie_aspm.policy=powersave" ">>" "${SDCARD}"/boot/armbianEnv.txt
 }
 
 # Install USB hub watchdog (recovers onboard USB hubs after warm-reboot drop)

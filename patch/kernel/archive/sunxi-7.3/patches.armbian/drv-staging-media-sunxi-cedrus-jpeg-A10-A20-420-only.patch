@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "D.R.racer" <drracer@seznam.cz>
+Date: Mon, 14 Dec 2026 10:41:17 +0100
+Subject: media: cedrus: accept only 4:2:0 JPEGs on the A10/A20
+
+The JPEG decoder sets VE_DEC_MPEG_CTRL_JPEG_FORCE_420 for 4:2:2 and
+4:4:4 input, so that the VE writes 4:2:0 chroma into the NV12_32L32
+CAPTURE buffer. The A20 VE writes such JPEGs as tiled 4:2:2 regardless
+of that bit, with twice the chroma the buffer has room for. On an A20,
+a 4:2:2 or 4:4:4 1280x720 JPEG made the VE write 440 KiB past the end
+of the CAPTURE buffer, and a 640x480 4:2:2 webcam frame 140 KiB. The
+data past the end is the rest of a tiled 4:2:2 chroma plane. The A10
+has the same VE and is assumed to behave the same.
+
+Refuse subsamplings other than 4:2:0 on the A10/A20 before the VE is
+programmed; such frames complete with V4L2_BUF_FLAG_ERROR. 4:2:0
+decoding is unchanged.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/staging/media/sunxi/cedrus/cedrus.c      | 2 ++
+ drivers/staging/media/sunxi/cedrus/cedrus.h      | 7 +++++++
+ drivers/staging/media/sunxi/cedrus/cedrus_hw.c   | 1 +
+ drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c | 7 +++++++
+ 4 files changed, 17 insertions(+)
+
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.c b/drivers/staging/media/sunxi/cedrus/cedrus.c
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.c
+@@ -712,6 +712,7 @@ static const struct cedrus_variant sun4i_a10_cedrus_variant = {
+ 			  CEDRUS_CAPABILITY_H264_DEC |
+ 			  CEDRUS_CAPABILITY_VP8_DEC,
+ 	.mod_rate	= 320000000,
++	.jpeg_420_only	= true,
+ };
+ 
+ static const struct cedrus_variant sun5i_a13_cedrus_variant = {
+@@ -727,6 +728,7 @@ static const struct cedrus_variant sun7i_a20_cedrus_variant = {
+ 			  CEDRUS_CAPABILITY_H264_DEC |
+ 			  CEDRUS_CAPABILITY_VP8_DEC,
+ 	.mod_rate	= 320000000,
++	.jpeg_420_only	= true,
+ };
+ 
+ static const struct cedrus_variant sun8i_a33_cedrus_variant = {
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.h b/drivers/staging/media/sunxi/cedrus/cedrus.h
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
+@@ -204,6 +204,12 @@ struct cedrus_variant {
+ 	bool		quirk_no_sram;
+ 	u8		enc_addr_shift;
+ 	bool		enc_size_8px;
++	/*
++	 * The A10/A20 VE ignores VE_DEC_MPEG_CTRL_JPEG_FORCE_420 and writes 4:2:2
++	 * and 4:4:4 JPEGs as tiled 4:2:2, twice the chroma that NV12_32L32 has
++	 * room for, past the end of the CAPTURE buffer.
++	 */
++	bool		jpeg_420_only;
+ };
+ 
+ struct cedrus_dev {
+@@ -238,6 +244,7 @@ struct cedrus_dev {
+ 	unsigned int		capabilities;
+ 	u8			enc_addr_shift;
+ 	bool			enc_size_8px;
++	bool			jpeg_420_only;
+ 
+ 	struct delayed_work	watchdog_work;
+ };
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+@@ -291,6 +291,7 @@ int cedrus_hw_probe(struct cedrus_dev *dev)
+ 	dev->capabilities = variant->capabilities;
+ 	dev->enc_addr_shift = variant->enc_addr_shift;
+ 	dev->enc_size_8px = variant->enc_size_8px;
++	dev->jpeg_420_only = variant->jpeg_420_only;
+ 
+ 	irq_dec = platform_get_irq(dev->pdev, 0);
+ 	if (irq_dec <= 0)
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c b/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
+@@ -188,6 +188,13 @@ static int cedrus_jpeg_check_header(struct cedrus_ctx *ctx,
+ 		return -EINVAL;
+ 	}
+ 
++	if (ctx->dev->jpeg_420_only &&
++	    *subsampling != VE_DEC_MPEG_TRIGGER_CHROMA_FMT_420) {
++		dev_err_ratelimited(dev, "JPEG: subsampling %06x not supported, only 4:2:0\n",
++				    index);
++		return -EINVAL;
++	}
++
+ 	/*
+ 	 * The table selectors come straight from the bitstream and are not
+ 	 * range checked by the parser. Only interleaved three-component
+-- 
+Armbian

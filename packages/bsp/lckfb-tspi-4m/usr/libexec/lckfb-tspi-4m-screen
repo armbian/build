@@ -1,0 +1,126 @@
+#!/bin/sh
+# LCKFB TaishanPi 4M: detect which official MIPI DSI screen is attached
+# and enable the matching device tree overlay.
+#
+# The board has two DSI connectors. Each has its own touch controller bus,
+# enabled in the base device tree for this: I2C6 for DSI0 and I2C5 for
+# DSI1. The 10.1in screen has a Goodix GT911 (0x5d, or 0x14 depending on
+# the INT level when it left reset), the 3.1in screen a Hynitron CST128
+# at 0x38. Only one screen can be driven (one free video port), so DSI0
+# wins if both connectors have one.
+#
+# Only the dsi0-*/dsi1-* entry of "overlays=" in armbianEnv.txt is
+# changed, and only to an overlay that exists for the running kernel. If
+# the result differs from the current setting, the file is updated and the
+# board reboots once. Set SCREEN_AUTODETECT=no in
+# /etc/default/lckfb-tspi-4m-screen to choose the overlay by hand.
+
+ENV=/boot/armbianEnv.txt
+STATE=/var/lib/lckfb-tspi-4m-screen
+# automatic reboots in a row without the result settling
+REBOOTS=/var/lib/lckfb-tspi-4m-screen.reboots
+MAX_REBOOTS=2
+PREFIX=lckfb-tspi-4m
+SCREEN_AUTODETECT=yes
+[ -r /etc/default/lckfb-tspi-4m-screen ] && . /etc/default/lckfb-tspi-4m-screen
+[ "$SCREEN_AUTODETECT" = yes ] || exit 0
+# Booted through UEFI firmware: the device tree comes from the firmware and
+# the overlays in armbianEnv.txt are not applied.
+[ -d /sys/firmware/efi ] && exit 0
+[ -w "$ENV" ] || exit 0
+command -v i2ctransfer > /dev/null || exit 0
+
+# connector name and I2C bus number
+probe() {
+	conn=$1 bus=$2
+	for a in 0x5d 0x14; do
+		# Goodix product id register 0x8140 ("911")
+		if i2ctransfer -f -y "$bus" w2@$a 0x81 0x40 r4 > /dev/null 2>&1; then
+			echo "$conn-c41409463"
+			return 0
+		fi
+	done
+	return 1
+}
+
+overlay_exists() {
+	for d in /boot/dtb/rockchip/overlay /boot/dtb-*/rockchip/overlay; do
+		[ -f "$d/$PREFIX-$1.dtbo" ] && return 0
+	done
+	return 1
+}
+
+detect() {
+	want=""
+	for c in "dsi0 6" "dsi1 5"; do
+		# shellcheck disable=SC2086
+		w=$(probe $c) || continue
+		if overlay_exists "$w"; then
+			want=$w
+		else
+			echo "lckfb-tspi-4m-screen: found '$w', but there is no overlay for it"
+		fi
+		break
+	done
+}
+
+cur=$(sed -n 's/^overlays=//p' "$ENV" | tail -n1)
+others=""
+have=""
+for o in $cur; do
+	case "$o" in
+		dsi0-* | dsi1-*) have="$o" ;;
+		*) others="$others $o" ;;
+	esac
+done
+
+# Finding nothing removes a configured overlay, and with it a working
+# display. One failed I2C transfer early in boot must not be enough for
+# that, so ask again before believing it.
+detect
+if [ -z "$want" ] && [ -n "$have" ]; then
+	for try in 1 2 3; do
+		sleep 1
+		detect
+		[ -n "$want" ] && break
+	done
+fi
+echo "lckfb-tspi-4m-screen: detected '${want:-none}', configured '${have:-none}'"
+[ "$want" = "$have" ] && { rm -f "$STATE" "$REBOOTS"; exit 0; }
+
+# Detection that flips between results on every boot (a loose cable, say)
+# must not keep the board rebooting: stop after a few reboots in a row.
+n=$(cat "$REBOOTS" 2>/dev/null || echo 0)
+case "$n" in *[!0-9]* | "") n=0 ;; esac
+if [ "$n" -ge "$MAX_REBOOTS" ]; then
+	echo "lckfb-tspi-4m-screen: $n reboots in a row without a stable result, leaving it alone"
+	exit 0
+fi
+
+# Reboot at most once for the same decision, so a screen the detection
+# gets wrong cannot cause a reboot loop.
+if [ -f "$STATE" ] && [ "$(cat "$STATE")" = "$want" ]; then
+	echo "lckfb-tspi-4m-screen: already tried '${want:-none}', leaving it alone"
+	exit 0
+fi
+
+new=$(echo "$others ${want}" | xargs)
+# Record the decision only once the file really says so.
+if grep -q '^overlays=' "$ENV"; then
+	sed -i "s/^overlays=.*/overlays=$new/" "$ENV"
+else
+	echo "overlays=$new" >> "$ENV"
+fi
+if [ "$(sed -n 's/^overlays=//p' "$ENV" | tail -n1)" != "$new" ]; then
+	echo "lckfb-tspi-4m-screen: could not update $ENV, not rebooting"
+	exit 1
+fi
+mkdir -p "$(dirname "$STATE")"
+echo "$want" > "$STATE"
+if ! echo $((n + 1)) > "$REBOOTS"; then
+	echo "lckfb-tspi-4m-screen: could not record the reboot count in $REBOOTS, not rebooting"
+	exit 1
+fi
+sync
+echo "lckfb-tspi-4m-screen: overlays set to '$new', rebooting"
+systemctl --no-block reboot

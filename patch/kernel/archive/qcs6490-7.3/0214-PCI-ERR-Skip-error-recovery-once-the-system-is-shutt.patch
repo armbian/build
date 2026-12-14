@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xilin Wu <sophon@radxa.com>
+Date: Mon, 16 Nov 2026 21:58:10 +0800
+Subject: PCI/ERR: Skip error recovery once the system is shutting down
+
+An error reported while the system is shutting down can deadlock the
+shutdown path. device_shutdown() holds the device lock of the Port it is
+shutting down, and pcie_portdrv_shutdown() then removes the port
+services, which synchronously frees the shared PME/AER IRQ and waits for
+its threaded handler. If that handler is running error recovery at that
+point, the reset path tries to take the lock of the same Port in
+__pci_bus_lock() and neither side can make progress:
+
+  INFO: task shutdown:1 blocked for more than 122 seconds.
+  Call trace:
+   __synchronize_irq+0x9c/0xe0
+   free_irq+0x10c/0x320
+   pcie_pme_remove+0x68/0xa0
+   pcie_port_bus_remove+0x38/0x60
+   ...
+   pcie_portdrv_shutdown+0x38/0xa0
+   pci_device_shutdown+0x3c/0x90
+   device_shutdown+0x124/0x240
+
+  INFO: task irq/235-aerdrv:226 blocked for more than 122 seconds.
+  Call trace:
+   mutex_lock+0x6c/0x90
+   __pci_bus_lock+0x34/0xd8
+   pci_slot_reset+0xe8/0x130
+   pci_reset_bridge+0x180/0x1e8
+   pci_bus_error_reset+0x1c/0x30
+   aer_root_reset+0x148/0x260
+   pcie_do_recovery+0x220/0x420
+   aer_isr_one_error_type+0x214/0x360
+
+  INFO: task irq/235-aerdrv:226 is blocked on a mutex likely owned by task shutdown:1.
+
+This was hit on a SC8280XP board when a Wi-Fi endpoint reported an
+Unsupported Request while its driver was being shut down.
+
+Recovering devices that are about to be shut down or powered off is
+pointless anyway, so bail out of pcie_do_recovery() when the system is
+halting, powering off or restarting.
+
+Fixes: a4e772898f8b ("PCI: Add missing bridge lock to pci_bus_lock()")
+Signed-off-by: Xilin Wu <sophon@radxa.com>
+(cherry picked from commit f64906a5b67cb864cf9546133234ae8cc8600d17)
+Signed-off-by: SuperKali <hello@superkali.me>
+---
+ drivers/pci/pcie/err.c | 13 ++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/drivers/pci/pcie/err.c b/drivers/pci/pcie/err.c
+index 111111111111..222222222222 100644
+--- a/drivers/pci/pcie/err.c
++++ b/drivers/pci/pcie/err.c
+@@ -216,6 +216,19 @@ pci_ers_result_t pcie_do_recovery(struct pci_dev *dev,
+ 	pci_ers_result_t status = PCI_ERS_RESULT_CAN_RECOVER;
+ 	struct pci_host_bridge *host = pci_find_host_bridge(dev->bus);
+ 
++	/*
++	 * Once the system is going down, device_shutdown() holds the device
++	 * lock of the device being shut down while its driver tears down,
++	 * e.g. a Port synchronously freeing the IRQ this recovery runs from.
++	 * Recovery takes the same locks, so it would deadlock, and there is
++	 * nothing left worth recovering anyway.
++	 */
++	if (system_state == SYSTEM_HALT || system_state == SYSTEM_POWER_OFF ||
++	    system_state == SYSTEM_RESTART) {
++		pci_info(dev, "skipping error recovery during system shutdown\n");
++		return PCI_ERS_RESULT_DISCONNECT;
++	}
++
+ 	/*
+ 	 * If the error was detected by a Root Port, Downstream Port, RCEC,
+ 	 * or RCiEP, recovery runs on the device itself.  For Ports, that
+-- 
+Armbian
+

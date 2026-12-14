@@ -1,4 +1,4 @@
-# @description Builds a bootable live `.iso` from a UEFI image so it boots from a BMC/IPMI virtual CD-ROM or a USB stick. Packs the kernel, `live-boot` initrd and a compressed btrfs rootfs into a hybrid ISO9660 with GRUB (`xorriso`/`mkfs.btrfs`/`grub-mkstandalone`), dropping the `.img` by default. Boots UEFI (Secure Boot off) and, on amd64, legacy BIOS; restricted to `uefi-*` boards using the `grub` extension.
+# @description Builds a bootable live `.iso` from a UEFI image so it boots from a BMC/IPMI virtual CD-ROM or a USB stick. Packs the kernel, `live-boot` initrd and a compressed btrfs rootfs into a hybrid ISO9660 with GRUB (`xorriso`/`mkfs.btrfs`/`grub-mkstandalone`), dropping the `.img` by default. Boots UEFI (Secure Boot off) and, on amd64, legacy BIOS; restricted to families that set `ISO_SUPPORTED=yes` (UEFI with the `grub` extension).
 
 #
 # SPDX-License-Identifier: GPL-2.0
@@ -44,6 +44,8 @@
 #   ISO_BTRFS_COMPRESS="zstd:9" - btrfs compression of the root image
 #   ISO_TIMEOUT=1      - grub wait in seconds; the menu is hidden, Esc shows it (0 = no wait)
 #   ISO_KEEP_IMG=no    - keep the .img alongside the .iso (default: drop it)
+#   ISO_SUPPORTED=yes  - family: a UEFI family with the grub extension
+#   ISO_CMDLINE_EXTRA="..." - family: kernel arguments for the live boot
 #
 
 # btrfs-progs and armbian-snapshots: armbian-install clones the btrfs root image.
@@ -52,12 +54,11 @@ enable_extension "fs-btrfs-support"
 function extension_prepare_config__prepare_image_output_iso_config() {
 	declare -g SKIP_ISO="${SKIP_ISO:-no}"
 	[[ "${SKIP_ISO}" == "yes" ]] && return 0
-	# image-output-iso only applies to the generic UEFI families (uefi-x86 / uefi-arm64 /
-	# uefi-riscv64 / ...). Gate on BOARDFAMILY, not BOARD, so qemu-uefi-x86
-	# (BOARDFAMILY=uefi-x86, but BOARD starts with qemu-) is covered. On anything
-	# else, warn and disable rather than error.
-	if [[ "${BOARDFAMILY}" != uefi* ]]; then
-		display_alert "Extension: ${EXTENSION}: disabled" "only supported on UEFI boards (BOARDFAMILY=uefi*), not '${BOARDFAMILY}'" "wrn"
+	# The family opts in with ISO_SUPPORTED=yes: a UEFI family with the grub extension
+	# (uefi-x86, uefi-arm64, uefi-riscv64, cix-p1). On anything else, warn and disable
+	# rather than error.
+	if [[ "${ISO_SUPPORTED}" != "yes" ]]; then
+		display_alert "Extension: ${EXTENSION}: disabled" "the family of ${BOARD} does not set ISO_SUPPORTED=yes" "wrn"
 		declare -g SKIP_ISO="yes"
 		return 0
 	fi
@@ -495,6 +496,8 @@ function pre_umount_final_image__800_build_image_output_iso() {
 		iso_cmdline+=" loglevel=6"
 	fi
 	# console=tty1 last: it becomes /dev/console, which Plymouth uses.
+	# Board arguments, for example the quirks of the SoC firmware.
+	[[ -n "${ISO_CMDLINE_EXTRA}" ]] && iso_cmdline+=" ${ISO_CMDLINE_EXTRA}"
 	iso_cmdline+=" console=ttyS0,115200 console=ttyAMA0,115200 console=tty1"
 	cat > "${MOUNT}/tmp/image-output-iso-grub.cfg" <<- GRUBCFG
 		set default=0

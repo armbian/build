@@ -86,9 +86,11 @@ def parse_assignments(text: str) -> dict[str, str]:
             m2 = re.search(r'\s#', value)
             if m2:
                 value = value[:m2.start()].strip()
-        # Strip surrounding matching quotes for the empty-check.
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
-            value = value[1:-1]
+        # Keep only the quoted part: a comment can follow the closing quote.
+        if value[:1] in ('"', "'"):
+            end = value.find(value[0], 1)
+            if end > 0:
+                value = value[1:end]
         out[key] = value
     return out
 
@@ -187,7 +189,9 @@ def validate(path: Path) -> list[Finding]:
         warn("INTRODUCED", "recommended, year the board first shipped (e.g. 2023)")
 
     if not fields.get("KERNEL_TEST_TARGET"):
-        warn("KERNEL_TEST_TARGET", "recommended, comma-separated list of branches to test (e.g. current,edge)")
+        warn("KERNEL_TEST_TARGET", "recommended, the kernel branch of the images (e.g. current)")
+    elif "," in fields["KERNEL_TEST_TARGET"]:
+        warn("KERNEL_TEST_TARGET", "one branch: the first-run wizard offers the others")
 
     return findings
 

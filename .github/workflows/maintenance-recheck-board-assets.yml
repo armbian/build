@@ -1,0 +1,63 @@
+#
+# Re-runs the failed board assets check of an open PR after the assets land in
+# armbian.github.io. The re-run turns the check green and hides the PR comment.
+#
+name: "Maintenance: Recheck board assets"
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  WEBSITE_REPO: "armbian/armbian.github.io"
+  CHECK_WORKFLOW: "maintenance-check-board-assets.yml"
+
+concurrency:
+  group: recheck-board-assets
+  cancel-in-progress: true
+
+jobs:
+  Recheck:
+    name: "Re-run failed checks"
+    if: ${{ github.repository == 'armbian/build' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: "Re-run checks older than the newest asset"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Date of the newest commit to the required asset folders.
+          newest=""
+          for dir in board-images board-vendor-logos; do
+            date="$(gh api "repos/${WEBSITE_REPO}/commits?path=${dir}&per_page=1" --jq '.[0].commit.committer.date // empty')"
+            [[ "${date}" > "${newest}" ]] && newest="${date}"
+          done
+          if [[ -z "${newest}" ]]; then
+            echo "::warning::No asset commit date found."
+            exit 0
+          fi
+          echo "Newest asset commit: ${newest}"
+
+          # Head commits of the open PRs.
+          gh pr list --repo "${GITHUB_REPOSITORY}" --state open --limit 1000 --json headRefOid --jq '.[].headRefOid' > heads.txt
+
+          # Failed checks whose last attempt started before the newest asset commit.
+          # The start time, not the end time: the check reads the assets at its start.
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/workflows/${CHECK_WORKFLOW}/runs?status=failure&event=pull_request_target&per_page=100" \
+            --jq '.workflow_runs[] | [.id, .head_sha, .run_started_at] | @tsv' > runs.tsv
+
+          while IFS=$'\t' read -r id sha started; do
+            grep -qx "${sha}" heads.txt || continue
+            [[ "${started}" < "${newest}" ]] || continue
+            echo "::notice::Re-run ${id} (head ${sha}, last start ${started})"
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/runs/${id}/rerun" ||
+              echo "::warning::Re-run of ${id} failed."
+          done < runs.tsv

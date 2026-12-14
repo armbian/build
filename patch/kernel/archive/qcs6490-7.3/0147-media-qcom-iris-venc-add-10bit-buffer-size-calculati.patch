@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Neil Armstrong <neil.armstrong@linaro.org>
+Date: Wed, 2 Dec 2026 11:05:28 +0100
+Subject: media: qcom: iris: venc: add 10bit buffer size calculations
+
+Encoding from P010 or QC10C (UBWC compressed P010) raw frames requires
+specific buffer size calculations:
+- the input frame buffers must be sized for the P010 or QC10C layout
+- the LINE, SCRATCH_2 (reference frames) and VPSS internal buffers
+  must be sized for 10bit pixels
+- the bitstream buffer needs 25% more room for 10bit content
+
+Match the Qualcomm vendor video driver by using the input pixel format
+to select the 10bit variants of the internal buffer calculations.
+
+Assisted-by: LLM
+Signed-off-by: Neil Armstrong <neil.armstrong@linaro.org>
+(cherry picked from commit ae32c7d5c4eb47ceb8ac2e6d4b6ad9c17f84850a)
+---
+ drivers/media/platform/qcom/iris/iris_buffer.c     |  8 +++++
+ drivers/media/platform/qcom/iris/iris_vpu_buffer.c | 15 ++++++----
+ 2 files changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_buffer.c b/drivers/media/platform/qcom/iris/iris_buffer.c
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/qcom/iris/iris_buffer.c
++++ b/drivers/media/platform/qcom/iris/iris_buffer.c
+@@ -442,6 +442,10 @@ static u32 iris_enc_bitstream_buffer_size(struct iris_inst *inst)
+ 	    bitstream_size < yuv_size)
+ 		bitstream_size = (bitstream_size << 1);
+ 
++	/* 10bit content requires 25% more space */
++	if (iris_fmt_is_10bit(inst->fmt_src->fmt.pix_mp.pixelformat))
++		bitstream_size += bitstream_size >> 2;
++
+ 	return ALIGN(bitstream_size, 4096);
+ }
+ 
+@@ -474,6 +478,10 @@ int iris_get_buffer_size(struct iris_inst *inst,
+ 		case BUF_INPUT:
+ 			if (inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC08C)
+ 				return iris_yuv_buffer_size_qc08c(inst);
++			else if (inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC10C)
++				return iris_yuv_buffer_size_qc10c(inst);
++			else if (inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010)
++				return iris_yuv_buffer_size_p010(inst);
+ 			else
+ 				return iris_yuv_buffer_size_nv12(inst);
+ 		case BUF_OUTPUT:
+diff --git a/drivers/media/platform/qcom/iris/iris_vpu_buffer.c b/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
++++ b/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
+@@ -1420,8 +1420,9 @@ static u32 iris_vpu_enc_line_size(struct iris_inst *inst)
+ 	u32 lcu_size = 16;
+ 
+ 	if (inst->codec == V4L2_PIX_FMT_HEVC) {
++		bool ten_bit = iris_fmt_is_10bit(inst->fmt_src->fmt.pix_mp.pixelformat);
+ 		lcu_size = 32;
+-		return hfi_buffer_line_enc(width, height, 0, num_vpp_pipes,
++		return hfi_buffer_line_enc(width, height, ten_bit, num_vpp_pipes,
+ 					   lcu_size, HFI_CODEC_ENCODE_HEVC);
+ 	}
+ 
+@@ -1437,8 +1438,9 @@ static u32 iris_vpu33_enc_line_size(struct iris_inst *inst)
+ 	u32 lcu_size = 16;
+ 
+ 	if (inst->codec == V4L2_PIX_FMT_HEVC) {
++		bool ten_bit = iris_fmt_is_10bit(inst->fmt_src->fmt.pix_mp.pixelformat);
+ 		lcu_size = 32;
+-		return hfi_buffer_line_enc_vpu33(width, height, 0, num_vpp_pipes,
++		return hfi_buffer_line_enc_vpu33(width, height, ten_bit, num_vpp_pipes,
+ 						 lcu_size, HFI_CODEC_ENCODE_HEVC);
+ 	}
+ 
+@@ -1751,21 +1753,23 @@ static inline u32 hfi_buffer_scratch2_enc(u32 frame_width, u32 frame_height,
+ 
+ static u32 iris_vpu_enc_scratch2_size(struct iris_inst *inst)
+ {
++	bool ten_bit = iris_fmt_is_10bit(inst->fmt_src->fmt.pix_mp.pixelformat);
+ 	u32 frame_height = iris_vpu_enc_get_bitstream_height(inst);
+ 	u32 frame_width = iris_vpu_enc_get_bitstream_width(inst);
+ 	u32 num_ref = hfi_buffer_get_recon_count(inst);
+ 
+-	return hfi_buffer_scratch2_enc(frame_width, frame_height, num_ref, false);
++	return hfi_buffer_scratch2_enc(frame_width, frame_height, num_ref, ten_bit);
+ }
+ 
+ static u32 iris_vpu_enc_vpss_size(struct iris_inst *inst)
+ {
++	bool ten_bit = iris_fmt_is_10bit(inst->fmt_src->fmt.pix_mp.pixelformat);
+ 	u32 ds_enable = is_scaling_enabled(inst);
+ 	struct v4l2_format *f = inst->fmt_dst;
+ 	u32 height = f->fmt.pix_mp.height;
+ 	u32 width = f->fmt.pix_mp.width;
+ 
+-	return hfi_buffer_vpss_enc(width, height, ds_enable, 0, 0);
++	return hfi_buffer_vpss_enc(width, height, ds_enable, 0, ten_bit);
+ }
+ 
+ static inline u32 size_dpb_opb(u32 height, u32 lcu_size)
+@@ -2056,13 +2060,14 @@ static u32 hfi_vpu4x_buffer_line_enc(u32 frame_width, u32 frame_height,
+ 
+ static u32 iris_vpu4x_enc_line_size(struct iris_inst *inst)
+ {
++	bool ten_bit = iris_fmt_is_10bit(inst->fmt_src->fmt.pix_mp.pixelformat);
+ 	u32 num_vpp_pipes = inst->core->iris_platform_data->num_vpp_pipe;
+ 	u32 lcu_size = inst->codec == V4L2_PIX_FMT_HEVC ? 32 : 16;
+ 	struct v4l2_format *f = inst->fmt_dst;
+ 	u32 height = f->fmt.pix_mp.height;
+ 	u32 width = f->fmt.pix_mp.width;
+ 
+-	return hfi_vpu4x_buffer_line_enc(width, height, 0, num_vpp_pipes,
++	return hfi_vpu4x_buffer_line_enc(width, height, ten_bit, num_vpp_pipes,
+ 					 lcu_size, inst->codec);
+ }
+ 
+-- 
+Armbian
+
