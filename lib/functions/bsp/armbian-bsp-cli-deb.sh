@@ -167,12 +167,12 @@ function compile_armbian-bsp-cli() {
 				;;
 			*)
 				display_alert "Deploying boot script" "${bootscript_info[bootscript_file_fullpath]} -> ${destination}/usr/share/armbian/${bootscript_info[bootscript_dst]}" "info"
-				run_host_command_logged cp -pv "${bootscript_info[bootscript_file_fullpath]}" "${destination}/usr/share/armbian/${bootscript_info[bootscript_dst]}"
+				run_host_command_logged cp -v --preserve=timestamps "${bootscript_info[bootscript_file_fullpath]}" "${destination}/usr/share/armbian/${bootscript_info[bootscript_dst]}"
 				;;
 		esac
 
 		if [[ "${bootscript_info[has_bootenv]}" == "yes" ]]; then
-			run_host_command_logged cp -pv "${bootscript_info[bootenv_file_fullpath]}" "${destination}"/usr/share/armbian/armbianEnv.txt
+			run_host_command_logged cp -v --preserve=timestamps "${bootscript_info[bootenv_file_fullpath]}" "${destination}"/usr/share/armbian/armbianEnv.txt
 		fi
 
 		# add to postinst, to update bootscript if forced or missing
