@@ -7,8 +7,6 @@ Subject: 01-linux-1000-rockchip-wip
  arch/arm/boot/dts/rockchip/rk322x.dtsi        | 85 +++++++++-
  arch/arm/boot/dts/rockchip/rk3xxx.dtsi        |  2 +
  drivers/clk/rockchip/clk-rk3228.c             | 61 +++----
- drivers/net/ethernet/arc/emac.h               | 14 ++
- drivers/net/ethernet/arc/emac_main.c          | 61 +++++++
  drivers/phy/rockchip/phy-rockchip-inno-hdmi.c | 38 ++++-
  drivers/pmdomain/rockchip/pm-domains.c        | 23 +++
  7 files changed, 239 insertions(+), 45 deletions(-)
@@ -409,110 +407,6 @@ index 111111111111..222222222222 100644
  };
  
  static void __init rk3228_clk_init(struct device_node *np)
-diff --git a/drivers/net/ethernet/arc/emac.h b/drivers/net/ethernet/arc/emac.h
-index 111111111111..222222222222 100644
---- a/drivers/net/ethernet/arc/emac.h
-+++ b/drivers/net/ethernet/arc/emac.h
-@@ -91,6 +91,20 @@ struct arc_emac_bd {
- #define RX_RING_SZ	(RX_BD_NUM * sizeof(struct arc_emac_bd))
- #define TX_RING_SZ	(TX_BD_NUM * sizeof(struct arc_emac_bd))
- 
-+/* PHY fixups */
-+#define RTL_8201F_PHY_ID  		0x001cc816
-+
-+#define RTL_8201F_PG_SELECT_REG 	0x1f
-+#define RTL_8201F_PG4_EEE_REG		0x10
-+#define RTL_8201F_PG4_EEE_RX_QUIET_EN		BIT(8)
-+#define RTL_8201F_PG4_EEE_TX_QUIET_EN		BIT(9)
-+#define RTL_8201F_PG4_EEE_NWAY_EN		BIT(12)
-+#define RTL_8201F_PG4_EEE_10M_CAP		BIT(13)
-+#define RTL_8201F_PG7_RMSR_REG		0x10
-+#define RTL_8201F_PG7_RMSR_CLK_DIR_IN		BIT(12)
-+#define RTL_8201F_PG0_PSMR_REG		0x18
-+#define RTL_8201F_PG0_PSMR_PWRSVE_EN		BIT(15)
-+
- /**
-  * struct buffer_state - Stores Rx/Tx buffer state.
-  * @sk_buff:	Pointer to socket buffer.
-diff --git a/drivers/net/ethernet/arc/emac_main.c b/drivers/net/ethernet/arc/emac_main.c
-index 111111111111..222222222222 100644
---- a/drivers/net/ethernet/arc/emac_main.c
-+++ b/drivers/net/ethernet/arc/emac_main.c
-@@ -855,6 +855,62 @@ static const struct net_device_ops arc_emac_netdev_ops = {
- #endif
- };
- 
-+/**
-+ * arc_emac_rtl8201f_phy_fixup
-+ * @phydev: Pointer to phy_device structure.
-+ *
-+ * This function registers a fixup in case RTL8201F's phy
-+ * clockout is used as reference for the mac interface
-+ * and disable EEE, since emac can't handle it
-+ */
-+static int arc_emac_rtl8201f_phy_fixup(struct phy_device *phydev)
-+{
-+	unsigned int reg, curr_pg;
-+	int err = 0;
-+
-+	curr_pg = phy_read(phydev, RTL_8201F_PG_SELECT_REG);
-+	err = phy_write(phydev, RTL_8201F_PG_SELECT_REG, 4);
-+	if (err)
-+		goto out_err;
-+	mdelay(10);
-+
-+	/* disable EEE */
-+	reg = phy_read(phydev, RTL_8201F_PG4_EEE_REG);
-+	reg &=  ~RTL_8201F_PG4_EEE_RX_QUIET_EN &
-+		~RTL_8201F_PG4_EEE_TX_QUIET_EN &
-+		~RTL_8201F_PG4_EEE_NWAY_EN &
-+		~RTL_8201F_PG4_EEE_10M_CAP;
-+	err = phy_write(phydev, RTL_8201F_PG4_EEE_REG, reg);
-+	if (err)
-+		goto out_err;
-+
-+	if (phydev->interface == PHY_INTERFACE_MODE_RMII) {
-+		err = phy_write(phydev, RTL_8201F_PG_SELECT_REG, 7);
-+		if (err)
-+			goto out_err;
-+		mdelay(10);
-+
-+		reg = phy_read(phydev, RTL_8201F_PG7_RMSR_REG);
-+		err = phy_write(phydev, RTL_8201F_PG_SELECT_REG, 0);
-+		if (err)
-+			goto out_err;
-+		mdelay(10);
-+
-+		if (!(reg & RTL_8201F_PG7_RMSR_CLK_DIR_IN)) {
-+			/* disable powersave if phy's clock output is used */
-+			reg = phy_read(phydev, RTL_8201F_PG0_PSMR_REG);
-+			reg &= ~RTL_8201F_PG0_PSMR_PWRSVE_EN & 0xffff;
-+			err = phy_write(phydev, RTL_8201F_PG0_PSMR_REG, reg);
-+		}
-+	}
-+
-+out_err:
-+	phy_write(phydev, RTL_8201F_PG_SELECT_REG, curr_pg);
-+	mdelay(10);
-+
-+	return err;
-+};
-+
- int arc_emac_probe(struct net_device *ndev, int interface)
- {
- 	struct device *dev = ndev->dev.parent;
-@@ -975,6 +1031,11 @@ int arc_emac_probe(struct net_device *ndev, int interface)
- 		goto out_clken;
- 	}
- 
-+	phy_register_fixup_for_uid(RTL_8201F_PHY_ID, 0xfffff0,
-+					 arc_emac_rtl8201f_phy_fixup);
-+	if (err)
-+		dev_warn(dev, "Cannot register PHY board fixup.\n");
-+
- 	phydev = of_phy_connect(ndev, phy_node, arc_emac_adjust_link, 0,
- 				interface);
- 	if (!phydev) {
 diff --git a/drivers/phy/rockchip/phy-rockchip-inno-hdmi.c b/drivers/phy/rockchip/phy-rockchip-inno-hdmi.c
 index 111111111111..222222222222 100644
 --- a/drivers/phy/rockchip/phy-rockchip-inno-hdmi.c
