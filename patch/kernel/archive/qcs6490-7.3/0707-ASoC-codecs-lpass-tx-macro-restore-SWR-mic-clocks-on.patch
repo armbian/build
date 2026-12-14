@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SuperKali <hello@superkali.me>
+Date: Fri, 11 Dec 2026 11:50:13 +0100
+Subject: ASoC: codecs: lpass-tx-macro: restore SWR mic clocks on runtime
+ resume
+
+On SC7280 the TX macro SWR AMIC0/AMIC1 clock controls reset to 0x0e,
+so tx_macro_component_probe() writes CDC_TX_SWR_MIC_CLK_DEFAULT to both
+once. Since commit b396071681ca ("ASoC: codecs: tx-macro: Mark AMIC
+control registers as volatile") the register cache no longer holds
+these values, which was harmless while the macro and dcodec clocks
+stayed on for the whole lifetime of the device.
+
+Commit b9b23e72abef ("ASoC: codecs: lpass-tx-macro: switch to PM clock
+framework for runtime PM") gates every TX macro clock in runtime
+suspend. The macro then loses its register state and regcache_sync()
+restores everything except the volatile registers, so both controls
+come back at 0x0e. The write in component probe can also be dropped
+outright when the device is already suspended, as regmap discards
+writes to volatile registers in cache-only mode.
+
+With the SWR mic clocks disabled, every capture from an analog mic on
+the WCD938x (e.g. the headset mic on the Radxa Dragon Q6A) returns
+only zero samples. Writing the two controls by hand while capturing
+brings the audio back immediately.
+
+Program the controls in tx_macro_runtime_resume() after the cache sync,
+so they are set every time the macro is powered up, and drop the now
+redundant write from component probe.
+
+Fixes: b9b23e72abef ("ASoC: codecs: lpass-tx-macro: switch to PM clock framework for runtime PM")
+Signed-off-by: SuperKali <hello@superkali.me>
+---
+ sound/soc/codecs/lpass-tx-macro.c | 11 +++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+index 111111111111..222222222222 100644
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -2136,11 +2136,6 @@ static int tx_macro_component_probe(struct snd_soc_component *comp)
+ 
+ 	snd_soc_component_update_bits(comp, CDC_TX0_TX_PATH_SEC7, 0x3F,
+ 				      0x0A);
+-	/* Enable swr mic0 and mic1 clock */
+-	snd_soc_component_write(comp, CDC_TX_TOP_CSR_SWR_AMIC0_CTL,
+-				CDC_TX_SWR_MIC_CLK_DEFAULT);
+-	snd_soc_component_write(comp, CDC_TX_TOP_CSR_SWR_AMIC1_CTL,
+-				CDC_TX_SWR_MIC_CLK_DEFAULT);
+ 
+ 	return 0;
+ }
+@@ -2431,6 +2426,12 @@ static int tx_macro_runtime_resume(struct device *dev)
+ 		return ret;
+ 	}
+ 
++	/* Enable swr mic0 and mic1 clock, regcache_sync() skips volatile regs */
++	regmap_write(tx->regmap, CDC_TX_TOP_CSR_SWR_AMIC0_CTL,
++		     CDC_TX_SWR_MIC_CLK_DEFAULT);
++	regmap_write(tx->regmap, CDC_TX_TOP_CSR_SWR_AMIC1_CTL,
++		     CDC_TX_SWR_MIC_CLK_DEFAULT);
++
+ 	return 0;
+ }
+ 
+-- 
+Armbian
+
