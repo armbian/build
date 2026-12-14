@@ -66,25 +66,13 @@ function pre_config_uboot_target__meko_r58x_pro_patch_rockchip_common_boot_order
 	regular_git diff -u include/configs/rockchip-common.h || true
 }
 
-function pre_config_uboot_target__meko_r58x_pro_patch_uboot_dtsi_for_ums() {
-	display_alert "u-boot for ${BOARD}" "u-boot: add to u-boot dtsi for UMS" "info" # avoid a patch, just append to the dtsi file
-	# Create the meko-r58x-pro u-boot dtsi file with stuff for enabling gadget/otg/peripheral mode
-	cat <<- EOD >> arch/arm/dts/rk3588-mekotronics-r58x-pro-u-boot.dtsi
-		#include "rk3588-generic-u-boot.dtsi"
-		&u2phy0 { status = "okay"; };
-		&u2phy0_otg { status = "okay"; };
-		&usbdp_phy0 { status = "okay"; };
-		&usb_host0_xhci { dr_mode = "peripheral";  maximum-speed = "high-speed";  status = "okay"; };
-	EOD
-}
-
 function post_config_uboot_target__extra_configs_for_meko_r58x_pro_mainline_environment_in_spi() {
 	display_alert "u-boot for ${BOARD}/${BRANCH}" "u-boot: enable board-specific configs" "info"
 	run_host_command_logged scripts/config --enable CONFIG_CMD_MISC
 
 	display_alert "u-boot for ${BOARD}/${BRANCH}" "u-boot: enable preboot & flash user LED in preboot" "info"
 	run_host_command_logged scripts/config --enable CONFIG_USE_PREBOOT
-	run_host_command_logged scripts/config --set-str CONFIG_PREBOOT "'led WIFI on; sleep 0.1; led LAN on; sleep 0.1; led PWR on; sleep 0.1; led WIFI off; sleep 0.1; led LAN off; sleep 0.1;'" # double quotes required due to run_host_command_logged's quirks
+	run_host_command_logged scripts/config --set-str CONFIG_PREBOOT "'led green:wlan on; sleep 0.1; led green:lan on; sleep 0.1; led blue:power on; sleep 0.1; led green:wlan off; sleep 0.1; led green:lan off; sleep 0.1;'" # double quotes required due to run_host_command_logged's quirks
 
 	display_alert "u-boot for ${BOARD}/${BRANCH}" "u-boot: enable EFI debugging commands" "info"
 	run_host_command_logged scripts/config --enable CMD_EFIDEBUG
