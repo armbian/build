@@ -1,0 +1,104 @@
+From db3b5ba5079011dcc4426d4b938f973222c030e6 Mon Sep 17 00:00:00 2001
+From: Jiaxing Hu <gahing@gahingwoo.com>
+Date: Sun, 13 Dec 2026 19:46:44 +1300
+Subject: [PATCH 11/11] accel: rocket: Change the NPU rate only between jobs
+
+rocket_devfreq_target() resumes the cores and sets the rate, but a job
+can be running while it does: the cores are held, not idle. On RK3568
+the firmware moves the NPU clock between GPLL and the PVTPLL by
+switching muxes, which it then does under a running NPU.
+
+Before setting the rate, take every core's job_lock and wait (up to
+200 ms) until no job is in flight; rocket_job_run() sets in_flight_job
+under that lock, so no job starts until the rate is set. A busy NPU
+makes the governor tick fail with -EBUSY and retry on the next one.
+
+This is defensive: on a TaishanPi 1M the failures first blamed on a
+rate change turned out to come from a test stream that leaves the
+DPU_RDMA ping-pong pointer out of step. With the change, 300
+MobileNetV1 inferences and unit convolutions under the simple_ondemand
+governor (8 rate changes) are correct and no job times out; without it
+the same run has not been shown to fail.
+
+Signed-off-by: Jiaxing Hu <gahing@gahingwoo.com>
+---
+ drivers/accel/rocket/rocket_devfreq.c | 48 +++++++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
+diff --git a/drivers/accel/rocket/rocket_devfreq.c b/drivers/accel/rocket/rocket_devfreq.c
+index c81887734..173c616d5 100644
+--- a/drivers/accel/rocket/rocket_devfreq.c
++++ b/drivers/accel/rocket/rocket_devfreq.c
+@@ -2,6 +2,7 @@
+ /* Copyright 2025 Igor Paunovic <royalnet026@gmail.com> */
+ 
+ #include <linux/clk.h>
++#include <linux/delay.h>
+ #include <linux/devfreq.h>
+ #include <linux/devfreq_cooling.h>
+ #include <linux/ktime.h>
+@@ -85,6 +86,46 @@ static void rocket_devfreq_release_all(struct rocket_device *rdev)
+ 		pm_runtime_put_autosuspend(rdev->cores[i].dev);
+ }
+ 
++/*
++ * Wait for every core to finish its job and keep new ones from starting,
++ * by returning with every core's job_lock held: rocket_job_run() sets
++ * in_flight_job under that lock. The firmware switches the NPU clock
++ * between GPLL and the PVTPLL by moving muxes under a running NPU; on the
++ * RK3566 a change in the middle of a job left that job with wrong output
++ * and the next one timing out.
++ */
++static int rocket_devfreq_quiesce(struct rocket_device *rdev)
++{
++	unsigned long timeout = jiffies + msecs_to_jiffies(200);
++	unsigned int i;
++
++	for (i = 0; i < rdev->num_cores; i++) {
++		struct rocket_core *core = &rdev->cores[i];
++
++		mutex_lock(&core->job_lock);
++		while (core->in_flight_job) {
++			mutex_unlock(&core->job_lock);
++			if (time_after(jiffies, timeout)) {
++				while (i--)
++					mutex_unlock(&rdev->cores[i].job_lock);
++				return -EBUSY;
++			}
++			usleep_range(50, 100);
++			mutex_lock(&core->job_lock);
++		}
++	}
++
++	return 0;
++}
++
++static void rocket_devfreq_unquiesce(struct rocket_device *rdev)
++{
++	unsigned int i;
++
++	for (i = 0; i < rdev->num_cores; i++)
++		mutex_unlock(&rdev->cores[i].job_lock);
++}
++
+ /* Caller holds rdev->devfreq.lock. */
+ static int rocket_devfreq_set_rate(struct rocket_device *rdev, unsigned long freq)
+ {
+@@ -92,7 +133,14 @@ static int rocket_devfreq_set_rate(struct rocket_device *rdev, unsigned long fre
+ 	struct device *dev = rdevfreq->owner->dev;
+ 	int ret;
+ 
++	ret = rocket_devfreq_quiesce(rdev);
++	if (ret) {
++		dev_dbg(dev, "NPU busy, not changing the rate now\n");
++		return ret;
++	}
++
+ 	ret = dev_pm_opp_set_rate(dev, freq);
++	rocket_devfreq_unquiesce(rdev);
+ 	if (ret) {
+ 		dev_err(dev, "failed to set the NPU rate to %lu Hz: %d\n", freq, ret);
+ 		return ret;
+-- 
+2.43.0
+
