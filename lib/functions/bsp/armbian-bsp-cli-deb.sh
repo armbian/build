@@ -413,6 +413,13 @@ function board_side_bsp_cli_preinst() {
 	# tell people to reboot at next login
 	[[ "$1" == "upgrade" ]] && touch /var/run/.reboot_required
 
+	# An upgrade keeps a unit that the administrator disabled: postinst reads the marker.
+	if [[ "$1" == "upgrade" ]]; then
+		for unit in armbian-ramlog armbian-live-patch; do
+			systemctl -q is-enabled "${unit}.service" 2> /dev/null || touch "/run/armbian-bsp-keep-disabled-${unit}"
+		done
+	fi
+
 	# fixing ramdisk corruption when using lz4 compression method
 	sed -i "s/^COMPRESS=.*/COMPRESS=gzip/" /etc/initramfs-tools/initramfs.conf
 
@@ -497,10 +504,18 @@ function board_side_bsp_cli_postinst_base() {
 
 	# ARMBIAN_PRETTY_NAME is now set in armbian-base-files.
 
-	# Force ramlog to be enabled if it exists. @TODO: why?
-	[[ -f /lib/systemd/system/armbian-ramlog.service ]] && systemctl --no-reload enable armbian-ramlog.service
-	# The armbian-live-patch extension ships this unit. postrm disables it on a BSP swap.
-	[[ -f /etc/systemd/system/armbian-live-patch.service ]] && systemctl --no-reload enable armbian-live-patch.service
+	# Enable ramlog and live-patch: postrm disables them on a BSP swap. The
+	# armbian-live-patch extension ships its unit. Not on an upgrade of a unit
+	# that the administrator disabled: preinst left a marker.
+	for unit_file in /lib/systemd/system/armbian-ramlog.service /etc/systemd/system/armbian-live-patch.service; do
+		unit="${unit_file##*/}"
+		keep_disabled="/run/armbian-bsp-keep-disabled-${unit%.service}"
+		if [[ -f "${keep_disabled}" ]]; then
+			rm -f "${keep_disabled}"
+			continue
+		fi
+		[[ -f "${unit_file}" ]] && systemctl --no-reload enable "${unit}"
+	done
 
 	# check if it was disabled in config and disable in new service
 	if [[ -n "$(grep -w '^ENABLED=false' /etc/default/log2ram 2> /dev/null)" ]]; then
