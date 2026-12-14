@@ -129,12 +129,15 @@ function create_new_rootfs_cache() {
 	display_alert "Creating new rootfs cache" "'${cache_name}'" "info"
 
 	# Directories in the rootfs must not be group-writable. The build-wide umask 002 is for host directories.
-	declare build_umask
-	build_umask="$(umask)"
+	# build_umask is the host umask: from build_rootfs_and_image, which already runs with 022, or from here.
+	declare entry_umask
+	entry_umask="$(umask)"
+	declare build_umask="${build_umask:-${entry_umask}}"
 	umask 022
 	create_new_rootfs_cache_via_debootstrap # in rootfs-create.sh; deploys & undeploys the qemu binary
-	umask "${build_umask}"
+	umask "${build_umask}"                  # the tarball is host output
 	create_new_rootfs_cache_tarball         # in rootfs-create.sh; no qemu binary available here
+	umask "${entry_umask}"
 
 	return 0 # protect against possible future short-circuiting above this
 }
