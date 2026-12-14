@@ -19,36 +19,44 @@ and guard the disable and unprepare paths while it is not.
  
  	unsigned int reset_delay;
  	unsigned int init_delay;
-@@ -595,8 +597,10 @@
+@@ -595,8 +597,13 @@
  	struct panel_mipi *mipi = to_panel_mipi(panel);
  	int err;
  
 -	if (!mipi->transport_ready)
++	mutex_lock(&mipi->lock);
 +	if (!mipi->transport_ready) {
 +		mipi->deferred_enable = true;
++		mutex_unlock(&mipi->lock);
  		return 0;
 +	}
++	mutex_unlock(&mipi->lock);
  
  	if (mipi->pins_asleep) {
  		err = pinctrl_pm_select_default_state(panel->dev);
-@@ -631,6 +635,9 @@
+@@ -631,6 +635,11 @@
  		msleep(mipi->backlight_delay);
  	}
  
++	mutex_lock(&mipi->lock);
 +	mipi->deferred_prepare = false;
 +	mipi->deferred_enable = false;
++	mutex_unlock(&mipi->lock);
 +
  	return 0;
  }
  
-@@ -639,6 +646,14 @@
+@@ -639,6 +646,17 @@
  	struct panel_mipi *mipi = to_panel_mipi(panel);
  	int err = 0;
  
++	mutex_lock(&mipi->lock);
 +	if (!mipi->transport_ready) {
 +		mipi->deferred_enable = false;
++		mutex_unlock(&mipi->lock);
 +		return 0;
 +	}
++	mutex_unlock(&mipi->lock);
 +
 +	if (!mipi->hw_initialized)
 +		return 0;
@@ -56,43 +64,55 @@ and guard the disable and unprepare paths while it is not.
  	PANEL_MIPI_TRANSACTION(mipi, {
  		err = panel_mipi_write(mipi, MIPI_DCS_SET_DISPLAY_OFF);
  	});
-@@ -684,8 +699,10 @@
+@@ -684,8 +699,13 @@
  	struct panel_mipi *mipi = to_panel_mipi(panel);
  
  	/* DRM may prepare the panel from the attach hotplug. */
 -	if (!mipi->transport_ready)
++	mutex_lock(&mipi->lock);
 +	if (!mipi->transport_ready) {
 +		mipi->deferred_prepare = true;
++		mutex_unlock(&mipi->lock);
  		return 0;
 +	}
++	mutex_unlock(&mipi->lock);
  
  	return panel_mipi_power_on(mipi);
  }
-@@ -695,6 +712,12 @@
+@@ -695,6 +712,15 @@
  	struct panel_mipi *mipi = to_panel_mipi(panel);
  	int err;
  
++	mutex_lock(&mipi->lock);
 +	if (!mipi->transport_ready) {
 +		mipi->deferred_prepare = false;
 +		mipi->deferred_enable = false;
++		mutex_unlock(&mipi->lock);
 +		return 0;
 +	}
++	mutex_unlock(&mipi->lock);
 +
  	if (!mipi->hw_initialized)
  		return 0;
  
-@@ -752,6 +775,22 @@
+@@ -752,6 +775,28 @@
  	return 0;
  }
  
 +/* Replay prepare/enable that ran on the attach hotplug before the link. */
 +static int panel_mipi_replay_deferred(struct panel_mipi *mipi)
 +{
-+	bool enable = mipi->deferred_enable;
++	bool prepare, enable;
 +
++	mutex_lock(&mipi->lock);
++	prepare = mipi->deferred_prepare;
++	enable = mipi->deferred_enable;
 +	mipi->deferred_prepare = false;
 +	mipi->deferred_enable = false;
++	mutex_unlock(&mipi->lock);
 +
++	if (!prepare && !enable)
++		return 0;
 +	if (enable)
 +		return panel_mipi_enable(&mipi->panel);
 +	if (!mipi->hw_initialized)
@@ -104,9 +124,12 @@ and guard the disable and unprepare paths while it is not.
  static int panel_mipi_get_modes(struct drm_panel *panel,
  				struct drm_connector *connector)
  {
-@@ -1225,6 +1264,14 @@
+@@ -1225,6 +1264,16 @@
  	}
- 	mipi->transport_ready = true;
+-	mipi->transport_ready = true;
++	mutex_lock(&mipi->lock);
++	mipi->transport_ready = true;
++	mutex_unlock(&mipi->lock);
  
 +	err = panel_mipi_replay_deferred(mipi);
 +	if (err) {
