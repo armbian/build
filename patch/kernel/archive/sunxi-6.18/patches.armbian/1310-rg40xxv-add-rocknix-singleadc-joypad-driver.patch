@@ -46,7 +46,7 @@ new file mode 100644
 index 000000000000..111111111111
 --- /dev/null
 +++ b/drivers/input/joystick/rocknix-singleadc/rocknix-singleadc-joypad.c
-@@ -0,0 +1,1570 @@
+@@ -0,0 +1,1607 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * ROCKNIX singleadc joypad driver
@@ -280,6 +280,8 @@ index 000000000000..111111111111
 +	struct miyoo_serial_stick miyoo;
 +	struct task_struct *miyoo_thread;
 +	struct file *miyoo_filp;
++	/* Set on remove so calibration can exit without waiting for data. */
++	bool miyoo_stop;
 +
 +	/*
 +	 * We'll do a delayed work item to do the TTY initialization
@@ -723,6 +725,16 @@ index 000000000000..111111111111
 +			adc->max *= adc->scale;
 +			adc->min *= adc->scale;
 +		}
++		/*
++		 * The scaled deadzone formula divides by max - deadzone, so a
++		 * deadzone at or above the axis maximum is not usable.
++		 */
++		if (joypad->bt_adc_deadzone < 0 ||
++		    joypad->bt_adc_deadzone >= adc->max) {
++			dev_err(dev, "deadzone %d must be below axis maximum %d\n",
++				joypad->bt_adc_deadzone, adc->max);
++			return -EINVAL;
++		}
 +		adc->invert = false;
 +
 +		switch (nbtn) {
@@ -839,9 +851,15 @@ index 000000000000..111111111111
 +}
 +
 +/*----------------------------------------------------------------------------*/
++/* ff-memless owns and frees this context; joypad itself stays devm-managed. */
++struct joypad_ff {
++	struct joypad *joypad;
++};
++
 +static int rumble_play_effect(struct input_dev *dev, void *data, struct ff_effect *effect)
 +{
-+	struct joypad *joypad = data;
++	struct joypad_ff *ff = data;
++	struct joypad *joypad = ff->joypad;
 +	unsigned long flags;
 +	u32 boosted_level;
 +	if (effect->type != FF_RUMBLE)
@@ -991,6 +1009,7 @@ index 000000000000..111111111111
 +
 +	/* Rumble setup */
 +	if (joypad->has_rumble) {
++		struct joypad_ff *ff;
 +		u32 boost_weak = 0;
 +		u32 boost_strong = 0;
 +		device_property_read_u32(dev, "rumble-boost-weak", &boost_weak);
@@ -998,9 +1017,14 @@ index 000000000000..111111111111
 +		joypad->boost_weak = boost_weak;
 +		joypad->boost_strong = boost_strong;
 +		dev_info(dev, "Boost = %d, %d", boost_weak, boost_strong);
++		ff = kzalloc(sizeof(*ff), GFP_KERNEL);
++		if (!ff)
++			return -ENOMEM;
++		ff->joypad = joypad;
 +		input_set_capability(input, EV_FF, FF_RUMBLE);
-+		error = input_ff_create_memless(input, joypad, rumble_play_effect);
++		error = input_ff_create_memless(input, ff, rumble_play_effect);
 +		if (error) {
++			kfree(ff);
 +			dev_err(dev, "unable to register rumble, err=%d\n",
 +				error);
 +			return error;
@@ -1112,7 +1136,8 @@ index 000000000000..111111111111
 +
 +	dev_info(joypad->dev, "Auto-calibration: reading %d frames...", MIYOO_CALIBRATION_FRAMES);
 +
-+	while (framesRead < MIYOO_CALIBRATION_FRAMES &&
++	while (!READ_ONCE(joypad->miyoo_stop) &&
++	       framesRead < MIYOO_CALIBRATION_FRAMES &&
 +	       time_before(jiffies, deadline)) {
 +		ssize_t n = kernel_read(joypad->miyoo_filp, buf, MIYOO_FRAME_SIZE, &joypad->miyoo_filp->f_pos);
 +		if (n < 0) {
@@ -1132,6 +1157,9 @@ index 000000000000..111111111111
 +			framesRead++;
 +		}
 +	}
++
++	if (READ_ONCE(joypad->miyoo_stop))
++		return -ECANCELED;
 +
 +	if (framesRead < MIYOO_CALIBRATION_FRAMES) {
 +		dev_err(joypad->dev,
@@ -1276,6 +1304,9 @@ index 000000000000..111111111111
 +{
 +	int ret;
 +	
++	if (READ_ONCE(joypad->miyoo_stop))
++		return -ECANCELED;
++
 +	dev_info(joypad->dev, "Starting /dev/ttyS1 init after driver load.\n");
 +
 +	ret = miyoo_serial_open(joypad);
@@ -1290,6 +1321,11 @@ index 000000000000..111111111111
 +	if (ret < 0) {
 +		dev_err(joypad->dev, "Auto-calibration failed: %d\n", ret);
 +		/* We can continue, but the user won't have a correct zero. */
++	}
++
++	if (READ_ONCE(joypad->miyoo_stop)) {
++		miyoo_serial_close(joypad);
++		return -ECANCELED;
 +	}
 +
 +	joypad->miyoo_thread = kthread_run(miyoo_serial_threadfn, joypad, "miyoo-serial-thread");
@@ -1551,6 +1587,7 @@ index 000000000000..111111111111
 +	struct joypad *joypad = platform_get_drvdata(pdev);
 +
 +	if (joypad->use_miyoo_serial) {
++		WRITE_ONCE(joypad->miyoo_stop, true);
 +		cancel_delayed_work_sync(&joypad->miyoo_init_work);
 +		if (!IS_ERR_OR_NULL(joypad->miyoo_thread)) {
 +			kthread_stop(joypad->miyoo_thread);

@@ -264,7 +264,7 @@ new file mode 100644
 index 00000000000..a4da1fd2e1e
 --- /dev/null
 +++ b/drivers/gpu/drm/panel/panel-mipi.c
-@@ -0,0 +1,1331 @@
+@@ -0,0 +1,1342 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * Generic MIPI-DSI/DPI(+SPI) Panel Driver
@@ -455,8 +455,6 @@ index 00000000000..a4da1fd2e1e
 +
 +	/* debugfs */
 +	struct dentry *debugfs;
-+	u8 recvbuf[1024];
-+	size_t recvlen;
 +	int display_id;
 +};
 +
@@ -753,6 +751,13 @@ index 00000000000..a4da1fd2e1e
 +	if (hdr->file_format_version != 1) {
 +		dev_err(dev, "firmware: %s: version %u is not supported\n",
 +			filename, hdr->file_format_version);
++		err = -EINVAL;
++		goto err;
++	}
++
++	if (blob->size < sizeof(*hdr) + sizeof(*config)) {
++		dev_err(dev, "firmware: %s: file size %zu is too small\n",
++			filename, blob->size);
 +		err = -EINVAL;
 +		goto err;
 +	}
@@ -1065,12 +1070,22 @@ index 00000000000..a4da1fd2e1e
 +}
 +DEFINE_SHOW_ATTRIBUTE(initial_display_id);
 +
++struct panel_mipi_commands_state {
++	struct panel_mipi *mipi;
++	u8 recvbuf[1024];
++	size_t recvlen;
++};
++
 +static int commands_open(struct inode *inode, struct file *file)
 +{
-+	struct panel_mipi *mipi = inode->i_private;
++	struct panel_mipi_commands_state *state;
 +
-+	mipi->recvlen = 0;
-+	file->private_data = mipi;
++	state = kzalloc(sizeof(*state), GFP_KERNEL);
++	if (!state)
++		return -ENOMEM;
++
++	state->mipi = inode->i_private;
++	file->private_data = state;
 +
 +	return 0;
 +}
@@ -1078,36 +1093,37 @@ index 00000000000..a4da1fd2e1e
 +static ssize_t commands_write(struct file *file, const char __user *data,
 +			      size_t size, loff_t *pos)
 +{
-+	struct panel_mipi *mipi = file->private_data;
-+	ssize_t s = min_t(u64, sizeof(mipi->recvbuf) - mipi->recvlen, size);
++	struct panel_mipi_commands_state *state = file->private_data;
++	struct panel_mipi *mipi = state->mipi;
++	ssize_t s = min_t(u64, sizeof(state->recvbuf) - state->recvlen, size);
 +	size_t valid_len;
 +	int err;
 +
-+	if (!s || !mipi)
++	if (!s)
 +		return -EINVAL;
 +
-+	if (copy_from_user(mipi->recvbuf + mipi->recvlen, data, s))
++	if (copy_from_user(state->recvbuf + state->recvlen, data, s))
 +		return -EINVAL;
 +
-+	mipi->recvlen += s;
++	state->recvlen += s;
 +
-+	err = panel_mipi_validate_commands(mipi, mipi->recvbuf, mipi->recvlen,
++	err = panel_mipi_validate_commands(mipi, state->recvbuf, state->recvlen,
 +					   &valid_len);
 +	if (err)
 +		return err;
 +
 +	if (valid_len > 0) {
 +		PANEL_MIPI_TRANSACTION(mipi, {
-+			err = panel_mipi_write_commands(mipi, mipi->recvbuf,
++			err = panel_mipi_write_commands(mipi, state->recvbuf,
 +							valid_len);
 +		});
 +		if (err)
 +			return err;
 +
-+		mipi->recvlen -= valid_len;
-+		if (mipi->recvlen)
-+			memmove(mipi->recvbuf, mipi->recvbuf + valid_len,
-+				mipi->recvlen);
++		state->recvlen -= valid_len;
++		if (state->recvlen)
++			memmove(state->recvbuf, state->recvbuf + valid_len,
++				state->recvlen);
 +	}
 +
 +	return s;
@@ -1115,12 +1131,7 @@ index 00000000000..a4da1fd2e1e
 +
 +static int commands_release(struct inode *inode, struct file *file)
 +{
-+	struct panel_mipi *mipi = inode->i_private;
-+
-+	if (mipi->recvlen) {
-+		dev_err(mipi->panel.dev, "Premature end of commands\n");
-+		return -EIO;
-+	}
++	kfree(file->private_data);
 +
 +	return 0;
 +}
