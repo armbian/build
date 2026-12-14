@@ -2,7 +2,7 @@
 declare -g BOARD_NAME="Ace"
 declare -g BOARD_VENDOR="gameforce"
 declare -g BOARDFAMILY="rockchip64"
-declare -g BOARD_MAINTAINER="xdub"
+declare -g BOARD_MAINTAINER=""
 declare -g INTRODUCED="2026"
 
 declare -g KERNEL_TARGET="edge"
