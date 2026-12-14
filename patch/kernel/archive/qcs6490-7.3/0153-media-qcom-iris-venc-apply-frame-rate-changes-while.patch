@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xilin Wu <sophon@radxa.com>
+Date: Tue, 8 Dec 2026 17:08:36 +0800
+Subject: media: qcom: iris: venc: apply frame rate changes while encoding
+
+The firmware gets the frame rate along with the bitstream port settings
+when the CAPTURE queue starts streaming, and its rate control budgets
+each frame as bitrate / frame rate. S_PARM on a streaming encoder only
+updates the driver's copy, which the clock calculation uses, and
+succeeds. The firmware keeps the old rate. A client that switches from
+30 to 60 fps at a constant target bitrate gets twice that bitrate, and
+half of it after switching from 60 to 30 fps.
+
+The stateful encoder interface allows changing the frame interval while
+encoding, and the firmware accepts the frame rate property mid-session.
+Add a session op that sends the current frame rate, and call it from
+S_PARM once the CAPTURE queue has been started. Take the instance lock
+around the update: the HFI packet buffer is per instance, and buffer
+queueing builds packets in it under that lock.
+
+Signed-off-by: Xilin Wu <sophon@radxa.com>
+(cherry picked from commit daa526c4279206e5f262fa7f87e1e375ee7ef288)
+---
+ drivers/media/platform/qcom/iris/iris_hfi_common.h       |  1 +
+ drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c |  6 +++
+ drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c |  6 +++
+ drivers/media/platform/qcom/iris/iris_venc.c             | 26 +++++++---
+ 4 files changed, 31 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_common.h b/drivers/media/platform/qcom/iris/iris_hfi_common.h
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_common.h
++++ b/drivers/media/platform/qcom/iris/iris_hfi_common.h
+@@ -121,6 +121,7 @@ struct iris_hfi_session_ops {
+ 	int (*session_set_property)(struct iris_inst *inst,
+ 				    u32 packet_type, u32 flag, u32 plane, u32 payload_type,
+ 				    void *payload, u32 payload_size);
++	int (*session_set_frame_rate)(struct iris_inst *inst);
+ 	int (*session_open)(struct iris_inst *inst);
+ 	int (*session_start)(struct iris_inst *inst, u32 plane);
+ 	int (*session_queue_buf)(struct iris_inst *inst, struct iris_buffer *buffer);
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c b/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
+@@ -1130,10 +1130,16 @@ static int iris_hfi_gen1_session_set_config_params(struct iris_inst *inst, u32 p
+ 	return 0;
+ }
+ 
++static int iris_hfi_gen1_session_set_frame_rate(struct iris_inst *inst)
++{
++	return iris_hfi_gen1_set_frame_rate(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
++}
++
+ static const struct iris_hfi_session_ops iris_hfi_gen1_session_ops = {
+ 	.session_open = iris_hfi_gen1_session_open,
+ 	.session_set_config_params = iris_hfi_gen1_session_set_config_params,
+ 	.session_set_property = iris_hfi_gen1_session_set_property,
++	.session_set_frame_rate = iris_hfi_gen1_session_set_frame_rate,
+ 	.session_start = iris_hfi_gen1_session_start,
+ 	.session_queue_buf = iris_hfi_gen1_session_queue_buffer,
+ 	.session_release_buf = iris_hfi_gen1_session_unset_buffers,
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
+@@ -1372,10 +1372,16 @@ static int iris_hfi_gen2_session_release_buffer(struct iris_inst *inst, struct i
+ 					inst_hfi_gen2->packet->size);
+ }
+ 
++static int iris_hfi_gen2_session_set_frame_rate(struct iris_inst *inst)
++{
++	return iris_hfi_gen2_set_frame_rate(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
++}
++
+ static const struct iris_hfi_session_ops iris_hfi_gen2_session_ops = {
+ 	.session_open = iris_hfi_gen2_session_open,
+ 	.session_set_config_params = iris_hfi_gen2_session_set_config_params,
+ 	.session_set_property = iris_hfi_gen2_session_set_property,
++	.session_set_frame_rate = iris_hfi_gen2_session_set_frame_rate,
+ 	.session_start = iris_hfi_gen2_session_start,
+ 	.session_queue_buf = iris_hfi_gen2_session_queue_buffer,
+ 	.session_release_buf = iris_hfi_gen2_session_release_buffer,
+diff --git a/drivers/media/platform/qcom/iris/iris_venc.c b/drivers/media/platform/qcom/iris/iris_venc.c
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/qcom/iris/iris_venc.c
++++ b/drivers/media/platform/qcom/iris/iris_venc.c
+@@ -446,6 +446,7 @@ int iris_venc_s_selection(struct iris_inst *inst, struct v4l2_selection *s)
+ int iris_venc_s_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
+ {
+ 	struct platform_inst_caps *caps = inst->core->iris_platform_data->inst_caps;
++	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
+ 	struct vb2_queue *src_q = v4l2_m2m_get_src_vq(inst->m2m_ctx);
+ 	struct v4l2_fract *timeperframe = NULL;
+ 	u32 default_rate = DEFAULT_FPS;
+@@ -473,22 +474,31 @@ int iris_venc_s_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
+ 	if (fps > caps->max_frame_rate)
+ 		return -ENOMEM;
+ 
++	mutex_lock(&inst->lock);
++
+ 	old_rate = inst->frame_rate;
+ 	inst->frame_rate = fps;
+ 
+ 	if (vb2_is_streaming(src_q)) {
+ 		ret = iris_check_core_mbpf(inst);
+-		if (ret)
+-			goto reset_rate;
+-		ret = iris_check_core_mbps(inst);
+-		if (ret)
+-			goto reset_rate;
++		if (!ret)
++			ret = iris_check_core_mbps(inst);
+ 	}
+ 
+-	return 0;
++	/*
++	 * The firmware gets the frame rate with the bitstream port settings
++	 * at CAPTURE STREAMON, and its rate control budgets each frame from
++	 * it. Once that has happened, send a new rate directly: the stateful
++	 * encoder interface allows changing it while encoding.
++	 */
++	if (!ret && fps != old_rate &&
++	    (inst->state == IRIS_INST_OUTPUT_STREAMING || inst->state == IRIS_INST_STREAMING))
++		ret = hfi_ops->session_set_frame_rate(inst);
++
++	if (ret)
++		inst->frame_rate = old_rate;
+ 
+-reset_rate:
+-	inst->frame_rate = old_rate;
++	mutex_unlock(&inst->lock);
+ 
+ 	return ret;
+ }
+-- 
+Armbian
+
