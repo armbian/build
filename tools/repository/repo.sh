@@ -357,16 +357,30 @@ process_release() {
 	# An end-of-support (eos) release is published again, but gets no new packages:
 	# main comes from its own snapshot, utils and desktop keep their snapshots.
 	local main_snapshot="${COMMON_SNAPSHOT:?}"
+	# Not "snapshot show": it fails when the source snapshot is dropped.
+	local main_frozen=""
+	aptly snapshot list -config="${CONFIG}" -raw | awk '{print $(NF)}' | grep -qx "${release}-main" && main_frozen=1
 	if [[ "$support" == eos ]]; then
 		main_snapshot="${release}-main"
-		# Not "snapshot show": it fails when the source snapshot is dropped.
-		if ! aptly snapshot list -config="${CONFIG}" -raw | awk '{print $(NF)}' | grep -qx "$main_snapshot"; then
+		if [[ -z "$main_frozen" ]]; then
 			# First run as eos: keep the main that the release publishes now.
-			local published_main
-			published_main=$(aptly publish show -config="${CONFIG}" "${release}" 2>/dev/null | awk '$1 == "main:" {print $2}')
-			if [[ -z "$published_main" ]]; then
+			local published published_main
+			if ! published=$(aptly publish list -config="${CONFIG}" -raw); then
+				log "ERROR: cannot list published releases"
+				return 1
+			fi
+			if ! awk '{print $NF}' <<< "$published" | grep -qx "${release}"; then
 				log "Release $release is eos and not published: skipping"
 				return 0
+			fi
+			if ! published_main=$(aptly publish show -config="${CONFIG}" "${release}"); then
+				log "ERROR: cannot show the publish of $release"
+				return 1
+			fi
+			published_main=$(awk '$1 == "main:" {print $2}' <<< "$published_main")
+			if [[ -z "$published_main" ]]; then
+				log "ERROR: published $release has no main component"
+				return 1
 			fi
 			log "Freezing main of $release from ${published_main}"
 			run_aptly -config="${CONFIG}" snapshot merge "$main_snapshot" "$published_main"
@@ -430,6 +444,12 @@ process_release() {
 	if aptly publish list -config="${CONFIG}" --raw 2>/dev/null | awk '{print $NF}' | grep -qx "${release}"; then
 		log "Dropping existing publish for $release"
 		run_aptly publish drop -config="${CONFIG}" "${release}"
+	fi
+
+	# Supported again: drop the frozen main, so a later eos run freezes the main of that time.
+	if [[ "$support" != eos && -n "$main_frozen" ]]; then
+		log "Dropping frozen main of $release"
+		run_aptly -config="${CONFIG}" snapshot drop "${release}-main"
 	fi
 
 	# Always drop and recreate snapshots for fresh publish
