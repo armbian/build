@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Neil Armstrong <neil.armstrong@linaro.org>
+Date: Wed, 2 Dec 2026 11:05:30 +0100
+Subject: media: qcom: iris: venc: allow GEN2 encoding from 10bit formats
+
+Add the P010 and QC10C raw pixel formats to the encoder OUTPUT queue,
+only exposing them when the platform encoder capabilities report a
+10bit BIT_DEPTH support and when encoding into HEVC since, like on
+the Qualcomm vendor video driver, H.264 10bit encoding is not supported.
+
+Since the coded format is set first, filter out the 10bit raw formats
+when enumerating or setting the OUTPUT queue formats, and fall back to
+the equivalent 8bit raw format when switching away from HEVC.
+
+Also set the right bytesperline for the 10bit formats, use the same
+QC10C width & height alignments as the decoder so QC10C buffers produced
+by the decoder can be directly imported into the encoder, and recalculate
+the bitstream buffer size when the raw format changes.
+
+Assisted-by: LLM
+Signed-off-by: Neil Armstrong <neil.armstrong@linaro.org>
+(cherry picked from commit 2ea2ef02ad5d6631a6197189251fd423cf6db45b)
+---
+ drivers/media/platform/qcom/iris/iris_hfi_gen2.c |   7 +
+ drivers/media/platform/qcom/iris/iris_venc.c     | 132 +++++++---
+ 2 files changed, 108 insertions(+), 31 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2.c
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2.c
+@@ -1180,6 +1180,13 @@ static const struct platform_inst_fw_cap inst_fw_cap_sm8550_enc[] = {
+ 		.flags = CAP_FLAG_OUTPUT_PORT | CAP_FLAG_MENU,
+ 		.set = iris_set_level,
+ 	},
++	{
++		.cap_id = BIT_DEPTH,
++		.min = BIT_DEPTH_8,
++		.max = BIT_DEPTH_10,
++		.step_or_mask = 1,
++		.value = BIT_DEPTH_8,
++	},
+ 	{
+ 		.cap_id = STAGE,
+ 		.min = STAGE_1,
+diff --git a/drivers/media/platform/qcom/iris/iris_venc.c b/drivers/media/platform/qcom/iris/iris_venc.c
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/qcom/iris/iris_venc.c
++++ b/drivers/media/platform/qcom/iris/iris_venc.c
+@@ -3,6 +3,8 @@
+  * Copyright (c) 2022-2025 Qualcomm Innovation Center, Inc. All rights reserved.
+  */
+ 
++#include <linux/soc/qcom/ubwc.h>
++
+ #include <media/v4l2-event.h>
+ #include <media/v4l2-mem2mem.h>
+ 
+@@ -85,31 +87,47 @@ static const u32 iris_venc_formats_cap[] = {
+ };
+ 
+ static const u32 iris_venc_formats_out[] = {
+-	[IRIS_FMT_NV12] = V4L2_PIX_FMT_NV12,
+-	[IRIS_FMT_QC08C] = V4L2_PIX_FMT_QC08C,
++	V4L2_PIX_FMT_NV12,
++	V4L2_PIX_FMT_QC08C,
++	V4L2_PIX_FMT_P010,
++	V4L2_PIX_FMT_QC10C,
+ };
+ 
++static bool iris_venc_raw_format_supported(struct iris_inst *inst, u32 pixfmt)
++{
++	const struct qcom_ubwc_cfg_data *ubwc = inst->core->ubwc_cfg;
++
++	if (!ubwc->ubwc_enc_version &&
++	    (pixfmt == V4L2_PIX_FMT_QC08C || pixfmt == V4L2_PIX_FMT_QC10C))
++		return false;
++
++	/* 10bit input is only supported when encoding into HEVC */
++	if (iris_fmt_is_10bit(pixfmt))
++		return inst->fw_caps[BIT_DEPTH].max == BIT_DEPTH_10 &&
++			inst->codec == V4L2_PIX_FMT_HEVC;
++
++	return true;
++}
++
+ static bool check_format(struct iris_inst *inst, u32 pixfmt, u32 type)
+ {
+-	unsigned int size, i;
+-	const u32 *fmt;
++	unsigned int i;
+ 
+ 	switch (type) {
+ 	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+-		fmt = iris_venc_formats_out;
+-		size = ARRAY_SIZE(iris_venc_formats_out);
++		for (i = 0; i < ARRAY_SIZE(iris_venc_formats_out); i++) {
++			if (iris_venc_formats_out[i] == pixfmt)
++				return iris_venc_raw_format_supported(inst, pixfmt);
++		}
+ 		break;
+ 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
+-		fmt = iris_venc_formats_cap;
+-		size = ARRAY_SIZE(iris_venc_formats_cap);
++		for (i = 0; i < ARRAY_SIZE(iris_venc_formats_cap); i++) {
++			if (iris_venc_formats_cap[i] == pixfmt)
++				return true;
++		}
+ 		break;
+ 	default:
+-		return false;
+-	}
+-
+-	for (i = 0; i < size; i++) {
+-		if (fmt[i] == pixfmt)
+-			return true;
++		break;
+ 	}
+ 
+ 	return false;
+@@ -117,26 +135,26 @@ static bool check_format(struct iris_inst *inst, u32 pixfmt, u32 type)
+ 
+ static u32 find_format_by_index(struct iris_inst *inst, u32 index, u32 type)
+ {
+-	unsigned int size;
+-	const u32 *fmt;
++	unsigned int i;
+ 
+ 	switch (type) {
+ 	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+-		fmt = iris_venc_formats_out;
+-		size = ARRAY_SIZE(iris_venc_formats_out);
++		for (i = 0; i < ARRAY_SIZE(iris_venc_formats_out); i++) {
++			if (!iris_venc_raw_format_supported(inst, iris_venc_formats_out[i]))
++				continue;
++			if (!index--)
++				return iris_venc_formats_out[i];
++		}
+ 		break;
+ 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
+-		fmt = iris_venc_formats_cap;
+-		size = ARRAY_SIZE(iris_venc_formats_cap);
++		if (index < ARRAY_SIZE(iris_venc_formats_cap))
++			return iris_venc_formats_cap[index];
+ 		break;
+ 	default:
+-		return 0;
++		break;
+ 	}
+ 
+-	if (index >= size)
+-		return 0;
+-
+-	return fmt[index];
++	return 0;
+ }
+ 
+ int iris_venc_enum_fmt(struct iris_inst *inst, struct v4l2_fmtdesc *f)
+@@ -203,6 +221,8 @@ int iris_venc_try_fmt(struct iris_inst *inst, struct v4l2_format *f)
+ 	return 0;
+ }
+ 
++static void iris_venc_update_input_format(struct iris_inst *inst);
++
+ static int iris_venc_s_fmt_output(struct iris_inst *inst, struct v4l2_format *f)
+ {
+ 	struct v4l2_format *fmt;
+@@ -215,6 +235,12 @@ static int iris_venc_s_fmt_output(struct iris_inst *inst, struct v4l2_format *f)
+ 	if (!supported)
+ 		return -EINVAL;
+ 
++	/* Bail out if switching away from HEVC and busy */
++	if (iris_fmt_is_10bit(inst->fmt_src->fmt.pix_mp.pixelformat) &&
++	    f->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_HEVC &&
++	    vb2_is_busy(v4l2_m2m_get_src_vq(inst->m2m_ctx)))
++		return -EBUSY;
++
+ 	codec_align = (f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_HEVC) ? 32 : 16;
+ 
+ 	fmt = inst->fmt_dst;
+@@ -225,7 +251,6 @@ static int iris_venc_s_fmt_output(struct iris_inst *inst, struct v4l2_format *f)
+ 	fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, codec_align);
+ 	fmt->fmt.pix_mp.num_planes = 1;
+ 	fmt->fmt.pix_mp.plane_fmt[0].bytesperline = 0;
+-	fmt->fmt.pix_mp.plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_OUTPUT);
+ 
+ 	if (f->fmt.pix_mp.colorspace != V4L2_COLORSPACE_DEFAULT &&
+ 	    f->fmt.pix_mp.colorspace != V4L2_COLORSPACE_REC709 &&
+@@ -236,10 +261,12 @@ static int iris_venc_s_fmt_output(struct iris_inst *inst, struct v4l2_format *f)
+ 	fmt->fmt.pix_mp.ycbcr_enc = f->fmt.pix_mp.ycbcr_enc;
+ 	fmt->fmt.pix_mp.quantization = f->fmt.pix_mp.quantization;
+ 
+-	inst->buffers[BUF_OUTPUT].min_count = iris_vpu_buf_count(inst, BUF_OUTPUT);
+-	inst->buffers[BUF_OUTPUT].size = fmt->fmt.pix_mp.plane_fmt[0].sizeimage;
+ 	fmt->fmt.pix_mp.pixelformat = f->fmt.pix_mp.pixelformat;
+ 	inst->codec = f->fmt.pix_mp.pixelformat;
++	fmt->fmt.pix_mp.plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_OUTPUT);
++	inst->buffers[BUF_OUTPUT].min_count = iris_vpu_buf_count(inst, BUF_OUTPUT);
++	inst->buffers[BUF_OUTPUT].size = fmt->fmt.pix_mp.plane_fmt[0].sizeimage;
++	iris_venc_update_input_format(inst);
+ 	memcpy(f, fmt, sizeof(struct v4l2_format));
+ 
+ 	return 0;
+@@ -261,11 +288,29 @@ static int iris_venc_s_fmt_input(struct iris_inst *inst, struct v4l2_format *f)
+ 
+ 	fmt = inst->fmt_src;
+ 	fmt->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+-	fmt->fmt.pix_mp.width = ALIGN(f->fmt.pix_mp.width, 128);
+-	fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, 32);
+ 	fmt->fmt.pix_mp.num_planes = 1;
+ 	fmt->fmt.pix_mp.pixelformat = f->fmt.pix_mp.pixelformat;
+-	fmt->fmt.pix_mp.plane_fmt[0].bytesperline = ALIGN(f->fmt.pix_mp.width, 128);
++	switch (f->fmt.pix_mp.pixelformat) {
++	case V4L2_PIX_FMT_P010:
++		fmt->fmt.pix_mp.width = ALIGN(f->fmt.pix_mp.width, 128);
++		fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, 32);
++		fmt->fmt.pix_mp.plane_fmt[0].bytesperline =
++			ALIGN(f->fmt.pix_mp.width * 2, 256);
++		break;
++	case V4L2_PIX_FMT_QC10C:
++		fmt->fmt.pix_mp.width = roundup(f->fmt.pix_mp.width, 192);
++		fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, 16);
++		fmt->fmt.pix_mp.plane_fmt[0].bytesperline =
++			ALIGN(f->fmt.pix_mp.width * 4 / 3, 256);
++		break;
++	case V4L2_PIX_FMT_NV12:
++	case V4L2_PIX_FMT_QC08C:
++		fmt->fmt.pix_mp.width = ALIGN(f->fmt.pix_mp.width, 128);
++		fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, 32);
++		fmt->fmt.pix_mp.plane_fmt[0].bytesperline =
++			ALIGN(f->fmt.pix_mp.width, 128);
++		break;
++	}
+ 	fmt->fmt.pix_mp.plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_INPUT);
+ 
+ 	fmt->fmt.pix_mp.colorspace = f->fmt.pix_mp.colorspace;
+@@ -299,12 +344,37 @@ static int iris_venc_s_fmt_input(struct iris_inst *inst, struct v4l2_format *f)
+ 	if (ret)
+ 		return ret;
+ 
++	/* The bitstream buffer size depends on the raw format bit depth */
++	output_fmt->fmt.pix_mp.plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_OUTPUT);
++	inst->buffers[BUF_OUTPUT].size = output_fmt->fmt.pix_mp.plane_fmt[0].sizeimage;
++
+ 	/* The negotiated height carries the Y-to-UV offset for contiguous NV12. */
+ 	memcpy(f, fmt, sizeof(struct v4l2_format));
+ 
+ 	return 0;
+ }
+ 
++/* Fallback input format to 8bit if we're swichting out of HEVC */
++static void iris_venc_update_input_format(struct iris_inst *inst)
++{
++	struct v4l2_format f = *inst->fmt_src;
++	u32 pixfmt = f.fmt.pix_mp.pixelformat;
++
++	if (check_format(inst, pixfmt, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE))
++		return;
++
++	if (pixfmt == V4L2_PIX_FMT_QC10C &&
++	    check_format(inst, V4L2_PIX_FMT_QC08C, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE))
++		f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_QC08C;
++	else
++		f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
++
++	f.fmt.pix_mp.width = inst->enc_raw_width;
++	f.fmt.pix_mp.height = inst->enc_raw_height;
++
++	iris_venc_s_fmt_input(inst, &f);
++}
++
+ int iris_venc_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
+ {
+ 	struct vb2_queue *q;
+-- 
+Armbian
+

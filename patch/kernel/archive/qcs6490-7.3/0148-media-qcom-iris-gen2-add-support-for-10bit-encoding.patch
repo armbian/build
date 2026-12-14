@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Neil Armstrong <neil.armstrong@linaro.org>
+Date: Wed, 2 Dec 2026 11:05:29 +0100
+Subject: media: qcom: iris: gen2: add support for 10bit encoding
+
+Add the necessary plumbing into the HFI Gen2 to signal the encoder
+the right 10bit input pixel format, and as done in the Qualcomm vendor
+video driver:
+- force the HEVC Main10 profile when encoding 10bit content
+- offset the HEVC QP values by the 10bit QpBdOffset (12) since the
+  firmware expects the QP values in the extended 10bit range
+
+The linear stride & scanline calculation already handles P010 for both
+the decoder and encoder, and the encoder doesn't set the UBWC stride
+property, matching the vendor driver which only sets it when decoding.
+
+Assisted-by: LLM
+Signed-off-by: Neil Armstrong <neil.armstrong@linaro.org>
+(cherry picked from commit cc2fc1a422e2e5c510cb1e12be70b5dc940d54e9)
+---
+ drivers/media/platform/qcom/iris/iris_ctrls.c            | 40 +++++++---
+ drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c | 36 ++++-----
+ 2 files changed, 49 insertions(+), 27 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_ctrls.c b/drivers/media/platform/qcom/iris/iris_ctrls.c
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/qcom/iris/iris_ctrls.c
++++ b/drivers/media/platform/qcom/iris/iris_ctrls.c
+@@ -547,6 +547,21 @@ int iris_set_pipe(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
+ 					     &work_route, sizeof(u32));
+ }
+ 
++static bool iris_venc_is_10bit(struct iris_inst *inst)
++{
++	return inst->domain == ENCODER &&
++		iris_fmt_is_10bit(inst->fmt_src->fmt.pix_mp.pixelformat);
++}
++
++/*
++ * The firmware expects 10bit QP values to be offset by the
++ * QpBdOffset (6 * (bit_depth - 8)) of the luma & chroma samples.
++ */
++static u32 iris_venc_qp_offset(struct iris_inst *inst)
++{
++	return iris_venc_is_10bit(inst) ? 12 : 0;
++}
++
+ int iris_set_profile(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
+ {
+ 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
+@@ -556,6 +571,10 @@ int iris_set_profile(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_
+ 		hfi_id = inst->fw_caps[PROFILE_H264].hfi_id;
+ 		hfi_value = inst->fw_caps[PROFILE_H264].value;
+ 	} else {
++		/* Encoding 10bit content requires the Main10 profile */
++		if (iris_venc_is_10bit(inst))
++			inst->fw_caps[PROFILE_HEVC].value = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10;
++
+ 		hfi_id = inst->fw_caps[PROFILE_HEVC].hfi_id;
+ 		hfi_value = inst->fw_caps[PROFILE_HEVC].value;
+ 	}
+@@ -864,6 +883,7 @@ int iris_set_min_qp(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_i
+ 	u32 i_frame_qp = 0, p_frame_qp = 0, b_frame_qp = 0;
+ 	u32 min_qp_enable = 0, client_qp_enable = 0;
+ 	u32 hfi_id = inst->fw_caps[cap_id].hfi_id;
++	u32 offset = iris_venc_qp_offset(inst);
+ 	u32 hfi_val;
+ 
+ 	if (inst->codec == V4L2_PIX_FMT_H264) {
+@@ -905,11 +925,11 @@ int iris_set_min_qp(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_i
+ 				 inst->fw_caps[MIN_FRAME_QP_H264].value);
+ 	} else {
+ 		i_frame_qp = max(inst->fw_caps[I_FRAME_MIN_QP_HEVC].value,
+-				 inst->fw_caps[MIN_FRAME_QP_HEVC].value);
++				 inst->fw_caps[MIN_FRAME_QP_HEVC].value) + offset;
+ 		p_frame_qp = max(inst->fw_caps[P_FRAME_MIN_QP_HEVC].value,
+-				 inst->fw_caps[MIN_FRAME_QP_HEVC].value);
++				 inst->fw_caps[MIN_FRAME_QP_HEVC].value) + offset;
+ 		b_frame_qp = max(inst->fw_caps[B_FRAME_MIN_QP_HEVC].value,
+-				 inst->fw_caps[MIN_FRAME_QP_HEVC].value);
++				 inst->fw_caps[MIN_FRAME_QP_HEVC].value) + offset;
+ 	}
+ 
+ 	hfi_val = i_frame_qp | p_frame_qp << 8 | b_frame_qp << 16 | client_qp_enable << 24;
+@@ -928,6 +948,7 @@ int iris_set_max_qp(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_i
+ 	u32 max_qp_enable = 0, client_qp_enable;
+ 	u32 i_frame_qp, p_frame_qp, b_frame_qp;
+ 	u32 hfi_id = inst->fw_caps[cap_id].hfi_id;
++	u32 offset = iris_venc_qp_offset(inst);
+ 	u32 hfi_val;
+ 
+ 	if (inst->codec == V4L2_PIX_FMT_H264) {
+@@ -969,11 +990,11 @@ int iris_set_max_qp(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_i
+ 				 inst->fw_caps[MAX_FRAME_QP_H264].value);
+ 	} else {
+ 		i_frame_qp = min(inst->fw_caps[I_FRAME_MAX_QP_HEVC].value,
+-				 inst->fw_caps[MAX_FRAME_QP_HEVC].value);
++				 inst->fw_caps[MAX_FRAME_QP_HEVC].value) + offset;
+ 		p_frame_qp = min(inst->fw_caps[P_FRAME_MAX_QP_HEVC].value,
+-				 inst->fw_caps[MAX_FRAME_QP_HEVC].value);
++				 inst->fw_caps[MAX_FRAME_QP_HEVC].value) + offset;
+ 		b_frame_qp = min(inst->fw_caps[B_FRAME_MAX_QP_HEVC].value,
+-				 inst->fw_caps[MAX_FRAME_QP_HEVC].value);
++				 inst->fw_caps[MAX_FRAME_QP_HEVC].value) + offset;
+ 	}
+ 
+ 	hfi_val = i_frame_qp | p_frame_qp << 8 | b_frame_qp << 16 |
+@@ -992,6 +1013,7 @@ int iris_set_frame_qp(struct iris_inst *inst, enum platform_inst_fw_cap_type cap
+ 	u32 i_qp_enable = 0, p_qp_enable = 0, b_qp_enable = 0, client_qp_enable;
+ 	u32 i_frame_qp, p_frame_qp, b_frame_qp;
+ 	u32 hfi_id = inst->fw_caps[cap_id].hfi_id;
++	u32 offset = iris_venc_qp_offset(inst);
+ 	struct vb2_queue *q;
+ 	u32 hfi_val;
+ 
+@@ -1032,9 +1054,9 @@ int iris_set_frame_qp(struct iris_inst *inst, enum platform_inst_fw_cap_type cap
+ 		p_frame_qp = inst->fw_caps[P_FRAME_QP_H264].value;
+ 		b_frame_qp = inst->fw_caps[B_FRAME_QP_H264].value;
+ 	} else {
+-		i_frame_qp = inst->fw_caps[I_FRAME_QP_HEVC].value;
+-		p_frame_qp = inst->fw_caps[P_FRAME_QP_HEVC].value;
+-		b_frame_qp = inst->fw_caps[B_FRAME_QP_HEVC].value;
++		i_frame_qp = inst->fw_caps[I_FRAME_QP_HEVC].value + offset;
++		p_frame_qp = inst->fw_caps[P_FRAME_QP_HEVC].value + offset;
++		b_frame_qp = inst->fw_caps[B_FRAME_QP_HEVC].value + offset;
+ 	}
+ 
+ 	hfi_val = i_frame_qp | p_frame_qp << 8 | b_frame_qp << 16 |
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
+@@ -480,26 +480,26 @@ static int iris_hfi_gen2_set_colorformat(struct iris_inst *inst, u32 plane)
+ 	u32 port = iris_hfi_gen2_get_port(inst, plane);
+ 	u32 hfi_colorformat, pixelformat;
+ 
+-	if (inst->domain == DECODER) {
++	if (inst->domain == DECODER)
+ 		pixelformat = inst->fmt_dst->fmt.pix_mp.pixelformat;
+-		switch (pixelformat) {
+-		case V4L2_PIX_FMT_NV12:
+-			hfi_colorformat = HFI_COLOR_FMT_NV12;
+-			break;
+-		case V4L2_PIX_FMT_QC08C:
+-			hfi_colorformat = HFI_COLOR_FMT_NV12_UBWC;
+-			break;
+-		case V4L2_PIX_FMT_P010:
+-			hfi_colorformat = HFI_COLOR_FMT_P010;
+-			break;
+-		case V4L2_PIX_FMT_QC10C:
+-			hfi_colorformat = HFI_COLOR_FMT_TP10_UBWC;
+-			break;
+-		}
+-	} else {
++	else
+ 		pixelformat = inst->fmt_src->fmt.pix_mp.pixelformat;
+-		hfi_colorformat = pixelformat == V4L2_PIX_FMT_NV12 ?
+-			HFI_COLOR_FMT_NV12 : HFI_COLOR_FMT_NV12_UBWC;
++
++	switch (pixelformat) {
++	case V4L2_PIX_FMT_NV12:
++		hfi_colorformat = HFI_COLOR_FMT_NV12;
++		break;
++	case V4L2_PIX_FMT_QC08C:
++		hfi_colorformat = HFI_COLOR_FMT_NV12_UBWC;
++		break;
++	case V4L2_PIX_FMT_P010:
++		hfi_colorformat = HFI_COLOR_FMT_P010;
++		break;
++	case V4L2_PIX_FMT_QC10C:
++		hfi_colorformat = HFI_COLOR_FMT_TP10_UBWC;
++		break;
++	default:
++		return -EINVAL;
+ 	}
+ 
+ 	return iris_hfi_gen2_session_set_property(inst,
+-- 
+Armbian
+

@@ -36,6 +36,10 @@ function extension_prepare_config__prepare_grub_standard() {
 		else
 			if [[ $BOOTPART_REQUIRED == "yes" ]]; then # It is important to place this into /boot to have unified boot partition, especially when CRYPTROOT is used
 				declare -g UEFI_MOUNT_POINT=/boot
+				# /boot holds the initramfs. The first one has most drivers (over
+				# 200 MiB on x86). update-initramfs copies it as a backup (FAT has no
+				# hard links), then writes the new one: 512 MiB is too small.
+				default_uefisize=2048
 			fi
 			# No separate /boot partition: /boot is either on the root
 			# filesystem, or on the EFI partition when BOOTPART_REQUIRED=yes.
@@ -44,7 +48,7 @@ function extension_prepare_config__prepare_grub_standard() {
 					# /boot is the EFI partition: BOOTSIZE sizes it, unless UEFISIZE is set.
 					# BOOTSIZE 1-8 means the default size, as in prepare_partitions.
 					default_uefisize="${BOOTSIZE}"
-					[[ "${BOOTSIZE}" =~ ^[0-9]+$ ]] && ((BOOTSIZE <= 8)) && default_uefisize=512
+					[[ "${BOOTSIZE}" =~ ^[0-9]+$ ]] && ((BOOTSIZE <= 8)) && default_uefisize=2048
 					display_alert "GRUB: /boot is the EFI partition" "size ${UEFISIZE:-${default_uefisize}} MiB" "info"
 				else
 					display_alert "BOOTSIZE is ignored with GRUB" "/boot is on the root filesystem; use BOOTFS_TYPE=ext4 for a separate /boot" "wrn"
