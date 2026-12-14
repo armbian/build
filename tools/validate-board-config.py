@@ -86,9 +86,11 @@ def parse_assignments(text: str) -> dict[str, str]:
             m2 = re.search(r'\s#', value)
             if m2:
                 value = value[:m2.start()].strip()
-        # Strip surrounding matching quotes for the empty-check.
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
-            value = value[1:-1]
+        # Keep only the quoted part: a comment can follow the closing quote.
+        if value[:1] in ('"', "'"):
+            end = value.find(value[0], 1)
+            if end > 0:
+                value = value[1:end]
         out[key] = value
     return out
 
