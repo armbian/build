@@ -76,7 +76,8 @@ function post_customize_image__lckfb_taishanpi_4m_board_services() {
 	# app on the vendor kernel, where the MIPI cameras work
 	if [[ "${BUILD_DESKTOP}" == "yes" && "${DESKTOP_ENVIRONMENT}" == "gnome" ]]; then
 		local apps=(gnome-calls callaudiod chatty)
-		[[ "${BRANCH}" == vendor* ]] && apps+=(gnome-snapshot)
+		# Bookworm has no gnome-snapshot
+		[[ "${BRANCH}" == vendor* && "${RELEASE}" != bookworm ]] && apps+=(gnome-snapshot)
 		chroot_sdcard_apt_get_install "${apps[@]}"
 	fi
 }
