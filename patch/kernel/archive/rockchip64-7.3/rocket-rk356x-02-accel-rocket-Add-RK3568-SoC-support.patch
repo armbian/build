@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Midgy BALON <midgy971@gmail.com>
+Date: Fri, 11 Dec 2026 00:08:52 +1300
+Subject: [PATCH] accel: rocket: Add RK3568 SoC support
+
+The RK3568 has a single core of the same NVDLA-derived NPU IP as the
+RK3588, with a 32-bit AXI master.  Add rk3568_soc_data and its
+compatible.
+
+Unlike the RK3588, the RK3568 NPU's compute clock is a PVTPLL managed by
+TF-A via SCMI; start it from an noc_init callback with a real rate change
+(an intermediate rate defeats the clock framework's unchanged-rate
+shortcut).  Powering on and de-idling the NPU NoC are left to the power
+domain (genpd), which performs them when the IOMMU supplier is resumed,
+so the driver does not poke the PMU directly.
+
+If noc_init fails, unwind through rocket_core_fini() so the core is torn
+down completely rather than leaking the runtime-PM and IOMMU state.
+
+Signed-off-by: Midgy BALON <midgy971@gmail.com>
+
+[Local port by Jiaxing Hu of RFC v4 3/9; not for posting. Adapted to
+ this tree's rocket_soc_data: the RK3568 entry also sets num_clks = 4
+ (aclk, hclk, npu, pclk), num_resets = 2 (srst_a, srst_h),
+ multi_power_domain = false and task_con_16bit = false (RK356x uses the
+ 12-bit PC_TASK_CON task number, vendor rk356x_rknpu_config
+ pc_task_number_bits = 12). noc_init is called through core->soc and
+ placed after this tree's pm_runtime_resume_and_get() in
+ rocket_core_init(). The 600 -> 1000 MHz SCMI kick is ported as
+ written; the test branch on top makes it a module parameter that is
+ off by default, because the vendor OPP table disables 1 GHz and TF-A
+ runs the NPU from PVTPLL at that rate.]
+---
+ drivers/accel/rocket/rocket_core.c |  9 ++++++++
+ drivers/accel/rocket/rocket_core.h |  7 ++++++
+ drivers/accel/rocket/rocket_drv.c  | 34 ++++++++++++++++++++++++++++++
+ 3 files changed, 50 insertions(+)
+
+diff --git a/drivers/accel/rocket/rocket_core.c b/drivers/accel/rocket/rocket_core.c
+index 1b3b39930..d1d4febb5 100644
+--- a/drivers/accel/rocket/rocket_core.c
++++ b/drivers/accel/rocket/rocket_core.c
+@@ -117,6 +117,15 @@ int rocket_core_init(struct rocket_core *core)
+ 		return err;
+ 	}
+ 
++	if (core->soc->noc_init) {
++		err = core->soc->noc_init(core);
++		if (err) {
++			pm_runtime_put_sync(dev);
++			rocket_core_fini(core);
++			return err;
++		}
++	}
++
+ 	version = rocket_pc_readl(core, VERSION);
+ 	version += rocket_pc_readl(core, VERSION_NUM) & 0xffff;
+ 
+diff --git a/drivers/accel/rocket/rocket_core.h b/drivers/accel/rocket/rocket_core.h
+index fd5b8da50..9c12674c2 100644
+--- a/drivers/accel/rocket/rocket_core.h
++++ b/drivers/accel/rocket/rocket_core.h
+@@ -28,6 +28,8 @@
+ #define rocket_core_writel(core, reg, value) \
+ 	writel(value, (core)->core_iomem + (REG_CORE_##reg) - REG_CORE_S_STATUS)
+ 
++struct rocket_core;
++
+ /* Per-SoC differences, selected by the of_device_id match data. */
+ struct rocket_soc_data {
+ 	unsigned int num_clks;		/* clk_bulk count: 4 base, 6 with CBUF */
+@@ -35,6 +37,11 @@ struct rocket_soc_data {
+ 	bool multi_power_domain;	/* device spans more than one PM domain */
+ 	bool task_con_16bit;		/* PC_TASK_CON uses the 16-bit task number */
+ 	unsigned int dma_bits;		/* address width of the NPU's AXI master */
++	/*
++	 * Optional callback to bring up the NPU before it is reachable.
++	 * Used on RK3568 to start the PVTPLL compute clock via SCMI.
++	 */
++	int (*noc_init)(struct rocket_core *core);
+ };
+ 
+ struct rocket_core {
+diff --git a/drivers/accel/rocket/rocket_drv.c b/drivers/accel/rocket/rocket_drv.c
+index 96bd68eba..06f00665b 100644
+--- a/drivers/accel/rocket/rocket_drv.c
++++ b/drivers/accel/rocket/rocket_drv.c
+@@ -10,6 +10,7 @@
+ #include <linux/err.h>
+ #include <linux/iommu.h>
+ #include <linux/of.h>
++#include <linux/of_clk.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ 
+@@ -304,6 +305,38 @@ static void rocket_remove(struct platform_device *pdev)
+ 	}
+ }
+ 
++/*
++ * The NPU compute clock is a PVTPLL managed by TF-A via SCMI; spin it up
++ * with a real rate change (an intermediate rate defeats the clock
++ * framework's unchanged-rate shortcut).  Powering on and de-idling the NPU
++ * NoC are handled by the power domain (genpd) before the NPU is accessed.
++ */
++static int rk3568_noc_init(struct rocket_core *core)
++{
++	struct clk *npu_clk;
++
++	npu_clk = of_clk_get_by_name(core->dev->of_node, "npu");
++	if (IS_ERR(npu_clk))
++		return dev_err_probe(core->dev, PTR_ERR(npu_clk),
++				     "failed to get the NPU SCMI clock\n");
++
++	if (clk_set_rate(npu_clk, 600000000UL) ||
++	    clk_set_rate(npu_clk, 1000000000UL))
++		dev_warn(core->dev, "failed to set the NPU compute clock rate\n");
++	clk_put(npu_clk);
++
++	return 0;
++}
++
++static const struct rocket_soc_data rk3568_soc_data = {
++	.num_clks = 4,
++	.num_resets = 2,
++	.multi_power_domain = false,
++	.task_con_16bit = false,
++	.dma_bits = 32,
++	.noc_init = rk3568_noc_init,
++};
++
+ static const struct rocket_soc_data rk3588_soc_data = {
+ 	.num_clks = 4,
+ 	.num_resets = 2,
+@@ -321,6 +354,7 @@ static const struct rocket_soc_data rk3576_soc_data = {
+ };
+ 
+ const struct of_device_id rocket_dt_match[] = {
++	{ .compatible = "rockchip,rk3568-rknn-core", .data = &rk3568_soc_data },
+ 	{ .compatible = "rockchip,rk3588-rknn-core", .data = &rk3588_soc_data },
+ 	{ .compatible = "rockchip,rk3576-rknn-core", .data = &rk3576_soc_data },
+ 	{}

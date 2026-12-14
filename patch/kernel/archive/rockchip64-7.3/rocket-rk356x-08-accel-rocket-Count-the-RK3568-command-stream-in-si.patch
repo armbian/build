@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jiaxing Hu <gahing@gahingwoo.com>
+Date: Sun, 13 Dec 2026 17:22:02 +1300
+Subject: [PATCH] accel: rocket: Count the RK3568 command stream in single
+ entries
+
+PC_REGISTER_AMOUNTS tells the PC how much of the command stream to
+fetch. On RK3588 and RK3576 it counts in pairs of 64-bit register
+commands, hence the (n + 1) / 2 - 1. The RK3568 counts single entries:
+the vendor driver has pc_data_amount_scale = 1 for rk356x and 2 for
+every other SoC, and the vendor compiler's rk3566 streams chain with a
+next-task amount of 0x48 for a 73-entry task.
+
+With the pair count the PC on RK3568 fetches only the first half of a
+task. A convolution then never reaches its CMAC, DPU and RDMA setup or
+the final op_en, so the CNA never fetches weights and the job times
+out. That is the "CNA never fetches weights" stall reported against the
+RK3568 support.
+
+Make the scale part of the per-SoC data, 1 on RK3568 and 2 on RK3588
+and RK3576, which keeps the existing SoCs unchanged.
+
+Tested on a TaishanPi 1M (RK3566): the vendor compiler's rk3566 1x1
+convolution completes with the correct output; with the pair count it
+times out with no weight read.
+
+Link: https://lore.kernel.org/all/20261214064554.3678160-1-gahing@gahingwoo.com/
+Signed-off-by: Jiaxing Hu <gahing@gahingwoo.com>
+---
+ drivers/accel/rocket/rocket_core.h | 5 +++++
+ drivers/accel/rocket/rocket_drv.c  | 3 +++
+ drivers/accel/rocket/rocket_job.c  | 6 ++++--
+ 3 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/accel/rocket/rocket_core.h b/drivers/accel/rocket/rocket_core.h
+index e66e27902..fd29043bf 100644
+--- a/drivers/accel/rocket/rocket_core.h
++++ b/drivers/accel/rocket/rocket_core.h
+@@ -37,6 +37,11 @@ struct rocket_soc_data {
+ 	bool multi_power_domain;	/* device spans more than one PM domain */
+ 	bool task_con_16bit;		/* PC_TASK_CON uses the 16-bit task number */
+ 	unsigned int dma_bits;		/* address width of the NPU's AXI master */
++	/*
++	 * PC_DATA_AMOUNT counts the command stream in units of this many
++	 * 64-bit register commands: 2 on RK3588/RK3576, 1 on RK3568.
++	 */
++	unsigned int pc_data_amount_scale;
+ 	/*
+ 	 * Optional callback to bring up the NPU before it is reachable.
+ 	 * Used on RK3568 to start the PVTPLL compute clock via SCMI.
+diff --git a/drivers/accel/rocket/rocket_drv.c b/drivers/accel/rocket/rocket_drv.c
+index 06f00665b..49f991160 100644
+--- a/drivers/accel/rocket/rocket_drv.c
++++ b/drivers/accel/rocket/rocket_drv.c
+@@ -334,6 +334,7 @@ static const struct rocket_soc_data rk3568_soc_data = {
+ 	.multi_power_domain = false,
+ 	.task_con_16bit = false,
+ 	.dma_bits = 32,
++	.pc_data_amount_scale = 1,
+ 	.noc_init = rk3568_noc_init,
+ };
+ 
+@@ -343,6 +344,7 @@ static const struct rocket_soc_data rk3588_soc_data = {
+ 	.multi_power_domain = false,
+ 	.task_con_16bit = false,
+ 	.dma_bits = 40,
++	.pc_data_amount_scale = 2,
+ };
+ 
+ static const struct rocket_soc_data rk3576_soc_data = {
+@@ -351,6 +353,7 @@ static const struct rocket_soc_data rk3576_soc_data = {
+ 	.multi_power_domain = true,
+ 	.task_con_16bit = true,
+ 	.dma_bits = 40,
++	.pc_data_amount_scale = 2,
+ };
+ 
+ const struct of_device_id rocket_dt_match[] = {
+diff --git a/drivers/accel/rocket/rocket_job.c b/drivers/accel/rocket/rocket_job.c
+index 382ea8fe7..57d3a435b 100644
+--- a/drivers/accel/rocket/rocket_job.c
++++ b/drivers/accel/rocket/rocket_job.c
+@@ -136,7 +136,7 @@ fail:
+ static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *job)
+ {
+ 	struct rocket_task *task;
+-	unsigned int extra_bit;
++	unsigned int extra_bit, scale;
+ 
+ 	/* Don't queue the job if a reset is in progress */
+ 	if (atomic_read(&core->reset.pending))
+@@ -162,8 +162,10 @@ static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *jo
+ 					    extra_bit);
+ 
+ 	rocket_pc_writel(core, BASE_ADDRESS, task->regcmd);
++	scale = core->soc->pc_data_amount_scale;
+ 	rocket_pc_writel(core, REGISTER_AMOUNTS,
+-			 PC_REGISTER_AMOUNTS_PC_DATA_AMOUNT((task->regcmd_count + 1) / 2 - 1));
++			 PC_REGISTER_AMOUNTS_PC_DATA_AMOUNT((task->regcmd_count + scale - 1) /
++							    scale - 1));
+ 
+ 	rocket_pc_writel(core, INTERRUPT_MASK, PC_INTERRUPT_MASK_DPU_0 | PC_INTERRUPT_MASK_DPU_1);
+ 	rocket_pc_writel(core, INTERRUPT_CLEAR, PC_INTERRUPT_CLEAR_DPU_0 | PC_INTERRUPT_CLEAR_DPU_1);
