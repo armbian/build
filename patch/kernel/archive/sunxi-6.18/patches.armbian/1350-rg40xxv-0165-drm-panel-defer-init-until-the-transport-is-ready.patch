@@ -1,0 +1,121 @@
+From: Novice-PG <novice-pg@users.noreply.github.com>
+Subject: [PATCH] drm/panel: defer DSI panel init until the transport is ready
+
+DRM can prepare and enable the panel from the attach hotplug, before the
+DSI transport is ready.  The early callbacks returned success without
+powering the panel on, so the display stayed dark.  Record the deferred
+prepare and enable requests, replay them after the transport is ready,
+and guard the disable and unprepare paths while it is not.
+
+---
+--- a/drivers/gpu/drm/panel/panel-mipi.c
++++ b/drivers/gpu/drm/panel/panel-mipi.c
+@@ -163,6 +163,8 @@
+ 	bool pins_asleep;
+ 	bool transport_ready;
+ 	bool hw_initialized;
++	bool deferred_prepare;
++	bool deferred_enable;
+ 
+ 	unsigned int reset_delay;
+ 	unsigned int init_delay;
+@@ -595,8 +597,10 @@
+ 	struct panel_mipi *mipi = to_panel_mipi(panel);
+ 	int err;
+ 
+-	if (!mipi->transport_ready)
++	if (!mipi->transport_ready) {
++		mipi->deferred_enable = true;
+ 		return 0;
++	}
+ 
+ 	if (mipi->pins_asleep) {
+ 		err = pinctrl_pm_select_default_state(panel->dev);
+@@ -631,6 +635,9 @@
+ 		msleep(mipi->backlight_delay);
+ 	}
+ 
++	mipi->deferred_prepare = false;
++	mipi->deferred_enable = false;
++
+ 	return 0;
+ }
+ 
+@@ -639,6 +646,14 @@
+ 	struct panel_mipi *mipi = to_panel_mipi(panel);
+ 	int err = 0;
+ 
++	if (!mipi->transport_ready) {
++		mipi->deferred_enable = false;
++		return 0;
++	}
++
++	if (!mipi->hw_initialized)
++		return 0;
++
+ 	PANEL_MIPI_TRANSACTION(mipi, {
+ 		err = panel_mipi_write(mipi, MIPI_DCS_SET_DISPLAY_OFF);
+ 	});
+@@ -684,8 +699,10 @@
+ 	struct panel_mipi *mipi = to_panel_mipi(panel);
+ 
+ 	/* DRM may prepare the panel from the attach hotplug. */
+-	if (!mipi->transport_ready)
++	if (!mipi->transport_ready) {
++		mipi->deferred_prepare = true;
+ 		return 0;
++	}
+ 
+ 	return panel_mipi_power_on(mipi);
+ }
+@@ -695,6 +712,12 @@
+ 	struct panel_mipi *mipi = to_panel_mipi(panel);
+ 	int err;
+ 
++	if (!mipi->transport_ready) {
++		mipi->deferred_prepare = false;
++		mipi->deferred_enable = false;
++		return 0;
++	}
++
+ 	if (!mipi->hw_initialized)
+ 		return 0;
+ 
+@@ -752,6 +775,22 @@
+ 	return 0;
+ }
+ 
++/* Replay prepare/enable that ran on the attach hotplug before the link. */
++static int panel_mipi_replay_deferred(struct panel_mipi *mipi)
++{
++	bool enable = mipi->deferred_enable;
++
++	mipi->deferred_prepare = false;
++	mipi->deferred_enable = false;
++
++	if (enable)
++		return panel_mipi_enable(&mipi->panel);
++	if (!mipi->hw_initialized)
++		return panel_mipi_power_on(mipi);
++
++	return 0;
++}
++
+ static int panel_mipi_get_modes(struct drm_panel *panel,
+ 				struct drm_connector *connector)
+ {
+@@ -1225,6 +1264,14 @@
+ 	}
+ 	mipi->transport_ready = true;
+ 
++	err = panel_mipi_replay_deferred(mipi);
++	if (err) {
++		panel_mipi_cleanup(mipi);
++		mipi_dsi_detach(dsi);
++		return dev_err_probe(&dsi->dev, err,
++				     "Failed to initialise the DSI panel\n");
++	}
++
+ 	err = panel_mipi_register_interfaces(&dsi->dev, mipi);
+ 	if (err) {
+ 		panel_mipi_cleanup(mipi);
