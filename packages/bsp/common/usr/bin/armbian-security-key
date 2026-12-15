@@ -17,7 +17,10 @@
 #   enroll-disk [--force] [--usb <partition>]
 #                          the key unlocks the encrypted root at boot. Prints
 #                          a recovery key: it unlocks without the key. --usb:
-#                          also a recovery key file on that USB stick.
+#                          also a recovery key file on that USB stick. A new
+#                          recovery key and a new stick revoke the older ones.
+#                          A lost recovery key:
+#                          systemd-cryptenroll --wipe-slot=recovery <device>
 #   lock-on-removal on|off the removal of a security key locks all sessions
 #
 # --json: enroll-ssh and enroll-disk print their result as JSON.
@@ -228,6 +231,34 @@ cmd_enroll_ssh() {
 
 # The recovery key: 8 groups of 5 digits, about 133 bits. Digits: the same
 # keys on most keyboard layouts. The boot prompt takes it with the dashes.
+# The key slot that <keyfile> opens on <device>.
+luks_slot_of() { # <device> <keyfile>
+	LC_ALL=C cryptsetup open --test-passphrase -v --key-file "$2" "$1" 2>&1 \
+		| sed -n 's/^Key slot \([0-9]*\) unlocked.*/\1/p'
+}
+
+# A LUKS2 token of <type> names the slot of <keyfile>: a later tool finds it.
+# systemd-cryptenroll --wipe-slot=recovery removes a systemd-recovery slot.
+luks_tag_slot() { # <device> <keyfile> <type>
+	local slot
+	slot=$(luks_slot_of "$1" "$2")
+	[[ $slot =~ ^[0-9]+$ ]] || return 1
+	printf '{"type":"%s","keyslots":["%s"]}' "$3" "$slot" | cryptsetup token import "$1" > /dev/null 2>&1
+}
+
+# The older slots of <type>, except the slot of <keyfile>, go. <keyfile> authorizes.
+luks_revoke_type() { # <device> <keyfile> <type>
+	local new id slot
+	new=$(luks_slot_of "$1" "$2")
+	while read -r id slot; do
+		[[ -n $id && -n $slot && $slot != "$new" ]] || continue
+		cryptsetup luksKillSlot -q --key-file "$2" "$1" "$slot" > /dev/null 2>&1 \
+			&& cryptsetup token remove --token-id "$id" "$1" > /dev/null 2>&1 \
+			|| echo "Warning: cannot revoke the older $3 key slot $slot" >&2
+	done < <(cryptsetup luksDump --dump-json-metadata "$1" 2> /dev/null \
+		| jq -r --arg t "$3" '.tokens | to_entries[] | select(.value.type == $t) | "\(.key) \(.value.keyslots[])"')
+}
+
 recovery_code() {
 	local d="" i code=""
 	# Random bytes 0-9 in ASCII, about 40 in 1 kB. No pipe from /dev/urandom
@@ -363,6 +394,16 @@ cmd_enroll_disk() {
 	update-initramfs -u -k all > /dev/null 2>&1 || rollback "update-initramfs failed" rebuild
 	[[ $(lsinitramfs "$initrd" 2> /dev/null) == *libcryptsetup-token-systemd-fido2.so* ]] \
 		|| rollback "the initramfs has no FIDO2 unlock" rebuild
+	# Tokens name the new slots. A new recovery key and a new stick replace
+	# the older ones: a lost one stops opening the disk.
+	luks_tag_slot "$dev" "$bak/recovery" systemd-recovery \
+		|| echo "Warning: the recovery key slot has no token: it cannot be revoked by type" >&2
+	luks_revoke_type "$dev" "$bak/recovery" systemd-recovery
+	if [[ -n $usb ]]; then
+		luks_tag_slot "$dev" "$bak/usb" armbian-recovery-usb \
+			|| echo "Warning: the USB key slot has no token: a new stick will not replace it" >&2
+		luks_revoke_type "$dev" "$bak/usb" armbian-recovery-usb
+	fi
 	rm -rf "$bak"
 	# 5. The keyfile. The initramfs no longer has it.
 	if ((${#unlock[@]})); then
