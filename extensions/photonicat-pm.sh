@@ -1,4 +1,4 @@
-# @description Installs the `photonicat-pm` DKMS power-management driver for the Ariaboard Photonicat router. Fetches the latest `HackingGate/photonicat-pm` release deb and builds the kernel module in the chroot, forcing `INSTALL_HEADERS=yes`. Requires a kernel with a working headers package and is skipped on kernels ≥ 6.20.
+# @description Installs the `photonicat-pm` DKMS power-management driver for the Ariaboard Photonicat router. Fetches the latest `HackingGate/photonicat-pm` release deb and builds the kernel module in the chroot, forcing `INSTALL_HEADERS=yes`. Requires a kernel with a working headers package and is skipped on kernels ≥ 7.4.
 
 function extension_finish_config__install_kernel_headers_for_photonicat_pm_dkms() {
 
@@ -12,7 +12,7 @@ function extension_finish_config__install_kernel_headers_for_photonicat_pm_dkms(
 
 function post_install_kernel_debs__install_photonicat_pm_dkms_package() {
 
-	if linux-version compare "${KERNEL_MAJOR_MINOR}" ge 6.20; then
+	if linux-version compare "${KERNEL_MAJOR_MINOR}" ge 7.4; then
 		display_alert "Kernel version is too recent" "skipping photonicat-pm dkms for kernel v${KERNEL_MAJOR_MINOR}" "warn"
 		return 0
 	fi

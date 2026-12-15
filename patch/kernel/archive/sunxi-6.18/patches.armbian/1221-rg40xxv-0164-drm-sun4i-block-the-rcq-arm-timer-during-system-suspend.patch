@@ -1,0 +1,104 @@
+From: Novice-PG <novice-pg@users.noreply.github.com>
+Subject: [PATCH] drm/sun4i: block the RCQ arm timer during system suspend
+
+The commit and vblank paths can still schedule the RCQ arm timer after
+the mixer clocks are gated.  Mark the RCQ engine suspended under arm_lock
+before the timer is canceled, make every arm path drop work while the
+flag is set, and clear it only after the resume path has restored the
+clocks and registers.
+
+---
+--- a/drivers/gpu/drm/sun4i/sun55i_de.c
++++ b/drivers/gpu/drm/sun4i/sun55i_de.c
+@@ -976,7 +976,7 @@
+ 	u32 target, cur_line;
+ 	u64 lines;
+ 
+-	if (!de->ns_per_line || !tcon_curline_io)
++	if (de->suspended || !de->ns_per_line || !tcon_curline_io)
+ 		return;
+ 
+ 	target = sun55i_de_arm_target(de);
+@@ -1022,6 +1022,14 @@
++	if (mixer->clocks_suspended)
++		return;
++
+ 	wmb();
+ 
+ 	spin_lock_irqsave(&de->arm_lock, flags);
++	if (de->suspended) {
++		de->arm_pending = false;
++		spin_unlock_irqrestore(&de->arm_lock, flags);
++		return;
++	}
+ 	/* TEMP: a stage landing while one is still pending = no vblank in between */
+ 	if (de->arm_pending) {
+ 		de->coalesced++;
+@@ -1122,6 +1127,10 @@
+ 	spin_lock_irqsave(&de->arm_lock, flags);
+ 	/* hrtimer fired: a racing commit must see this and re-schedule itself */
+ 	de->arm_sched = false;
++	if (de->suspended) {
++		spin_unlock_irqrestore(&de->arm_lock, flags);
++		return HRTIMER_NORESTART;
++	}
+ 	if (de->arm_pending) {
+ 		u32 cur = tcon_curline_io ? readl(tcon_curline_io) & 0xfff : 0;
+ 
+@@ -1173,6 +1182,9 @@
+ 
+ 	spin_lock_irqsave(&de->arm_lock, flags);
+ 
++	if (de->suspended)
++		goto out;
++
+ 	/* nothing staged, or a timed arm is already pending for this commit */
+ 	if (!de->arm_pending || de->arm_sched)
+ 		goto out;
+--- a/drivers/gpu/drm/sun4i/sun55i_de.h
++++ b/drivers/gpu/drm/sun4i/sun55i_de.h
+@@ -130,6 +130,7 @@
+ 	bool				arm_pending;	/* RCQ staged, not armed */
+ 	bool				arm_sched;	/* hrtimer queued for the arm */
+ 	bool				armed_once;	/* datapath fully loaded once */
++	bool				suspended;	/* clocks gated, no arms */
+ 	/*
+ 	 * Full-reload arms left to issue after a modeset. A single full-reload
+ 	 * RCQ load does not reliably latch every block (live-verified: the
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -512,14 +512,15 @@
+ 
+ 		/*
+ 		 * A pending RCQ arm timer can touch the mixer registers after
+-		 * the clocks are gated.  Cancel it outside arm_lock (the timer
+-		 * callback takes that lock) and drop any staged arm.
++		 * the clocks are gated.  Block new arms under arm_lock, then
++		 * cancel the timer outside it (the callback takes that lock).
+ 		 */
+-		hrtimer_cancel(&de->arm_timer);
+ 		spin_lock_irqsave(&de->arm_lock, flags);
++		de->suspended = true;
+ 		de->arm_sched = false;
+ 		de->arm_pending = false;
+ 		spin_unlock_irqrestore(&de->arm_lock, flags);
++		hrtimer_cancel(&de->arm_timer);
+ 	}
+ 
+ 	/* OEM manager shutdown allows 5 ms for the disable to settle. */
+@@ -555,6 +556,15 @@
+ 	if (ret)
+ 		goto err_mod;
+ 
++	if (mixer->cfg->uses_rcq && mixer->de) {
++		struct sun55i_de *de = mixer->de;
++		unsigned long flags;
++
++		spin_lock_irqsave(&de->arm_lock, flags);
++		de->suspended = false;
++		spin_unlock_irqrestore(&de->arm_lock, flags);
++	}
++
+ 	mixer->clocks_suspended = false;
+ 	return 0;
+ err_mod:

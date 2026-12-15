@@ -1,0 +1,209 @@
+#!/bin/sh
+# Unlocks a crypttab device with its FIDO2 security key (systemd-fido2 token)
+# before cryptroot runs. cryptroot skips a device that is open already. Without
+# the key, or on a failure, cryptroot asks for the passphrase or recovery key.
+
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in
+	prereqs) prereqs; exit 0 ;;
+esac
+
+ls /usr/lib/*/cryptsetup/libcryptsetup-token-systemd-fido2.so > /dev/null 2>&1 || exit 0
+[ -r /cryptroot/crypttab ] || exit 0
+
+splash() { command -v plymouth > /dev/null && plymouth --ping; }
+msg() {
+	if splash; then
+		plymouth display-message --text="$1"
+	else
+		echo "$1" > /dev/console
+	fi
+}
+# An empty message clears the line before cryptroot runs: the theme draws the
+# passphrase prompt at the same place.
+clear() { splash && plymouth display-message --text=""; }
+
+# A FIDO2 device: a hidraw node with the FIDO usage page 0xF1D0, the bytes
+# 06 d0 f1 in its report descriptor. The busybox of Ubuntu initramfs has no od.
+fido_page=$(printf '\006\320\361')
+key_present() {
+	for d in /sys/class/hidraw/hidraw*; do
+		[ -r "$d/device/report_descriptor" ] || continue
+		LC_ALL=C grep -qF "$fido_page" "$d/device/report_descriptor" && return 0
+	done
+	return 1
+}
+
+# A recovery key file on a USB stick: armbian-recovery-<first 8 of the LUKS
+# UUID>.key (armbian-security-key enroll-disk --usb). Each partition on USB is
+# mounted read-only once. <dev> <name> <file>
+usb_tried=""
+usb_unlock() {
+	[ -n "$usb_mods" ] || { modprobe -q vfat; modprobe -q exfat; usb_mods=1; }
+	mkdir -p /run/armbian-usb
+	for b in /sys/class/block/*; do
+		case "$(readlink -f "$b")" in */usb*) ;; *) continue ;; esac
+		# A whole disk with partitions: the file system is on a partition.
+		[ -e "$b/partition" ] || ! ls -d "$b/${b##*/}"* > /dev/null 2>&1 || continue
+		p="/dev/${b##*/}"
+		# The name and diskseq: a new stick can get the same name, never the
+		# same diskseq. A partition has it on its disk.
+		# No head in the busybox of Ubuntu initramfs.
+		seq=""
+		read -r seq 2> /dev/null < "$b/diskseq" || read -r seq 2> /dev/null < "$b/../diskseq"
+		case " $usb_tried " in *" $p@$seq "*) continue ;; esac
+		# The type first: a mount without a type tries each file system, and
+		# each failure logs a kernel error. No type yet: probe again later.
+		type=$(blkid -o value -s TYPE "$p" 2> /dev/null)
+		case "$type" in
+			vfat | exfat) ;;
+			"") continue ;;
+			*)
+				usb_tried="$usb_tried $p@$seq"
+				continue
+				;;
+		esac
+		usb_tried="$usb_tried $p@$seq"
+		mount -t "$type" -o ro "$p" /run/armbian-usb 2> /dev/null || continue
+		rc=1
+		# shellcheck disable=SC2086 # $open_opts: no option, or one
+		[ -f "/run/armbian-usb/$3" ] && cryptsetup open $open_opts --key-file "/run/armbian-usb/$3" "$1" "$2" 2> /dev/null && rc=0
+		umount /run/armbian-usb
+		[ $rc = 0 ] && return 0
+	done
+	return 1
+}
+
+# Wait for the key, or for Enter: then cryptroot asks for the recovery key.
+# No time limit, unless SSH unlock is set up (dropbear with authorized_keys):
+# then 60 s, so cryptroot-unlock over SSH can answer the prompt.
+# 0: the key is in. 1: Enter. 2: a USB stick unlocked it. 3: the time limit.
+uptime_s() { cut -d . -f 1 /proc/uptime; }
+wait_key() {
+	# A deadline in seconds since boot: USB probes take time too.
+	deadline=0
+	for f in /root*/.ssh/authorized_keys; do [ -s "$f" ] && deadline=$(($(uptime_s) + 60)); done
+	msg "Insert the security key or recovery stick, or press Enter for the recovery key."
+	if splash; then
+		# Enter only: another key is the start of the recovery key, and the
+		# prompt must not lose it. $(...) strips a newline: keep it with x.
+		keys=$(printf '\r\nx')
+		plymouth watch-keystroke --keys="${keys%x}" > /dev/null 2>&1 &
+	else
+		read -r _ < /dev/console &
+	fi
+	watcher=$!
+	while kill -0 "$watcher" 2> /dev/null; do
+		if key_present; then
+			kill "$watcher" 2> /dev/null
+			return 0
+		fi
+		if usb_unlock "$dev" "$name" "$keyfile"; then
+			kill "$watcher" 2> /dev/null
+			return 2
+		fi
+		if [ $deadline -gt 0 ] && [ "$(uptime_s)" -ge $deadline ]; then
+			kill "$watcher" 2> /dev/null
+			return 3
+		fi
+		sleep 0.5
+	done
+	return 1
+}
+
+# The recovery key, asked here and not by cryptroot: Plymouth keeps the Enter
+# that ended wait_key and gives it to the next prompt. cryptroot would take it
+# as an empty passphrase and count a try. Here an empty answer asks again.
+# A passphrase works too. 0: unlocked. 1: three wrong keys: cryptroot asks.
+recovery_prompt() { # <dev> <name>
+	tries=0
+	empty=0
+	while [ $tries -lt 3 ] && [ $empty -lt 10 ]; do
+		if splash; then
+			pw=$(plymouth ask-for-password --prompt="Recovery key for $2")
+		else
+			printf 'Recovery key for %s: ' "$2" > /dev/console
+			read -r pw < /dev/console
+		fi
+		if [ -z "$pw" ]; then
+			empty=$((empty + 1))
+			continue
+		fi
+		# shellcheck disable=SC2086 # $open_opts: no option, or one
+		printf '%s' "$pw" | cryptsetup open $open_opts --key-file - "$1" "$2" 2> /dev/null && return 0
+		tries=$((tries + 1))
+		msg "Wrong recovery key."
+	done
+	return 1
+}
+
+while read -r name src _key opts; do
+	case "$name" in "" | \#*) continue ;; esac
+	[ -e "/dev/mapper/$name" ] && continue
+	# As cryptroot: discard in crypttab allows discards on the mapping.
+	open_opts=""
+	case ",$opts," in *,discard,*) open_opts="--allow-discards" ;; esac
+	case "$src" in UUID=*) dev="/dev/disk/by-uuid/${src#UUID=}" ;; *) dev="$src" ;; esac
+	# The disk can show up late (USB, NVMe).
+	n=0
+	while [ ! -b "$dev" ] && [ $n -lt 20 ]; do sleep 0.5; n=$((n + 1)); done
+	[ -b "$dev" ] || continue
+	cryptsetup luksDump "$dev" 2> /dev/null | grep -q 'systemd-fido2' || continue
+
+	uuid=$(cryptsetup luksUUID "$dev")
+	# Per device: a stick that had no file for the last one can have one for this.
+	usb_tried=""
+	keyfile="armbian-recovery-$(echo "$uuid" | cut -c 1-8).key"
+
+	# A key that is in shows up within a few seconds: USB detection.
+	udevadm settle --timeout=3 2> /dev/null
+	n=0
+	while ! key_present && [ $n -lt 6 ]; do sleep 0.5; n=$((n + 1)); done
+	if ! key_present; then
+		if usb_unlock "$dev" "$name" "$keyfile"; then
+			rc=2
+		else
+			wait_key
+			rc=$?
+		fi
+		if [ $rc = 2 ]; then
+			msg "Recovery stick accepted. Disk unlocked."
+			sleep 1.5
+			clear
+			continue
+		fi
+		# Enter: the recovery key. The time limit: cryptroot asks, for an SSH unlock.
+		if [ $rc = 1 ]; then
+			clear
+			recovery_prompt "$dev" "$name"
+			clear
+			continue
+		fi
+		[ $rc = 0 ] || { clear; continue; }
+	fi
+	# The key blinks while it waits. A second try when no touch came in time.
+	ok=""
+	for try in 1 2; do
+		msg "Touch the security key to unlock the disk."
+		# shellcheck disable=SC2086 # $open_opts: no option, or one
+		if cryptsetup open $open_opts --token-only --token-type systemd-fido2 "$dev" "$name" 2> /dev/null; then
+			ok=1
+			break
+		fi
+		[ $try = 1 ] && msg "No touch. Try again." && sleep 1.5
+	done
+	if [ -n "$ok" ]; then
+		msg "Security key accepted. Disk unlocked."
+		sleep 1.5
+	elif usb_unlock "$dev" "$name" "$keyfile"; then
+		# Another FIDO2 key, not the enrolled one, and a recovery stick.
+		msg "Recovery stick accepted. Disk unlocked."
+		sleep 1.5
+	else
+		msg "The security key did not unlock the disk. Enter the recovery key."
+		sleep 3
+	fi
+	clear
+done < /cryptroot/crypttab
+exit 0

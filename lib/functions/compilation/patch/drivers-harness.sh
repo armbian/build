@@ -174,6 +174,20 @@ function kernel_drivers_prepare_harness() {
 	fi
 }
 
+# Drivers call this instead of 'rm -rf <dir>' before copying in their sources. It removes the sources (tracked or
+# untracked) but keeps the git-ignored build products (*.o, .*.cmd, ...): the harness runs in the kernel build worktree,
+# and an 'rm -rf' made kbuild recompile all injected drivers from scratch on every drivers patch cache miss.
+# kbuild still rebuilds whatever's source actually changed.
+function kernel_drivers_rm_sources() {
+	declare dir="${1:?}"
+	[[ -d "${dir}" ]] || return 0
+	(
+		cd "${dir}" || exit 1
+		git ls-files -z --cached --others --exclude-standard -- . | xargs -0 --no-run-if-empty rm -f
+	) || exit_with_error "Failed to remove driver sources in ${dir}"
+	find "${dir}" -depth -type d -empty -delete
+}
+
 function export_changes_as_patch_via_git_format_patch() {
 	# git: add all modifications
 	run_host_command_logged git add .

@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Midgy BALON <midgy971@gmail.com>
+Date: Fri, 11 Dec 2026 00:08:24 +1300
+Subject: [PATCH] accel: rocket: Introduce per-SoC rocket_soc_data
+
+Add a per-SoC data structure carried in the OF match table, currently
+holding only the NPU AXI address width, and use it for the per-core DMA
+mask instead of a hardcoded 40-bit value.  No functional change: the
+RK3588 AXI master is 40-bit.  This prepares for SoCs with a narrower
+address width.
+
+Signed-off-by: Midgy BALON <midgy971@gmail.com>
+
+[Local port by Jiaxing Hu onto 7.3.8 + Armbian rockchip64-7.3 + rocket
+ DVFS v2; not for posting. Folds RFC v4 1/9 and the DMA-width half of
+ 2/9 ("Derive DMA width and core count from match data"). This tree
+ already has a struct rocket_soc_data (num_clks, num_resets,
+ multi_power_domain, task_con_16bit), so only the dma_bits field is
+ new, and it is also used for the facade device's mask (v4 2/9). v4's
+ num_cores and its bounds check are not ported: this tree counts the
+ cores by walking rocket_dt_match and WARNs on a full slot table in
+ rocket_probe().]
+---
+ drivers/accel/rocket/rocket_core.c   | 2 +-
+ drivers/accel/rocket/rocket_core.h   | 1 +
+ drivers/accel/rocket/rocket_device.c | 5 +++--
+ drivers/accel/rocket/rocket_device.h | 3 ++-
+ drivers/accel/rocket/rocket_drv.c    | 4 +++-
+ 5 files changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/accel/rocket/rocket_core.c b/drivers/accel/rocket/rocket_core.c
+index 319259f36..1b3b39930 100644
+--- a/drivers/accel/rocket/rocket_core.c
++++ b/drivers/accel/rocket/rocket_core.c
+@@ -71,7 +71,7 @@ int rocket_core_init(struct rocket_core *core)
+ 
+ 	dma_set_max_seg_size(dev, UINT_MAX);
+ 
+-	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(40));
++	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(core->soc->dma_bits));
+ 	if (err)
+ 		return err;
+ 
+diff --git a/drivers/accel/rocket/rocket_core.h b/drivers/accel/rocket/rocket_core.h
+index 9da78b14e..fd5b8da50 100644
+--- a/drivers/accel/rocket/rocket_core.h
++++ b/drivers/accel/rocket/rocket_core.h
+@@ -34,6 +34,7 @@ struct rocket_soc_data {
+ 	unsigned int num_resets;	/* reset_bulk count: 2 base, 1 on RK3576 */
+ 	bool multi_power_domain;	/* device spans more than one PM domain */
+ 	bool task_con_16bit;		/* PC_TASK_CON uses the 16-bit task number */
++	unsigned int dma_bits;		/* address width of the NPU's AXI master */
+ };
+ 
+ struct rocket_core {
+diff --git a/drivers/accel/rocket/rocket_device.c b/drivers/accel/rocket/rocket_device.c
+index 9b8d6fd60..442c0f2d1 100644
+--- a/drivers/accel/rocket/rocket_device.c
++++ b/drivers/accel/rocket/rocket_device.c
+@@ -12,7 +12,8 @@
+ #include "rocket_drv.h"
+ 
+ struct rocket_device *rocket_device_init(struct platform_device *pdev,
+-					 const struct drm_driver *rocket_drm_driver)
++					 const struct drm_driver *rocket_drm_driver,
++					 const struct rocket_soc_data *soc)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct device_node *core_node;
+@@ -44,7 +45,7 @@ struct rocket_device *rocket_device_init(struct platform_device *pdev,
+ 
+ 	dma_set_max_seg_size(dev, UINT_MAX);
+ 
+-	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(40));
++	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(soc->dma_bits));
+ 	if (err)
+ 		return ERR_PTR(err);
+ 
+diff --git a/drivers/accel/rocket/rocket_device.h b/drivers/accel/rocket/rocket_device.h
+index a91d5a9b0..2220381ca 100644
+--- a/drivers/accel/rocket/rocket_device.h
++++ b/drivers/accel/rocket/rocket_device.h
+@@ -43,7 +43,8 @@ struct rocket_device {
+ };
+ 
+ struct rocket_device *rocket_device_init(struct platform_device *pdev,
+-					 const struct drm_driver *rocket_drm_driver);
++					 const struct drm_driver *rocket_drm_driver,
++					 const struct rocket_soc_data *soc);
+ void rocket_device_fini(struct rocket_device *rdev);
+ #define to_rocket_device(drm_dev) \
+ 	((struct rocket_device *)(container_of((drm_dev), struct rocket_device, ddev)))
+diff --git a/drivers/accel/rocket/rocket_drv.c b/drivers/accel/rocket/rocket_drv.c
+index 284a481b6..96bd68eba 100644
+--- a/drivers/accel/rocket/rocket_drv.c
++++ b/drivers/accel/rocket/rocket_drv.c
+@@ -216,7 +216,7 @@ static int rocket_probe(struct platform_device *pdev)
+ 
+ 	if (rdev == NULL) {
+ 		/* First core probing, initialize DRM device. */
+-		rdev = rocket_device_init(drm_dev, &rocket_drm_driver);
++		rdev = rocket_device_init(drm_dev, &rocket_drm_driver, soc);
+ 		if (IS_ERR(rdev)) {
+ 			int err = PTR_ERR(rdev);
+ 
+@@ -309,6 +309,7 @@ static const struct rocket_soc_data rk3588_soc_data = {
+ 	.num_resets = 2,
+ 	.multi_power_domain = false,
+ 	.task_con_16bit = false,
++	.dma_bits = 40,
+ };
+ 
+ static const struct rocket_soc_data rk3576_soc_data = {
+@@ -316,6 +317,7 @@ static const struct rocket_soc_data rk3576_soc_data = {
+ 	.num_resets = 1,
+ 	.multi_power_domain = true,
+ 	.task_con_16bit = true,
++	.dma_bits = 40,
+ };
+ 
+ const struct of_device_id rocket_dt_match[] = {

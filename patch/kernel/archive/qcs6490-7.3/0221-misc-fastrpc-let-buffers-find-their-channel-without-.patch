@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xilin Wu <sophon@radxa.com>
+Date: Mon, 23 Nov 2026 00:39:51 +0800
+Subject: misc: fastrpc: let buffers find their channel without their file
+
+fastrpc_buf_free(), and the attach and mmap operations of exported buffers,
+find the channel through buf->fl. An exported dma-buf can outlive the file
+that allocated it, and buffers moved to cctx->invoke_interrupted_mmaps
+outlive it too, so buf->fl may already be freed there.
+
+Keep the channel in the buffer itself, and have exported buffers hold a
+reference to it until the dma-buf is released.
+
+Signed-off-by: Xilin Wu <sophon@radxa.com>
+(cherry picked from commit cd7bbe68f0addb721c51bb740632f5e6b74d74f7)
+Signed-off-by: SuperKali <hello@superkali.me>
+---
+ drivers/misc/fastrpc.c | 14 ++++++++--
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index 111111111111..222222222222 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -219,6 +219,8 @@ struct fastrpc_buf_overlap {
+ 
+ struct fastrpc_buf {
+ 	struct fastrpc_user *fl;
++	/* referenced while exported, as the dma-buf can outlive fl */
++	struct fastrpc_channel_ctx *cctx;
+ 	struct dma_buf *dmabuf;
+ 	struct device *dev;
+ 	void *virt;
+@@ -475,7 +477,7 @@ static void fastrpc_buf_free(struct fastrpc_buf *buf)
+ 		return;
+ 
+ 	dma_free_coherent(buf->dev, buf->size, buf->virt,
+-			  fastrpc_ipa_to_dma_addr(buf->fl->cctx, buf->dma_addr));
++			  fastrpc_ipa_to_dma_addr(buf->cctx, buf->dma_addr));
+ 	kfree(buf);
+ }
+ 
+@@ -493,6 +495,7 @@ static int __fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
+ 	mutex_init(&buf->lock);
+ 
+ 	buf->fl = fl;
++	buf->cctx = fl->cctx;
+ 	buf->virt = NULL;
+ 	buf->dma_addr = 0;
+ 	buf->size = size;
+@@ -802,8 +805,11 @@ static void fastrpc_unmap_dma_buf(struct dma_buf_attachment *attach,
+ static void fastrpc_release(struct dma_buf *dmabuf)
+ {
+ 	struct fastrpc_buf *buffer = dmabuf->priv;
++	struct fastrpc_channel_ctx *cctx = buffer->cctx;
+ 
+ 	fastrpc_buf_free(buffer);
++	/* The reference taken in fastrpc_dmabuf_alloc() */
++	fastrpc_channel_ctx_put(cctx);
+ }
+ 
+ static int fastrpc_dma_buf_attach(struct dma_buf *dmabuf,
+@@ -818,7 +824,7 @@ static int fastrpc_dma_buf_attach(struct dma_buf *dmabuf,
+ 		return -ENOMEM;
+ 
+ 	ret = dma_get_sgtable(buffer->dev, &a->sgt, buffer->virt,
+-			      fastrpc_ipa_to_dma_addr(buffer->fl->cctx, buffer->dma_addr),
++			      fastrpc_ipa_to_dma_addr(buffer->cctx, buffer->dma_addr),
+ 			      buffer->size);
+ 	if (ret < 0) {
+ 		dev_err(buffer->dev, "failed to get scatterlist from DMA API\n");
+@@ -868,7 +874,7 @@ static int fastrpc_mmap(struct dma_buf *dmabuf,
+ 	dma_resv_assert_held(dmabuf->resv);
+ 
+ 	return dma_mmap_coherent(buf->dev, vma, buf->virt,
+-				 fastrpc_ipa_to_dma_addr(buf->fl->cctx, buf->dma_addr), size);
++				 fastrpc_ipa_to_dma_addr(buf->cctx, buf->dma_addr), size);
+ }
+ 
+ static const struct dma_buf_ops fastrpc_dma_buf_ops = {
+@@ -1876,6 +1882,8 @@ static int fastrpc_dmabuf_alloc(struct fastrpc_user *fl, char __user *argp)
+ 		fastrpc_buf_free(buf);
+ 		return err;
+ 	}
++	/* Released in fastrpc_release() */
++	fastrpc_channel_ctx_get(fl->cctx);
+ 
+ 	bp.fd = get_unused_fd_flags(O_ACCMODE);
+ 	if (bp.fd < 0) {
+-- 
+Armbian
+

@@ -6,7 +6,7 @@ BOARD_MAINTAINER="igorpecovnik"
 INTRODUCED="2018"
 BOOTCONFIG="bananapi-w2_defconfig"
 KERNEL_TARGET="current,edge"
-KERNEL_TEST_TARGET="current,edge"
+KERNEL_TEST_TARGET="current"
 BOOT_FDT_FILE="realtek/rtd1296-bananapi-w2.dtb"
 
 # eth0: the SoC's MAC, next to the USB ports. eth1: port 5 of the NAT engine.

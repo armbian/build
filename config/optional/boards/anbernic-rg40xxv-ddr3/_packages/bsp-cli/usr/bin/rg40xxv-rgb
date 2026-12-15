@@ -1,0 +1,211 @@
+#!/bin/bash
+# Anbernic RG40XX V analog stick RGB LED control.
+#
+# The stick RGB MCU is on uart5 (/dev/ttyS2, 115200 8N1).  The PI7 line
+# (rgb:kbd_backlight) powers the MCU.  A frame is
+# [0x01, brightness] + 16 * RGB + checksum = 51 bytes.  The MCU keeps the
+# last valid frame.  The first frame after power-on needs a sync sequence:
+# three off frames, then one frame with a bad checksum.
+#
+# Usage:
+#   rg40xxv-rgb off|white|red|green|blue|rainbow|breathe
+#   rg40xxv-rgb <rrggbb>
+#   rg40xxv-rgb status
+#   rg40xxv-rgb daemon      (started by systemd)
+
+SERIAL=/dev/ttyS2
+LED=/sys/class/leds/rgb:kbd_backlight/brightness
+CFG=/etc/rg40xxv-rgb.conf
+STATE=/run/rg40xxv-rgb.state
+
+# Rainbow palette, one step per half second.
+PALETTE=(
+	"255 0 0" "255 64 0" "255 128 0" "255 255 0"
+	"0 255 0" "0 255 128" "0 255 255" "0 128 255"
+	"0 0 255" "128 0 255" "255 0 255" "255 0 128"
+)
+# Breathe curve, 32 steps over a 2.5 s period.
+BREATHE=(
+	128 152 176 199 220 238 251 255 255 251 238 220 199 176 152 128
+	103 79 56 35 17 4 0 0 0 4 17 35 56 79 103 128
+)
+
+die() { echo "$*" >&2; exit 1; }
+
+valid_color() { [[ $1 =~ ^[0-9a-f]{6}$ ]]; }
+
+read_cfg() {
+	mode=rainbow
+	color=ffffff
+	bright=255
+	if [ -r "$CFG" ]; then
+		local k v
+		while IFS='=' read -r k v; do
+			case $k in
+				mode) mode=$v ;;
+				color) color=$v ;;
+				brightness) bright=$v ;;
+			esac
+		done < "$CFG"
+	fi
+	valid_color "$color" || color=ffffff
+	[[ $bright =~ ^[0-9]+$ ]] && [ "$bright" -le 255 ] || bright=255
+	case $mode in
+		off|solid|rainbow|breathe) ;;
+		*) mode=off ;;
+	esac
+}
+
+# send_frame <header> <r> <g> <b> [bad]
+send_frame() {
+	local b sum h i
+	printf -v b '\\%03o\\%03o' 1 "$1"
+	sum=$((1 + $1))
+	for ((i = 0; i < 16; i++)); do
+		printf -v h '\\%03o\\%03o\\%03o' "$2" "$3" "$4"
+		b+=$h
+		sum=$((sum + $2 + $3 + $4))
+	done
+	[ "${5:-}" = bad ] && sum=$(((sum & 255) ^ 85))
+	printf -v h '\\%03o' $((sum & 255))
+	b+=$h
+	printf "$b" > "$SERIAL" 2>/dev/null
+}
+
+wake() {
+	local i
+	for i in 1 2 3; do
+		send_frame 0 0 0 0
+		sleep 0.033
+	done
+	send_frame 255 130 130 130 bad
+	sleep 0.033
+}
+
+# colour <rrggbb> <scale 0-255> -> sets cr cg cb
+scale_color() {
+	local r=$((16#${1:0:2})) g=$((16#${1:2:2})) b=$((16#${1:4:2}))
+	cr=$((r * $2 / 255))
+	cg=$((g * $2 / 255))
+	cb=$((b * $2 / 255))
+}
+
+write_state() {
+	printf 'mode=%s color=%s brightness=%s ts=%d\n' \
+		"$mode" "$color" "$bright" "$(date +%s)" > "$STATE" 2>/dev/null
+}
+
+daemon() {
+	local synced=0 sig="" last=0 now idx r g b k
+	while :; do
+		read_cfg
+		now=$SECONDS
+		if [ -e "$SERIAL" ]; then
+			if [ "$synced" = 0 ]; then
+				stty -F "$SERIAL" 115200 raw -echo -crtscts -ixon -ixoff \
+					2>/dev/null
+				echo 1 > "$LED" 2>/dev/null
+				wake
+				synced=1
+			fi
+			case $mode in
+				off)
+					send_frame 0 0 0 0
+					;;
+				solid)
+					scale_color "$color" "$bright"
+					send_frame "$bright" "$cr" "$cg" "$cb"
+					;;
+				rainbow)
+					idx=$(((now * 2) % 12))
+					set -- ${PALETTE[$idx]}
+					scale_color "$(printf '%02x%02x%02x' "$1" "$2" "$3")" \
+						"$bright"
+					send_frame "$bright" "$cr" "$cg" "$cb"
+					;;
+				breathe)
+					k=${BREATHE[$(((now * 12) % 32))]}
+					scale_color "$color" "$((bright * k / 255))"
+					send_frame "$bright" "$cr" "$cg" "$cb"
+					;;
+			esac
+			# A failed write means the tty went away (standby).  Resync.
+			[ -e "$SERIAL" ] || synced=0
+		else
+			synced=0
+		fi
+		if [ "$sig" != "$mode $color $bright" ] ||
+			[ $((now - last)) -ge 2 ]; then
+			sig="$mode $color $bright"
+			last=$now
+			write_state
+		fi
+		case $mode in
+			off) sleep 0.5 ;;
+			breathe) sleep 0.05 ;;
+			*) sleep 0.066 ;;
+		esac
+	done
+}
+
+save_cfg() {
+	local tmp
+	tmp=$(mktemp "$CFG.XXXXXX") || return 1
+	printf 'mode=%s\ncolor=%s\nbrightness=%s\n' \
+		"$mode" "$color" "$bright" > "$tmp" &&
+		mv "$tmp" "$CFG" && return 0
+	rm -f "$tmp"
+	return 1
+}
+
+apply() {
+	local cmd=${1,,} wait=0
+	read_cfg
+	case $cmd in
+		white) mode=solid; color=ffffff ;;
+		red) mode=solid; color=ff2020 ;;
+		green) mode=solid; color=28ff28 ;;
+		blue) mode=solid; color=3050ff ;;
+		off|rainbow|breathe) mode=$cmd ;;
+		*)
+			if valid_color "$cmd"; then
+				mode=solid
+				color=$cmd
+			else
+				die "Unknown mode: $1"
+			fi
+			;;
+	esac
+	save_cfg || die "Cannot write $CFG"
+	while [ "$wait" -lt 15 ]; do
+		if grep -q "mode=$mode color=$color brightness=$bright" \
+			"$STATE" 2>/dev/null; then
+			echo "Active: mode=$mode color=$color brightness=$bright"
+			return 0
+		fi
+		sleep 0.1
+		wait=$((wait + 1))
+	done
+	echo "Saved, but the daemon did not confirm (is the service running?)"
+	return 1
+}
+
+status() {
+	read_cfg
+	echo "Config: mode=$mode color=$color brightness=$bright ($CFG)"
+	if [ -r "$STATE" ]; then
+		local st ts
+		st=$(cat "$STATE")
+		ts=${st##*ts=}
+		echo "Daemon: $st ($(( $(date +%s) - ts ))s ago)"
+	else
+		echo "Daemon: no state file (not running)"
+	fi
+}
+
+case ${1:-status} in
+	daemon) daemon ;;
+	status) status ;;
+	help|-h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
+	*) apply "$1" ;;
+esac

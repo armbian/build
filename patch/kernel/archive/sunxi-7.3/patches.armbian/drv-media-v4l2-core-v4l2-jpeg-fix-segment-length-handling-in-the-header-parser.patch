@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "D.R.racer" <drracer@seznam.cz>
+Date: Sun, 13 Dec 2026 17:19:01 +0100
+Subject: media: v4l2-jpeg: fix segment length handling in the header parser
+
+v4l2_jpeg_parse_header() can move backwards in the buffer: the DHT
+parser ends every segment with a skip of -2 bytes, which jpeg_skip()
+turns into a wrapped size_t and accepts, and tables that overrun their
+DHT, DQT or APP14 segment leave negative lengths that end the same way.
+Malformed tables can be accepted, and some unusual but length-consistent
+segments (a DHT ending in ff db, trailing bytes in a DQT) fail.
+
+Fix the end of DHT parsing and reject DHT tables that overrun their
+segment, do the same for DQT (8- and 16-bit tables) and skip the rest of
+its segment, and bound jpeg_skip() by the bytes left, so negative
+lengths fail, which also fixes short APP14 segments.
+
+Tested with a host harness (the file built with clang ASan/UBSan, each
+input in a buffer of its exact size), before vs after:
+- 1180 frames from 543 files (libjpeg-turbo, ffmpeg, PIL, ImageMagick,
+  a Logitech C170 camera incl. its broken frames, fault-injected and
+  hand-made files; 4:2:0, 4:2:2, 4:4:4, gray, CMYK, with and without
+  DHT, DRI and Adobe APP14), parsed with and without table arrays:
+  identical results, every offset, length and field;
+- crafted inputs: DHT BITS overrunning the segment and a 16-bit table
+  overrunning the DQT segment are now rejected, a DHT ending in ff db
+  and a DQT with trailing bytes now parse, an 8-byte Adobe APP14
+  segment is rejected;
+- every truncation of the header region plus 3000 random mutations per
+  frame for 488 frames (5.85 million parses): no sanitizer report, no
+  hang.
+
+v4l2-jpeg.c is the same in 6.18.65, 7.3.8 and v7.3.
+
+Fixes: 50733b5b9102 ("media: add v4l2 JPEG helpers")
+Fixes: b8035f7988a8 ("media: Add parsing for APP14 data segment in jpeg helpers")
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/media/v4l2-core/v4l2-jpeg.c | 19 ++++++++++++++++---
+ 1 file changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/media/v4l2-core/v4l2-jpeg.c b/drivers/media/v4l2-core/v4l2-jpeg.c
+index 111111111111..222222222222 100644
+--- a/drivers/media/v4l2-core/v4l2-jpeg.c
++++ b/drivers/media/v4l2-core/v4l2-jpeg.c
+@@ -203,7 +203,12 @@ static int jpeg_get_word_be(struct jpeg_stream *stream)
+ 
+ static int jpeg_skip(struct jpeg_stream *stream, size_t len)
+ {
+-	if (stream->curr + len > stream->end)
++	/*
++	 * Callers compute lengths as int: a negative one becomes a huge size_t
++	 * here. Compare with the bytes left, so the pointer addition can
++	 * neither wrap nor move backwards.
++	 */
++	if (len > (size_t)(stream->end - stream->curr))
+ 		return -EINVAL;
+ 
+ 	stream->curr += len;
+@@ -447,6 +452,9 @@ static int jpeg_parse_quantization_tables(struct jpeg_stream *stream,
+ 		 */
+ 		if (pq != 0 && (pq != 1 || precision != 12))
+ 			return -EINVAL;
++		/* the table must fit in the segment */
++		if (len < (pq ? 129 : 65))
++			return -EINVAL;
+ 
+ 		/* quantization table destination identifier */
+ 		tq = pq_tq & 0xf;
+@@ -467,7 +475,8 @@ static int jpeg_parse_quantization_tables(struct jpeg_stream *stream,
+ 		len -= pq ? 129 : 65;
+ 	}
+ 
+-	return 0;
++	/* Skip what is left of the segment, as for the other segments. */
++	return jpeg_skip(stream, len);
+ }
+ 
+ /* B.2.4.2 Huffman table-specification syntax */
+@@ -514,6 +523,9 @@ static int jpeg_parse_huffman_tables(struct jpeg_stream *stream,
+ 
+ 			mt += li;
+ 		}
++		/* Tc/Th, BITS and HUFFVAL must fit in the segment */
++		if (17 + mt > len)
++			return -EINVAL;
+ 		/* HUFFVAL - values associated with each Huffman code */
+ 		ret = jpeg_skip(stream, mt);
+ 		if (ret < 0)
+@@ -525,7 +537,8 @@ static int jpeg_parse_huffman_tables(struct jpeg_stream *stream,
+ 		}
+ 	}
+ 
+-	return jpeg_skip(stream, len - 2);
++	/* len no longer includes the length field itself. */
++	return jpeg_skip(stream, len);
+ }
+ 
+ /* B.2.4.4 Restart interval definition syntax */
+-- 
+Armbian

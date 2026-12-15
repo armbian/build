@@ -1,0 +1,99 @@
+From 365f672fb9861f945e6a28f058521b4652287319 Mon Sep 17 00:00:00 2001
+From: Stefan Dej <meteyou@gmail.com>
+Date: Mon, 7 Dec 2026 14:28:44 +0100
+Subject: [PATCH 7/7] media: cedrus: allow cache hints on the H616 queues
+
+On H616/H618 the default coherent CMA mapping of the video buffers is
+non-cacheable, so CPU reads from it run at about 110 MB/s. Userspace
+frame consumers (for example a streaming daemon that reads decoded
+frames or encoded NAL units) can get a cached mapping (about 1.3 to
+1.7 GB/s) by requesting non-coherent buffers, but vb2 ignores
+V4L2_MEMORY_FLAG_NON_COHERENT and the V4L2_BUF_FLAG_NO_CACHE_* hints
+unless the queue sets allow_cache_hints.
+
+"media: cedrus: allow cache hints on the A523 CAPTURE queue" added the
+CEDRUS_CAPABILITY_CACHE_HINTS variant flag and sets allow_cache_hints
+on the decoder CAPTURE queue of capable variants. Opt the H616 variant
+(the only one tested here) in and extend the hints to the queues that
+patch does not cover: both H.264 encoder queues, and the decoder
+OUTPUT queue while its buffers are allocated without
+DMA_ATTR_NO_KERNEL_MAPPING (JPEG source). dma_alloc_noncontiguous()
+rejects that attribute with a WARN_ON_ONCE, which userspace could
+otherwise trigger with REQBUFS on a stateless OUTPUT queue.
+
+The queues use vb2_dma_contig_memops, whose prepare and finish ops sync
+non-coherent MMAP buffers for the device at QBUF and for the CPU at
+DQBUF (unless userspace skips that with the NO_CACHE_* flags), and
+"media: videobuf2: Fix dmabuf cache sync/flush in dma-contig" makes
+DMA_BUF_IOCTL_SYNC on exported buffers effective.
+
+Depends on "media: cedrus: Add JPEG decoder" (queue setup context) and
+on the A523 cache hints patch (flag definition). Applications that do
+not request non-coherent buffers are unaffected. Not submitted
+upstream.
+
+Signed-off-by: Stefan Dej <meteyou@gmail.com>
+---
+ drivers/staging/media/sunxi/cedrus/cedrus.c          | 3 ++-
+ drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c | 4 ++++
+ drivers/staging/media/sunxi/cedrus/cedrus_video.c    | 8 ++++++++
+ 3 files changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.c b/drivers/staging/media/sunxi/cedrus/cedrus.c
+index b2215c5..a46d2df 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.c
+@@ -820,7 +820,8 @@ static const struct cedrus_variant sun50i_h616_cedrus_variant = {
+ 			  CEDRUS_CAPABILITY_H265_DEC |
+ 			  CEDRUS_CAPABILITY_H265_10_DEC |
+ 			  CEDRUS_CAPABILITY_VP8_DEC |
+-			  CEDRUS_CAPABILITY_H264_ENC,
++			  CEDRUS_CAPABILITY_H264_ENC |
++			  CEDRUS_CAPABILITY_CACHE_HINTS,
+ 	.mod_rate	= 600000000,
+ 	.enc_addr_shift	= 8,
+ 	.enc_size_8px	= true,
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+index eaf3af7..7552ba4 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+@@ -2591,6 +2591,8 @@ static int cedrus_enc_queue_init(void *priv, struct vb2_queue *src_vq,
+ 	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+ 	src_vq->lock = &ctx->dev->dev_mutex;
+ 	src_vq->dev = ctx->dev->dev;
++	src_vq->allow_cache_hints =
++		cedrus_is_capable(ctx, CEDRUS_CAPABILITY_CACHE_HINTS);
+ 
+ 	ret = vb2_queue_init(src_vq);
+ 	if (ret)
+@@ -2605,6 +2607,8 @@ static int cedrus_enc_queue_init(void *priv, struct vb2_queue *src_vq,
+ 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+ 	dst_vq->lock = &ctx->dev->dev_mutex;
+ 	dst_vq->dev = ctx->dev->dev;
++	dst_vq->allow_cache_hints =
++		cedrus_is_capable(ctx, CEDRUS_CAPABILITY_CACHE_HINTS);
+ 
+ 	return vb2_queue_init(dst_vq);
+ }
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_video.c b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
+index ba65853..e376f84 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_video.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
+@@ -449,6 +449,14 @@ static int cedrus_s_fmt_vid_out_p(struct cedrus_ctx *ctx,
+ 	else
+ 		vq->dma_attrs |= DMA_ATTR_NO_KERNEL_MAPPING;
+ 
++	/*
++	 * Non-coherent buffers come from dma_alloc_noncontiguous(), which
++	 * rejects DMA_ATTR_NO_KERNEL_MAPPING with a warning.
++	 */
++	vq->allow_cache_hints =
++		cedrus_is_capable(ctx, CEDRUS_CAPABILITY_CACHE_HINTS) &&
++		!(vq->dma_attrs & DMA_ATTR_NO_KERNEL_MAPPING);
++
+ 	switch (ctx->src_fmt.pixelformat) {
+ 	case V4L2_PIX_FMT_H264_SLICE:
+ 	case V4L2_PIX_FMT_HEVC_SLICE:
+-- 
+2.43.0
+
