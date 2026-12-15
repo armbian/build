@@ -1,0 +1,110 @@
+From bc07959dcfd3c37b32e9c60c80e6a48052924087 Mon Sep 17 00:00:00 2001
+From: Ricardo Pardini <ricardo@pardini.net>
+Date: Tue, 15 Dec 2026 13:06:47 +0100
+Subject: [PATCH 1/2] media: synopsys: hdmirx: reset the audio domain when
+ enabling it
+
+After a source is plugged in (at boot, or after a replug), HDMI RX audio
+capture fails until a video stream has been started once: the i2s-tdm
+receiver gets no bit clock, so the first capture ends with -EIO, and
+later ones fail in prepare with "clear still pending (0x2), no bit
+clock?".
+
+hdmirx_audio_setup() sets AUDIO_ENABLE but never resets the audio
+domain. The Rockchip vendor driver issues AUDIO_SWRESETREQ right after
+setting AUDIO_ENABLE. Do the same here.
+
+Tested on a Mekotronics R58X-Pro (RK3588) with its HDMI0 output looped
+back to its HDMI-In: after each EDID clear/set (replug), capture works
+right away, with no video stream started.
+
+Fixes: d667a3c4d003 ("media: synopsys: hdmirx: add HDMI audio capture support")
+Signed-off-by: Ricardo Pardini <ricardo@pardini.net>
+---
+ drivers/media/platform/synopsys/hdmirx/snps_hdmirx.c | 6 ++++++
+ drivers/media/platform/synopsys/hdmirx/snps_hdmirx.h | 1 +
+ 2 files changed, 7 insertions(+)
+
+diff --git a/drivers/media/platform/synopsys/hdmirx/snps_hdmirx.c b/drivers/media/platform/synopsys/hdmirx/snps_hdmirx.c
+index 6817cb3d001e3..68b6a9a7ab1f6 100644
+--- a/drivers/media/platform/synopsys/hdmirx/snps_hdmirx.c
++++ b/drivers/media/platform/synopsys/hdmirx/snps_hdmirx.c
+@@ -2828,6 +2828,12 @@ static void hdmirx_audio_setup(struct snps_hdmirx_dev *hdmirx_dev, u32 fs)
+ 
+ 	hdmirx_update_bits(hdmirx_dev, AUDIO_PROC_CONFIG0, I2S_EN, I2S_EN);
+ 	hdmirx_update_bits(hdmirx_dev, GLOBAL_SWENABLE, AUDIO_ENABLE, AUDIO_ENABLE);
++	/*
++	 * Reset the audio domain once it is enabled. Without this, after a
++	 * source is (re)plugged, the controller outputs no I2S bit clock
++	 * until a video stream has been started once, and capture fails.
++	 */
++	hdmirx_writel(hdmirx_dev, GLOBAL_SWRESET_REQUEST, AUDIO_SWRESETREQ);
+ 
+ 	hdmirx_dev->audio_pre_state = 0;
+ }
+diff --git a/drivers/media/platform/synopsys/hdmirx/snps_hdmirx.h b/drivers/media/platform/synopsys/hdmirx/snps_hdmirx.h
+index a99f54fd1744c..7c41a6ac4b180 100644
+--- a/drivers/media/platform/synopsys/hdmirx/snps_hdmirx.h
++++ b/drivers/media/platform/synopsys/hdmirx/snps_hdmirx.h
+@@ -74,6 +74,7 @@
+ /* HDMIRX Ctrler */
+ #define GLOBAL_SWRESET_REQUEST			0x0020
+ #define DATAPATH_SWRESETREQ			BIT(12)
++#define AUDIO_SWRESETREQ			BIT(9)
+ #define GLOBAL_SWENABLE				0x0024
+ #define PHYCTRL_ENABLE				BIT(21)
+ #define CEC_ENABLE				BIT(16)
+
+From 826716ee9e502eefe6811a96fadeeeda078e3efa Mon Sep 17 00:00:00 2001
+From: Ricardo Pardini <ricardo@pardini.net>
+Date: Tue, 15 Dec 2026 13:07:06 +0100
+Subject: [PATCH 2/2] media: synopsys: hdmirx: queue the audio work on
+ system_dfl_wq
+
+The audio capture support came after commit 54eff31301a0 ("media:
+synopsys: hdmirx: replace use of system_unbound_wq with system_dfl_wq")
+and still queues its work on system_unbound_wq. The kernel now warns
+about it:
+
+  workqueue: work func hdmirx_audio_work [synopsys_hdmirx] enqueued on
+  deprecated workqueue. Use system_{percpu|dfl}_wq instead.
+
+Use system_dfl_wq, like the rest of the driver. No change in behaviour
+is intended.
+
+Signed-off-by: Ricardo Pardini <ricardo@pardini.net>
+---
+ drivers/media/platform/synopsys/hdmirx/snps_hdmirx.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/media/platform/synopsys/hdmirx/snps_hdmirx.c b/drivers/media/platform/synopsys/hdmirx/snps_hdmirx.c
+index 68b6a9a7ab1f6..2de0e8cd3fb32 100644
+--- a/drivers/media/platform/synopsys/hdmirx/snps_hdmirx.c
++++ b/drivers/media/platform/synopsys/hdmirx/snps_hdmirx.c
+@@ -2602,7 +2602,7 @@ static __maybe_unused int hdmirx_resume(struct device *dev)
+ 	 */
+ 	if (READ_ONCE(hdmirx_dev->audio_streaming)) {
+ 		hdmirx_audio_setup(hdmirx_dev, hdmirx_dev->audio_fs);
+-		mod_delayed_work(system_unbound_wq, &hdmirx_dev->audio_work,
++		mod_delayed_work(system_dfl_wq, &hdmirx_dev->audio_work,
+ 				 msecs_to_jiffies(200));
+ 	}
+ 
+@@ -2886,7 +2886,7 @@ static void hdmirx_audio_work(struct work_struct *work)
+ 	 * audio_shutdown).
+ 	 */
+ 	if (READ_ONCE(hdmirx_dev->audio_streaming))
+-		queue_delayed_work(system_unbound_wq, &hdmirx_dev->audio_work,
++		queue_delayed_work(system_dfl_wq, &hdmirx_dev->audio_work,
+ 				   msecs_to_jiffies(delay));
+ }
+ 
+@@ -2917,7 +2917,7 @@ static int hdmirx_audio_hw_params(struct device *dev, void *data,
+ 	hdmirx_audio_setup(hdmirx_dev, fs);
+ 
+ 	WRITE_ONCE(hdmirx_dev->audio_streaming, true);
+-	mod_delayed_work(system_unbound_wq, &hdmirx_dev->audio_work,
++	mod_delayed_work(system_dfl_wq, &hdmirx_dev->audio_work,
+ 			 msecs_to_jiffies(200));
+ 
+ 	dev_dbg(dev, "audio hw_params: fs=%u\n", fs);
