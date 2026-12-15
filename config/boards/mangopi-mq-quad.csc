@@ -2,7 +2,7 @@
 BOARD_NAME="MQ-Quad"
 BOARD_VENDOR="mangopi"
 BOARDFAMILY="sun50iw9"
-BOARD_MAINTAINER=""
+BOARD_MAINTAINER="frontesque"
 INTRODUCED="2022"
 BOOTCONFIG="orangepi_zero2_defconfig"
 SERIALCON="ttyS0"
