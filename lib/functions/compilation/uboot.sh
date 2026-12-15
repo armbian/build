@@ -634,6 +634,7 @@ function uboot_postinst_base() {
 	# shellcheck source=/dev/null
 	source /usr/lib/u-boot/platform_install.sh
 
+	uboot_write_status=0
 	if [ "${FORCE_UBOOT_UPDATE:-no}" == "yes" ]; then
 		#recognize_root
 		root_uuid=$(sed -e 's/^.*root=//' -e 's/ .*$//' < /proc/cmdline)
@@ -643,6 +644,7 @@ function uboot_postinst_base() {
 		root_partition_device=/dev/$root_partition_device_name
 
 		write_uboot_platform "$DIR" "${root_partition_device}"
+		uboot_write_status=$?
 		sync
 	fi
 }
