@@ -12,6 +12,8 @@ function add_host_dependencies__add_cryptroot_tooling() {
 function extension_prepare_config__prepare_cryptroot() {
 	display_alert "Extension: ${EXTENSION}: Adding extra packages to image" "cryptsetup cryptsetup-initramfs" "info"
 	add_packages_to_image cryptsetup cryptsetup-initramfs
+	# armbian-security-key enroll-disk: the FIDO2 token plugin of cryptsetup opens libfido2.
+	add_packages_to_image libfido2-1
 
 	# Unlocks other /etc/crypttab entries at boot. Older releases have it in systemd.
 	case "${RELEASE}" in
