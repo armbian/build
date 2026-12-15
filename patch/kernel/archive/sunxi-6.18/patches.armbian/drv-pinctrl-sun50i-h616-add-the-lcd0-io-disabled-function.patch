@@ -1,5 +1,7 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Kailash <6493816+kailashrs@users.noreply.github.com>
-Subject: [PATCH] pinctrl: sunxi: release the LCD0 pads while the panel is off
+Date: Fri, 11 Dec 2026 14:45:01 +0800
+Subject: pinctrl: sunxi: h616: add the io_disabled function on PD0-PD27
 
 Vendor firmware selects an "lcd0_suspend" pin function over PD0-PD27 when
 the LCD goes down: mux 7, pads disabled, no bias, so nothing is driven
@@ -15,110 +17,14 @@ PD_CFG3 0x00022222 -> 0x00027777, PD28 (pwm0) untouched.
 Origin: kailashrs/H700_rocknix_enhancement af90bc4cd
 Assisted-by: Claude:claude-opus-5
 ---
---- a/arch/arm64/boot/dts/allwinner/sun50i-h616.dtsi
-+++ b/arch/arm64/boot/dts/allwinner/sun50i-h616.dtsi
-@@ -429,6 +429,20 @@
- 				function = "lcd0";
- 			};
- 
-+			/* Pad buffers off, no bias: nothing driven into an unpowered panel. */
-+			/omit-if-no-ref/
-+			lcd0_suspend_pins: lcd0-suspend-pins {
-+				pins = "PD0", "PD1", "PD2", "PD3",
-+				       "PD4", "PD5", "PD6", "PD7",
-+				       "PD8", "PD9", "PD10", "PD11",
-+				       "PD12", "PD13", "PD14", "PD15",
-+				       "PD16", "PD17", "PD18", "PD19",
-+				       "PD20", "PD21", "PD22", "PD23",
-+				       "PD24", "PD25", "PD26", "PD27";
-+				function = "io_disabled";
-+				bias-disable;
-+			};
-+
- 			/omit-if-no-ref/
- 			lvds0_pins: lvds0-pins {
- 				pins = "PD0", "PD1", "PD2", "PD3", "PD4",
---- a/drivers/gpu/drm/panel/panel-mipi.c
-+++ b/drivers/gpu/drm/panel/panel-mipi.c
-@@ -23,6 +23,7 @@
- #include <linux/media-bus-format.h>
- #include <linux/module.h>
- #include <linux/of.h>
-+#include <linux/pinctrl/consumer.h>
- #include <linux/platform_device.h>
- #include <linux/regulator/consumer.h>
- #include <linux/spi/spi.h>
-@@ -647,11 +648,17 @@
- static int panel_mipi_power_on(struct panel_mipi *mipi)
- {
- 	int err;
- 
-+	err = pinctrl_pm_select_default_state(mipi->panel.dev);
-+	if (err)
-+		return err;
-+
- 	if (!mipi->regulators_on) {
- 		err = regulator_bulk_enable(ARRAY_SIZE(mipi->supplies),
- 					    mipi->supplies);
--		if (err)
--			return err;
-+		if (err) {
-+			pinctrl_pm_select_sleep_state(mipi->panel.dev);
-+			return err;
-+		}
- 		mipi->regulators_on = true;
- 	}
-@@ -663,8 +670,9 @@
- 	err = panel_mipi_hw_init(mipi);
- 	if (err) {
- 		dev_err(mipi->panel.dev, "Failed to prepare the panel\n");
-+		pinctrl_pm_select_sleep_state(mipi->panel.dev);
- 		if (!regulator_bulk_disable(ARRAY_SIZE(mipi->supplies),
- 					    mipi->supplies))
- 			mipi->regulators_on = false;
- 		return err;
- 	}
-@@ -621,12 +629,27 @@
- 	});
- 
-+	/* Release the pads before reset and power-down; no-op without a sleep state. */
-+	err = pinctrl_pm_select_sleep_state(panel->dev);
-+	if (err) {
-+		dev_err(panel->dev,
-+			"Failed to select the sleep pinctrl state: %d\n", err);
-+		/*
-+		 * The panel is asleep but DRM keeps the prepared state.
-+		 * Restore it so the next enable starts from a valid state.
-+		 */
-+		mipi->needs_reinit = true;
-+		if (!panel_mipi_hw_init(mipi))
-+			mipi->needs_reinit = false;
-+		return err;
-+	}
-+
- 	if (mipi->reset) {
- 		gpiod_set_value_cansleep(mipi->reset, 1);
- 		msleep(mipi->reset_delay);
- 	}
- 
- 	if (!mipi->regulators_on)
- 		return 0;
- 
- 	err = regulator_bulk_disable(ARRAY_SIZE(mipi->supplies),
- 				     mipi->supplies);
-@@ -638,6 +653,9 @@
- 	if (err) {
- 		dev_err(panel->dev, "Failed to disable the regulators: %d\n",
- 			err);
-+		/* Keep the pads active; DRM keeps the panel prepared. */
-+		if (pinctrl_pm_select_default_state(panel->dev))
-+			mipi->pins_asleep = true;
- 		/*
- 		 * The panel is asleep and in reset, but the regulators are
- 		 * still on and DRM keeps the prepared state. Restore the
+ drivers/pinctrl/sunxi/pinctrl-sun50i-h616.c | 84 ++++++----
+ 1 file changed, 56 insertions(+), 28 deletions(-)
+
+diff --git a/drivers/pinctrl/sunxi/pinctrl-sun50i-h616.c b/drivers/pinctrl/sunxi/pinctrl-sun50i-h616.c
+index 111111111111..222222222222 100644
 --- a/drivers/pinctrl/sunxi/pinctrl-sun50i-h616.c
 +++ b/drivers/pinctrl/sunxi/pinctrl-sun50i-h616.c
-@@ -202,179 +202,207 @@
+@@ -202,179 +202,207 @@ static const struct sunxi_desc_pin h616_pins[] = {
  		  SUNXI_FUNCTION(0x2, "lcd0"),		/* D0 */
  		  SUNXI_FUNCTION(0x3, "lvds0"),		/* VP0 */
  		  SUNXI_FUNCTION(0x4, "ts0"),		/* CLK */
@@ -354,3 +260,6 @@ Assisted-by: Claude:claude-opus-5
  	SUNXI_PIN(SUNXI_PINCTRL_PIN(D, 28),
  		  SUNXI_FUNCTION(0x0, "gpio_in"),
  		  SUNXI_FUNCTION(0x1, "gpio_out"),
+-- 
+Armbian
+
