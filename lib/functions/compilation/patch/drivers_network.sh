@@ -433,7 +433,7 @@ driver_rtw88() {
 
 		process_patch_file "${SRC}/patch/misc/rtw88/hack/003-rtw88-decrease-the-log-level-of-tx-report.patch" "applying"
 
-		if linux-version compare "${version}" ge 6.18 && linux-version compare "${version}" lt 6.19; then
+		if linux-version compare "${version}" ge 6.18 && linux-version compare "${version}" lt 7.4; then
 			process_patch_file "${SRC}/patch/misc/rtw88/hack/006-rtw88-sdio-ack-hisr-before-processing.patch" "applying"
 		fi
 		display_alert "Added" "Upstream wireless RTW88 drivers" "info"
