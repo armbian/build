@@ -981,6 +981,8 @@ ask_keyboard() {
 # device (on the account for signed commits), known_hosts lines for github.com, the
 # login name and the commit email. With the file "push", the key is on the account for
 # push too, and hosts.yml holds the gh login. Without it, the device only signs commits.
+# With id_ed25519_sk (a key on a FIDO2 security key), that key logs in for push in place
+# of the device key: a push needs a touch, then the connection stays open 60 minutes.
 # Git settings that already exist (from dotfiles) stay. A failure does not stop the setup.
 # Git identity of a looked-up account without a GitHub sign-in: PRESET_GIT_EMAIL (the
 # public email, or the noreply address) and the full name. No signing. Settings that
@@ -1040,16 +1042,34 @@ set_git_account() {
 			return 0
 		fi
 	fi
+	# The login key on the security key: its own name when another key has the default one.
+	local skkey="" login_key="$key" extra=""
+	if ((push)) && [[ -f $src/id_ed25519_sk ]]; then
+		skkey="$home/.ssh/id_ed25519_sk"
+		if [[ -e $skkey ]] && ! cmp -s "$skkey" "$src/id_ed25519_sk"; then
+			skkey="$home/.ssh/id_ed25519_sk_github"
+			if [[ -e $skkey ]] && ! cmp -s "$skkey" "$src/id_ed25519_sk"; then
+				echo "Warning: $skkey exists, the security key does not log in for push"
+				skkey=""
+			fi
+		fi
+	fi
+	if [[ -n $skkey ]]; then
+		login_key=$skkey
+		# One touch, then the connection stays open: the next pushes need no touch.
+		extra='\tIdentitiesOnly yes\n\tControlMaster auto\n\tControlPath ~/.ssh/cm-%%C\n\tControlPersist 60m\n'
+		_install 600 "$src/id_ed25519_sk" "$skkey" && _install 644 "$src/id_ed25519_sk.pub" "$skkey.pub" || ok=0 sshcfg=0
+	fi
 	# OpenSSH tries the identities in order: a key from the dotfiles for another account
-	# can log in first. The device key must be the first identity for a push (git@github.com).
+	# can log in first. The login key must be the first identity for a push (git@github.com).
 	local first
 	first=$(runuser -u "$user" -- env HOME="$home" ssh -G git@github.com 2> /dev/null | grep -m1 '^identityfile ')
 	first=${first#identityfile }
-	if ((push)) && [[ $first != "$key" && $first != "~/.ssh/${key##*/}" ]]; then
+	if ((push)) && [[ $first != "$login_key" && $first != "~/.ssh/${login_key##*/}" ]]; then
 		# The block goes first. "Host *" then gives the rest of the file its global scope again.
 		runuser -u "$user" -- bash -c 'old=$(cat "$1" 2> /dev/null) || old=
-			{ printf "Host github.com\n\tIdentityFile %s\n" "$2"; [[ -z $old ]] || printf "Host *\n%s\n" "$old"; } > "$1" &&
-			chmod 600 "$1"' _ "$home/.ssh/config" "$key" || ok=0 sshcfg=0
+			{ printf "Host github.com\n\tIdentityFile %s\n$3" "$2"; [[ -z $old ]] || printf "Host *\n%s\n" "$old"; } > "$1" &&
+			chmod 600 "$1"' _ "$home/.ssh/config" "$login_key" "$extra" || ok=0 sshcfg=0
 	fi
 	# Signing needs both halves of the key.
 	_install 600 "$src/id_ed25519" "$key" || ok=0 pub=0
