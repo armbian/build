@@ -429,7 +429,12 @@ driver_rtw88() {
 		display_alert "Adding" "Upstream wireless RTW88 drivers" "info"
 		if [[ -f "${SRC}/patch/misc/rtw88/${version}/001-drivers-net-wireless-realtek-rtw88-upstream-wireless.patch" ]]; then
 			process_patch_file "${SRC}/patch/misc/rtw88/${version}/001-drivers-net-wireless-realtek-rtw88-upstream-wireless.patch" "applying"
-			process_patch_file "${SRC}/patch/misc/rtw88/hack/003-rtw88-decrease-the-log-level-of-tx-report.patch" "applying"
+		fi
+
+		process_patch_file "${SRC}/patch/misc/rtw88/hack/003-rtw88-decrease-the-log-level-of-tx-report.patch" "applying"
+
+		if linux-version compare "${version}" ge 6.18 && linux-version compare "${version}" lt 6.19; then
+			process_patch_file "${SRC}/patch/misc/rtw88/hack/006-rtw88-sdio-ack-hisr-before-processing.patch" "applying"
 		fi
 		display_alert "Added" "Upstream wireless RTW88 drivers" "info"
 	fi

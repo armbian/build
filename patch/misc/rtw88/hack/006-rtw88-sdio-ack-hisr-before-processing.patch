@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Novice-PG <novice-pg@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 07:00:00 +0800
+Subject: [PATCH] wifi: rtw88: sdio: acknowledge HISR before processing it
+
+rtw_sdio_handle_interrupt() read REG_SDIO_HISR, processed it, and only wrote
+the value back at the end. HISR is write-1-to-clear, so anything the hardware
+asserted while rtw_sdio_rx_isr() was draining the FIFO got cleared away by
+that trailing write. On RTL8821CS (RTW_WCPU_3081) rtw_sdio_rx_isr() relies
+solely on REG_SDIO_RX0_REQ_LEN reaching zero, so a request lost this way
+leaves the FIFO full while the interrupt line is low: RX0_REQ_LEN stays
+nonzero, the IRQ thread goes back to sleep, and reception freezes for seconds
+until an unrelated event fires. Measured on hardware: 18% packet loss with
+CTRL-EVENT-BEACON-LOSS and reason=4 locally_generated disconnects at -44 dBm.
+
+Acknowledge the value read before calling the handlers on RTW_WCPU_3081, so
+requests raised during the drain stay pending and are handled by the next
+invocation. Every pending bit is still acknowledged with a 1, so nothing can
+stay set and no interrupt storm is created.
+
+Keep the trailing write-back for 8051 chips. Their rtw_sdio_rx_isr() rereads
+HISR after each transfer to decide whether to keep draining, so clearing it
+before the drain would stop the loop after the first transfer and leave
+packets sitting in the FIFO.
+
+Both hunks deliberately avoid the "hisr &= ~REG_SDIO_HISR_RX_REQUEST" line as
+context, so this applies cleanly whether or not the Armbian interrupt-storm
+patch that removes it has already run, and with fuzz=0 in either order.
+
+---
+ drivers/net/wireless/realtek/rtw88/sdio.c | 18 ++++++++++++++++--
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+--- a/drivers/net/wireless/realtek/rtw88/sdio.c
++++ b/drivers/net/wireless/realtek/rtw88/sdio.c
+@@ -1100,6 +1100,21 @@
+ 
+ 	hisr = rtw_read32(rtwdev, REG_SDIO_HISR);
+ 
++	/* On RTW_WCPU_3081, acknowledge the value just read before walking
++	 * the RX path. The hardware raises REG_SDIO_HISR_RX_REQUEST again
++	 * while rtw_sdio_rx_isr() drains the FIFO below; a write-back issued
++	 * after the drain would clear that new request too (HISR is write-1-
++	 * to-clear) and the interrupt line would drop with RX0_REQ_LEN still
++	 * nonzero, stalling RX on RTL8821CS.
++	 *
++	 * 8051 chips must keep the trailing write-back instead: their
++	 * rtw_sdio_rx_isr() rereads HISR to decide whether to keep draining,
++	 * so clearing it up front would stop the loop after the first
++	 * transfer.
++	 */
++	if (rtw_chip_wcpu_3081(rtwdev))
++		rtw_write32(rtwdev, REG_SDIO_HISR, hisr);
++
+ 	if (hisr & REG_SDIO_HISR_TXERR)
+ 		rtw_sdio_tx_err_isr(rtwdev);
+ 	if (hisr & REG_SDIO_HISR_RX_REQUEST) {
+@@ -1107,7 +1122,8 @@
+ 		rtw_sdio_rx_isr(rtwdev);
+ 	}
+ 
+-	rtw_write32(rtwdev, REG_SDIO_HISR, hisr);
++	if (rtw_chip_wcpu_8051(rtwdev))
++		rtw_write32(rtwdev, REG_SDIO_HISR, hisr);
+ 
+ 	rtwsdio->irq_thread = NULL;
+ }
