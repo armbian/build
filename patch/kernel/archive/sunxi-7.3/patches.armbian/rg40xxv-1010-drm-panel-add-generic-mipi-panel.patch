@@ -167,7 +167,7 @@ new file mode 100644
 index 0000000..5ea7311
 --- /dev/null
 +++ b/drivers/gpu/drm/panel/panel-mipi.c
-@@ -0,0 +1,1460 @@
+@@ -0,0 +1,1484 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * Generic MIPI-DSI/DPI(+SPI) Panel Driver
@@ -839,6 +839,17 @@ index 0000000..5ea7311
 +	PANEL_MIPI_TRANSACTION(mipi, {
 +		err = panel_mipi_write(mipi, MIPI_DCS_SET_DISPLAY_OFF);
 +	});
++
++	/*
++	 * DRM keeps the panel enabled when disable() returns an error and
++	 * the next modeset then skips DISPLAY_ON.  Treat a failed transfer
++	 * as a disabled panel; prepare()/enable() restore it next time.
++	 */
++	if (err) {
++		dev_warn(mipi->panel.dev,
++			 "Failed to turn the display off: %d\n", err);
++		err = 0;
++	}
 +	mutex_unlock(&mipi->state_lock);
 +
 +	return err;
@@ -1080,6 +1091,7 @@ index 0000000..5ea7311
 +
 +struct panel_mipi_commands_state {
 +	struct panel_mipi *mipi;
++	struct mutex lock;
 +	u8 recvbuf[1024];
 +	size_t recvlen;
 +};
@@ -1093,6 +1105,7 @@ index 0000000..5ea7311
 +		return -ENOMEM;
 +
 +	state->mipi = inode->i_private;
++	mutex_init(&state->lock);
 +	file->private_data = state;
 +
 +	return 0;
@@ -1107,18 +1120,25 @@ index 0000000..5ea7311
 +	size_t valid_len;
 +	int err;
 +
-+	if (!s)
-+		return -EINVAL;
++	/* Serialize the whole buffer transaction, not just the transport. */
++	mutex_lock(&state->lock);
 +
-+	if (copy_from_user(state->recvbuf + state->recvlen, data, s))
-+		return -EINVAL;
++	if (!s) {
++		err = -EINVAL;
++		goto out;
++	}
++
++	if (copy_from_user(state->recvbuf + state->recvlen, data, s)) {
++		err = -EINVAL;
++		goto out;
++	}
 +
 +	state->recvlen += s;
 +
 +	err = panel_mipi_validate_commands(mipi, state->recvbuf, state->recvlen,
 +					   &valid_len);
 +	if (err)
-+		return err;
++		goto out;
 +
 +	if (valid_len > 0) {
 +		PANEL_MIPI_TRANSACTION(mipi, {
@@ -1126,7 +1146,7 @@ index 0000000..5ea7311
 +							valid_len);
 +		});
 +		if (err)
-+			return err;
++			goto out;
 +
 +		state->recvlen -= valid_len;
 +		if (state->recvlen)
@@ -1134,7 +1154,11 @@ index 0000000..5ea7311
 +				state->recvlen);
 +	}
 +
-+	return s;
++	err = s;
++out:
++	mutex_unlock(&state->lock);
++
++	return err;
 +}
 +
 +static int commands_release(struct inode *inode, struct file *file)
