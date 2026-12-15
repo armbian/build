@@ -73,6 +73,13 @@ function extension_prepare_config__prepare_image_output_iso_config() {
 	add_packages_to_image live-boot live-boot-initramfs-tools
 	# armbian-install encrypts the target without a network connection.
 	add_packages_to_image cryptsetup cryptsetup-initramfs
+	# Security key unlock: the FIDO2 token plugin and systemd-cryptenroll.
+	# Older releases have them in systemd.
+	add_packages_to_image libfido2-1
+	case "${RELEASE}" in
+		bookworm | noble) ;;
+		*) add_packages_to_image systemd-cryptsetup ;;
+	esac
 	# i386-pc modules for the BIOS El Torito image, and for armbian-install in BIOS mode.
 	# grub-pc-bin installs beside grub-efi-amd64 (grub-pc does not).
 	[[ "${ARCH}" == "amd64" ]] && add_packages_to_image grub-pc-bin
