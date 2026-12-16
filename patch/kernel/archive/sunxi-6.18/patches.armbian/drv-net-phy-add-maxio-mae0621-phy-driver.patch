@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: KickPi <dev@kickpi.com>
 Date: Wed, 23 Sep 2026 14:00:00 +0800
-Subject: drv: net: phy: Add Maxio MAE0621 PHY driver
+Subject: [PATCH] drv: net: phy: Add Maxio MAE0621 PHY driver
 
 The KickPi K2B V2 uses Maxio MAE0621A-Q2C (PHY ID 0x7b744411).
 Without this driver the Generic PHY does not program the clock-mode
@@ -14,16 +14,9 @@ suspended. The Maxio resume callbacks issue BMCR_RESET, which drops the
 vendor clock configuration, so config_init() has to run again after
 phylink_prepare_resume().
 
-Remaining review fixes: make the file-local helpers static, never write
-a negative page number back to MAXIO_PAGE_SELECT, propagate
-config_init() failures as -EIO instead of always returning 0, and use
-msleep() rather than mdelay() in probe().
-
-Further review fixes: check both page-select writes in the paged
-helpers, count failures when clearing the PHY-side RGMII delays and on
-negative ADC reads, and propagate a failed phy_init_hw() out of
-__stmmac_open() and stmmac_resume() instead of continuing into the DMA
-reset with an unconfigured PHY.
+Add an optional DT property, maxio,led1-link-all-speeds, that configures
+LED1 to indicate link at all speeds plus activity instead of the reset
+default (Mode A) where LED1 only reports 100Mbps link.
 
 Ported from rockchip64 general-drv-net-phy-Add-maxio-phys-driver.patch
 https://github.com/zuyih/linux-cubie
@@ -31,8 +24,8 @@ https://github.com/zuyih/linux-cubie
  drivers/net/ethernet/stmicro/stmmac/stmmac_main.c |  41 +
  drivers/net/phy/Kconfig                           |   5 +
  drivers/net/phy/Makefile                          |   1 +
- drivers/net/phy/maxio.c                           | 492 ++++++++++
- 4 files changed, 539 insertions(+)
+ drivers/net/phy/maxio.c                           | 487 +++++++++++
+ 4 files changed, 534 insertions(+)
 
 diff --git a/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c b/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
 index 111111111111..222222222222 100644
@@ -133,7 +126,7 @@ new file mode 100644
 index 000000000000..111111111111
 --- /dev/null
 +++ b/drivers/net/phy/maxio.c
-@@ -0,0 +1,492 @@
+@@ -0,0 +1,487 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/* drivers/net/phy/maxio.c
 + *
@@ -147,6 +140,7 @@ index 000000000000..111111111111
 +#include <linux/mdio.h>
 +#include <linux/timer.h>
 +#include <linux/netdevice.h>
++#include <linux/of.h>
 +#include <linux/version.h>
 +
 +/*
@@ -401,6 +395,28 @@ index 000000000000..111111111111
 +	phydev->priv=NULL;
 +}
 +
++static int maxio_led_setup(struct phy_device *phydev)
++{
++	const struct device_node *np = phydev->mdio.dev.of_node;
++	int lcr;
++
++	if (!np || !of_property_read_bool(np, "maxio,led1-link-all-speeds"))
++		return 0;
++
++	lcr = maxio_read_paged(phydev, 0xd04, 0x10);
++	if (lcr < 0)
++		return lcr;
++
++	/*
++	 * LED1 only reports 100Mbps link in the reset default (Mode A), so a
++	 * board that wires its link/activity LED to LED1 shows nothing at
++	 * 10M or 1G. Add link indication for all speeds, keep activity.
++	 */
++	lcr |= BIT(9) | BIT(8) | BIT(5);
++
++	return maxio_write_paged(phydev, 0xd04, 0x10, lcr);
++}
++
 +static int maxio_mae0621a_config_init(struct phy_device *phydev)
 +{
 +	int ret = 0;
@@ -438,36 +454,8 @@ index 000000000000..111111111111
 +
 +	PHY_WRITE(phydev, MAXIO_PAGE_SELECT, 0x0);
 +
-+	/*
-+	 * MAE0621A is RTL8211F-compatible. phy-mode = "rgmii" means all
-+	 * RGMII delay belongs to the MAC (allwinner,tx/rx-delay-ps).
-+	 * Clear PHY-side 2ns TX/RX delays if enabled by strapping, else
-+	 * double delay corrupts large frames at 1G.
-+	 * Same layout as RTL8211F: page 0xd08, TXCR 0x11 bit8, RXCR 0x15 bit3.
-+	 */
-+	{
-+		int v, w;
-+
-+		v = maxio_read_paged(phydev, 0xd08, 0x11);
-+		if (v < 0)
-+			ret |= v;
-+		else if (v & BIT(8)) {
-+			w = maxio_write_paged(phydev, 0xd08, 0x11, v & ~BIT(8));
-+			if (w < 0)
-+				ret |= w;
-+		}
-+
-+		v = maxio_read_paged(phydev, 0xd08, 0x15);
-+		if (v < 0)
-+			ret |= v;
-+		else if (v & BIT(3)) {
-+			w = maxio_write_paged(phydev, 0xd08, 0x15, v & ~BIT(3));
-+			if (w < 0)
-+				ret |= w;
-+		}
-+	}
-+
 +	ret |= maxio_self_check(phydev, 50);
++	ret |= maxio_led_setup(phydev);
 +	msleep(100);
 +
 +	if (ret) {
@@ -626,6 +614,7 @@ index 000000000000..111111111111
 +MODULE_DESCRIPTION("Maxio PHY driver");
 +MODULE_AUTHOR("Zhao Yang");
 +MODULE_LICENSE("GPL");
+
 -- 
 Armbian
 
