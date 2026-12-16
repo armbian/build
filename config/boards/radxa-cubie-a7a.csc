@@ -6,7 +6,7 @@ BOARDFAMILY="sun60iw2"
 BOARD_MAINTAINER="v8wzge"
 INTRODUCED="2026"
 KERNEL_TARGET="vendor,edge"
-KERNEL_TEST_TARGET="vendor,edge"
+KERNEL_TEST_TARGET="vendor"
 IMAGE_PARTITION_TABLE="msdos"
 HAS_VIDEO_OUTPUT="no" # no desktop image; HDMI console/DRM still comes up
 
@@ -17,8 +17,8 @@ BOOT_FDT_FILE="allwinner/sun60i-a733-cubie-a7a.dtb"
 # driver (AW_DRM_POWERVR) with Mesa's PowerVR Vulkan driver plus Zink/KMSRO
 # for GL/GLES. "proprietary" uses Orange Pi's pvrsrvkm userspace.
 # Override with: A7A_GPU_STACK=proprietary ./compile.sh ...
-# The vendor kernel always carries both modules; MODULES selects the one to
-# load and /etc/modprobe.d blacklists the other.
+# MODULES loads the selected GPU driver and /etc/modprobe.d blacklists the other.
+# Mesa builds do not build or ship pvrsrvkm.
 : "${A7A_GPU_STACK:=mesa}"
 
 # WiFi/BT = FCU760K (AIC8800D80 over USB), same wiring as Cubie A7Z.
@@ -27,9 +27,11 @@ MODULES="aic_load_fw_usb aic8800_fdrv_usb aic_btusb_usb sunxi-ve"
 PACKAGE_LIST_BOARD="rfkill bluetooth bluez bluez-tools"
 if [[ "${A7A_GPU_STACK}" == "proprietary" ]]; then
 	MODULES+=" pvrsrvkm"
+	declare -g SUN60IW2_GPU_MODULE="yes"
 else
 	MODULES+=" powervr"
-	# Skip Orange Pi's proprietary GPU userspace; Mesa is installed below.
+	# Skip Orange Pi's proprietary GPU module and userspace; Mesa is installed below.
+	declare -g SUN60IW2_GPU_MODULE="no"
 	declare -g SUN60IW2_GPU_USERSPACE="no"
 fi
 
