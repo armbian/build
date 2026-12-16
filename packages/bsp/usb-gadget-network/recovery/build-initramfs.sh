@@ -52,14 +52,14 @@ for file in modules.builtin modules.builtin.modinfo modules.order; do
 done
 depmod -b "$DESTDIR" "$version"
 
-printf 'root:x:0:0:Elish recovery:/root:/bin/sh\n' > "$DESTDIR/etc/passwd"
+printf 'root:x:0:0:Armbian recovery:/root:/bin/sh\n' > "$DESTDIR/etc/passwd"
 printf 'root:x:0:\n' > "$DESTDIR/etc/group"
 printf 'passwd: files\ngroup: files\nshadow: files\nhosts: files dns\n' > "$DESTDIR/etc/nsswitch.conf"
 if [[ -s /root/.ssh/authorized_keys ]]; then
 	mkdir -m700 "$DESTDIR/root/.ssh"
 	install -m600 /root/.ssh/authorized_keys "$DESTDIR/root/.ssh/authorized_keys"
 fi
-# Published recovery password (1234). Keep the rootfs password out of recovery.
+# Use the published recovery password (1234).
 recovery_password_hash='$6$ArmbianElishRC$Nm90QXHvePN5kANo1y2XzF1vlkyJV2kAUAEizsKWlIDMgHiMu.pV9zNw0EIvPqn5hXFuUdnqTv46onyt2smVs0'
 printf 'root:%s:1:0:99999:7:::\n' "$recovery_password_hash" > "$DESTDIR/etc/shadow"
 chmod 600 "$DESTDIR/etc/shadow"
