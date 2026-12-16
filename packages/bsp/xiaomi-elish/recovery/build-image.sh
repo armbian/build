@@ -3,6 +3,7 @@
 # Sourced by the board's final-image hook after kernel installation.
 function elish_build_recovery_image() {
 	local recovery_src="${SRC}/packages/bsp/xiaomi-elish/recovery"
+	local recovery_common="${SRC}/packages/bsp/usb-gadget-network/recovery"
 	local recovery_version recovery_module_dir
 	local -a recovery_modules=()
 	for recovery_module_dir in "${MOUNT}/lib/modules/${IMAGE_INSTALLED_KERNEL_VERSION}" \
@@ -19,7 +20,7 @@ function elish_build_recovery_image() {
 	mount_chroot "${MOUNT}/"
 	recovery_work=$(mktemp -d "${MOUNT}/tmp/elish-recovery.XXXXXX")
 	recovery_chroot="${recovery_work#"${MOUNT}"}"
-	install -m755 "${recovery_src}/build-initramfs.sh" "${recovery_src}/init" "${recovery_work}/"
+	install -m755 "${recovery_common}/build-initramfs.sh" "${recovery_common}/init" "${recovery_work}/"
 	chroot_custom "${MOUNT}" /bin/bash "${recovery_chroot}/build-initramfs.sh" \
 		"${recovery_version}" "${recovery_chroot}/initrd.gz"
 	local -a ukify_args=(
