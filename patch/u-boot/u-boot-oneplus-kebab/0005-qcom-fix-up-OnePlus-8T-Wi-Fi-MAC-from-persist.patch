@@ -1,0 +1,125 @@
+Subject: [PATCH] arm: qcom: fix up the OnePlus 8T Wi-Fi MAC from persist
+
+Read the per-device QCA6390 address from Android's persist partition on
+UFS. Pass it to Linux as local-mac-address when Stubble requests EFI DT
+fixups for the kernel DTB. Leave any valid MAC already in the DT intact.
+A missing or invalid address must not block boot.
+
+diff --git a/arch/arm/mach-snapdragon/of_fixup.c b/arch/arm/mach-snapdragon/of_fixup.c
+--- a/arch/arm/mach-snapdragon/of_fixup.c
++++ b/arch/arm/mach-snapdragon/of_fixup.c
+@@ -18,6 +18,7 @@
+ 
+ #define pr_fmt(fmt) "of_fixup: " fmt
+ 
++#include <blk.h>
+ #include <dt-bindings/input/linux-event-codes.h>
+ #include <dm/of_access.h>
+ #include <dm/of.h>
+@@ -25,8 +26,14 @@
+ #include <dm/lists.h>
+ #include <event.h>
+ #include <fdt_support.h>
++#include <fs.h>
++#include <hexdump.h>
+ #include <linux/errno.h>
++#include <linux/linux_string.h>
+ #include <linker_lists.h>
++#include <memalign.h>
++#include <net-common.h>
++#include <part.h>
+ #include <stdlib.h>
+ #include <tee/optee.h>
+ #include <time.h>
+@@ -281,7 +288,89 @@
+ 
+ EVENT_SPY_FULL(EVT_OF_LIVE_BUILT, qcom_of_fixup_nodes);
+ 
+-int ft_board_setup(void __maybe_unused *blob, struct bd_info __maybe_unused *bd)
+-{
++static int kebab_read_wifi_mac(u8 *mac)
++{
++	ALLOC_CACHE_ALIGN_BUFFER(char, config, SZ_512);
++	static const char key[] = "Intf0MacAddress=";
++	struct blk_desc *desc, *persist = NULL;
++	struct disk_partition info;
++	struct udevice *dev;
++	char *line, *cursor = config;
++	int part = 0, index, ret;
++	loff_t size;
++
++	/* The board's preboot already scanned the UFS LUNs. */
++	for (ret = blk_first_device(UCLASS_SCSI, &dev); !ret;
++	     ret = blk_next_device(&dev)) {
++		if (!dev->parent->parent ||
++		    device_get_uclass_id(dev->parent->parent) != UCLASS_UFS)
++			continue;
++		desc = dev_get_uclass_plat(dev);
++		index = part_get_info_by_name(desc, "persist", &info);
++		if (index < 1)
++			continue;
++		if (persist)
++			return -EINVAL;
++		persist = desc;
++		part = index;
++	}
++	if (!persist)
++		return -ENOENT;
++
++	ret = fs_set_blk_dev_with_part(persist, part);
++	if (ret)
++		return ret;
++	if (fs_get_type() != FS_TYPE_EXT) {
++		fs_close();
++		return -EINVAL;
++	}
++	ret = fs_read("/qca6390/wlan_mac.bin", (ulong)config, 0, SZ_512, &size);
++	if (ret)
++		return ret;
++	if (size <= 0 || size >= SZ_512 || memchr(config, '\0', size))
++		return -EINVAL;
++	config[size] = '\0';
++
++	while ((line = strsep(&cursor, "\n"))) {
++		line = strim(line);
++		if (!strcmp(line, "END"))
++			break;
++		if (strncmp(line, key, sizeof(key) - 1))
++			continue;
++		line = strim(line + sizeof(key) - 1);
++		if (strlen(line) != 2 * ETH_ALEN ||
++		    hex2bin(mac, line, ETH_ALEN) || !is_valid_ethaddr(mac))
++			return -EINVAL;
++		return 0;
++	}
++	return -ENOENT;
++}
++
++int ft_board_setup(void *blob, struct bd_info __maybe_unused *bd)
++{
++	const u8 *addr;
++	u8 mac[ETH_ALEN];
++	int node, len, ret;
++
++	if (!IS_ENABLED(CONFIG_SCSI) || !IS_ENABLED(CONFIG_FS_EXT4) ||
++	    fdt_node_check_compatible(blob, 0, "oneplus,kebab"))
++		return 0;
++
++	node = fdt_node_offset_by_compatible(blob, -1, "pci17cb,1101");
++	if (node < 0)
++		return 0;
++	addr = fdt_getprop(blob, node, "mac-address", &len);
++	if (addr && len == ETH_ALEN && is_valid_ethaddr(addr))
++		return 0;
++	addr = fdt_getprop(blob, node, "local-mac-address", &len);
++	if (addr && len == ETH_ALEN && is_valid_ethaddr(addr))
++		return 0;
++
++	ret = kebab_read_wifi_mac(mac);
++	if (!ret)
++		ret = fdt_setprop(blob, node, "local-mac-address", mac, sizeof(mac));
++	if (ret)
++		debug("Kebab: could not provide Wi-Fi MAC (%d)\n", ret);
++
+ 	return 0;
+ }
