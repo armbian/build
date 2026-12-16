@@ -1,0 +1,334 @@
+Subject: [PATCH] power: supply: qcom_smbx: follow Type-C input limits
+
+Follow negotiated 5V/9V input limits through a referenced supply.
+Suspend input on invalid contracts or failed supply reads.
+Expose programmed limits and standard charge behaviour.
+
+Local integration on the SMB5 review series, not an upstream commit.
+Register definitions follow Qualcomm smb5-reg.h.
+
+---
+ drivers/power/supply/qcom_smbx.c |  198 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 196 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_smbx.c b/drivers/power/supply/qcom_smbx.c
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -19,6 +19,7 @@
+ #include <linux/pm_wakeirq.h>
+ #include <linux/of.h>
+ #include <linux/power_supply.h>
++#include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <linux/types.h>
+ #include <linux/workqueue.h>
+@@ -206,6 +207,10 @@
+ 
+ #define CMD_ICL_OVERRIDE				0x342
+ #define ICL_OVERRIDE_BIT				BIT(0)
++
++#define USBIN_ADAPTER_ALLOW_CFG			0x360
++#define USBIN_ADAPTER_ALLOW_MASK			GENMASK(3, 0)
++#define USBIN_ADAPTER_ALLOW_5V_TO_9V		8
+ 
+ #define USBIN_TYPE_C_CFG				0x358
+ #define APSD_START_ON_CC_BIT				BIT(7)
+@@ -423,6 +428,9 @@
+  * @usb_in_i_chan:	USB_IN current measurement channel
+  * @usb_in_v_chan:	USB_IN voltage measurement channel
+  * @chg_psy:		Charger power supply instance
++ * @usb_psy:		USB Type-C input supply
++ * @usb_nb:		Input supply change notifier
++ * @usb_icl_max_ua:	Board input current limit
+  */
+ struct smb_chip {
+ 	struct device *dev;
+@@ -446,6 +454,9 @@
+ 	struct iio_channel *usb_in_v_chan;
+ 
+ 	struct power_supply *chg_psy;
++	struct power_supply *usb_psy;
++	struct notifier_block usb_nb;
++	unsigned int usb_icl_max_ua;
+ };
+ 
+ struct smb_match_data {
+@@ -474,6 +485,10 @@
+ 	POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_ONLINE,
+ 	POWER_SUPPLY_PROP_USB_TYPE,
++	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+ };
+ 
+ static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
+@@ -668,6 +683,77 @@
+ 			    val_raw);
+ }
+ 
++static int smb_update_usb_limit(struct smb_chip *chip)
++{
++	union power_supply_propval online, voltage, usb_current;
++	unsigned int limit = 0;
++	int rc, supply_rc, suspend_rc;
++
++	rc = power_supply_get_property(chip->usb_psy,
++				       POWER_SUPPLY_PROP_ONLINE, &online);
++	if (rc || !online.intval)
++		goto apply;
++
++	rc = power_supply_get_property(chip->usb_psy,
++				       POWER_SUPPLY_PROP_VOLTAGE_NOW, &voltage);
++	if (rc)
++		goto apply;
++	rc = power_supply_get_property(chip->usb_psy,
++				       POWER_SUPPLY_PROP_CURRENT_MAX, &usb_current);
++	if (rc)
++		goto apply;
++
++	if (voltage.intval == 5000000 && !usb_current.intval) {
++		union power_supply_propval usb_type;
++
++		rc = power_supply_get_property(chip->usb_psy,
++					       POWER_SUPPLY_PROP_USB_TYPE, &usb_type);
++		if (rc)
++			goto apply;
++
++		/* Default Rp: use one USB 2.0 unit load before enumeration. */
++		if (usb_type.intval == POWER_SUPPLY_USB_TYPE_C)
++			usb_current.intval = 100000;
++	}
++
++	/* Support fixed 5V/9V contracts and Type-C current at 5V. */
++	if ((voltage.intval == 5000000 || voltage.intval == 9000000) &&
++	    usb_current.intval > 0)
++		limit = min_t(unsigned int, usb_current.intval, chip->usb_icl_max_ua);
++	limit = rounddown(limit, chip->icl_step_ua);
++
++apply:
++	supply_rc = rc;
++	if (rc)
++		dev_dbg(chip->dev, "USB input limits unavailable: %d\n", rc);
++
++	/* Drop the old limit on contract changes and failed supply reads. */
++	rc = smb_set_current_limit(chip, limit);
++	if (rc)
++		goto suspend;
++	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_ICL_OPTIONS,
++				USBIN_MODE_CHG_BIT, USBIN_MODE_CHG_BIT);
++	if (rc)
++		goto suspend;
++	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_LOAD_CFG,
++				ICL_OVERRIDE_AFTER_APSD_BIT,
++				limit ? ICL_OVERRIDE_AFTER_APSD_BIT : 0);
++	if (rc)
++		goto suspend;
++	rc = regmap_update_bits(chip->regmap, chip->base + CMD_ICL_OVERRIDE,
++				ICL_OVERRIDE_BIT, limit ? ICL_OVERRIDE_BIT : 0);
++
++suspend:
++	if (rc || !limit) {
++		suspend_rc = regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
++					USBIN_SUSPEND_BIT, USBIN_SUSPEND_BIT);
++		return rc ?: suspend_rc ?: supply_rc;
++	}
++
++	return regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
++				 USBIN_SUSPEND_BIT, 0);
++}
++
+ static void smb_status_change_work(struct work_struct *work)
+ {
+ 	unsigned int charger_type, current_ua;
+@@ -676,6 +762,16 @@
+ 	struct smb_chip *chip;
+ 
+ 	chip = container_of(work, struct smb_chip, status_change_work.work);
++
++	if (chip->usb_psy) {
++		rc = smb_update_usb_limit(chip);
++		if (rc)
++			dev_err_ratelimited(chip->dev, "USB input update failed: %d\n", rc);
++		if (rc)
++			schedule_delayed_work(&chip->status_change_work, msecs_to_jiffies(5000));
++		power_supply_changed(chip->chg_psy);
++		return;
++	}
+ 
+ 	smb_get_prop_usb_online(chip, &usb_online);
+ 	if (!usb_online)
+@@ -718,6 +814,24 @@
+ 
+ 	smb_set_current_limit(chip, current_ua);
+ 	power_supply_changed(chip->chg_psy);
++}
++
++static int smb_usb_notifier(struct notifier_block *nb, unsigned long event,
++			    void *data)
++{
++	struct smb_chip *chip = container_of(nb, struct smb_chip, usb_nb);
++
++	if (event == PSY_EVENT_PROP_CHANGED && data == chip->usb_psy)
++		mod_delayed_work(system_percpu_wq, &chip->status_change_work, 0);
++
++	return NOTIFY_OK;
++}
++
++static void smb_unregister_usb_notifier(void *data)
++{
++	struct smb_chip *chip = data;
++
++	power_supply_unreg_notifier(&chip->usb_nb);
+ }
+ 
+ static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
+@@ -839,6 +953,8 @@
+ 			     union power_supply_propval *val)
+ {
+ 	struct smb_chip *chip = power_supply_get_drvdata(psy);
++	unsigned int reg = 0;
++	int rc;
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_MANUFACTURER:
+@@ -861,7 +977,29 @@
+ 	case POWER_SUPPLY_PROP_HEALTH:
+ 		return smb_get_prop_health(chip, &val->intval);
+ 	case POWER_SUPPLY_PROP_USB_TYPE:
++		if (chip->usb_psy)
++			return power_supply_get_property(chip->usb_psy, psp, val);
+ 		return smb_apsd_get_charger_type(chip, &val->intval);
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		rc = regmap_read(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG, &reg);
++		val->intval = reg * chip->icl_step_ua;
++		return rc;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
++		if (chip->gen != SMB5)
++			return -ENODATA;
++		rc = regmap_read(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG, &reg);
++		val->intval = reg * chip->match_data->fcc_step_ua;
++		return rc;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
++		rc = regmap_read(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG, &reg);
++		val->intval = chip->match_data->fv_min_uv + reg * chip->match_data->fv_step_uv;
++		return rc;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		rc = regmap_read(chip->regmap, chip->base + CHARGING_ENABLE_CMD, &reg);
++		val->intval = reg & CHARGING_ENABLE_CMD_BIT ?
++			POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO :
++			POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
++		return rc;
+ 	default:
+ 		dev_err(chip->dev, "invalid property: %d\n", psp);
+ 		return -EINVAL;
+@@ -875,10 +1013,20 @@
+ 	struct smb_chip *chip = power_supply_get_drvdata(psy);
+ 
+ 	switch (psp) {
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		if (val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
++		    val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
++			return -EINVAL;
++		return regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
++					  CHARGING_ENABLE_CMD_BIT,
++					  val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO ?
++					  CHARGING_ENABLE_CMD_BIT : 0);
+ 	case POWER_SUPPLY_PROP_STATUS:
+ 		return regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
+ 					  USBIN_SUSPEND_BIT, !val->intval);
+ 	case POWER_SUPPLY_PROP_CURRENT_MAX:
++		if (chip->usb_psy)
++			return -EPERM;
+ 		return smb_set_current_limit(chip, val->intval);
+ 	default:
+ 		dev_err(chip->dev, "No setter for property: %d\n", psp);
+@@ -889,10 +1037,15 @@
+ static int smb_property_is_writable(struct power_supply *psy,
+ 				     enum power_supply_property psp)
+ {
++	struct smb_chip *chip = power_supply_get_drvdata(psy);
++
+ 	switch (psp) {
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		return 1;
+ 	case POWER_SUPPLY_PROP_STATUS:
++		return !chip->usb_psy;
+ 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+-		return 1;
++		return !chip->usb_psy;
+ 	default:
+ 		return 0;
+ 	}
+@@ -1099,7 +1252,12 @@
+ 	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_SDP) |
+ 		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
+ 		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
+-		     BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
++		     BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
++		     BIT(POWER_SUPPLY_USB_TYPE_C) |
++		     BIT(POWER_SUPPLY_USB_TYPE_PD) |
++		     BIT(POWER_SUPPLY_USB_TYPE_PD_PPS),
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
+ 	.properties = smb_properties,
+ 	.num_properties = ARRAY_SIZE(smb_properties),
+ 	.get_property = smb_get_property,
+@@ -1423,6 +1581,25 @@
+ 	chip->icl_step_ua = match_data->icl_step_ua;
+ 	chip->icl_status = match_data->icl_status;
+ 	chip->usbin_current_scale = match_data->usbin_current_scale;
++	chip->usb_icl_max_ua = chip->icl_max_ua;
++	if (device_property_present(chip->dev, "input-current-limit-microamp")) {
++		rc = device_property_read_u32(chip->dev, "input-current-limit-microamp",
++					      &chip->usb_icl_max_ua);
++		if (rc)
++			return rc;
++		if (chip->usb_icl_max_ua < chip->icl_step_ua ||
++		    chip->usb_icl_max_ua > chip->icl_max_ua)
++			return -EINVAL;
++	}
++
++	if (chip->gen == SMB5 && device_property_present(chip->dev, "power-supplies")) {
++		chip->usb_psy = devm_power_supply_get_by_reference(chip->dev, "power-supplies");
++		if (IS_ERR(chip->usb_psy))
++			return dev_err_probe(chip->dev, PTR_ERR(chip->usb_psy),
++					     "USB input supply unavailable\n");
++		if (!chip->usb_psy)
++			return -EPROBE_DEFER;
++	}
+ 
+ 	dev_info(chip->dev, "Generation %s\n", chip->gen == SMB2 ? "SMB2" : "SMB5");
+ 	if (chip->gen == SMB5) {
+@@ -1465,6 +1642,13 @@
+ 	rc = smb_init_hw(chip, match_data->init_seq, match_data->init_seq_len);
+ 	if (rc < 0)
+ 		return rc;
++
++	if (chip->usb_psy) {
++		rc = regmap_update_bits(chip->regmap, chip->base + USBIN_ADAPTER_ALLOW_CFG,
++					USBIN_ADAPTER_ALLOW_MASK, USBIN_ADAPTER_ALLOW_5V_TO_9V);
++		if (rc)
++			return rc;
++	}
+ 
+ 	supply_config.drv_data = chip;
+ 	supply_config.fwnode = dev_fwnode(&pdev->dev);
+@@ -1492,6 +1676,16 @@
+ 		return dev_err_probe(chip->dev, rc,
+ 				     "Failed to init status change work\n");
+ 
++	if (chip->usb_psy) {
++		chip->usb_nb.notifier_call = smb_usb_notifier;
++		rc = power_supply_reg_notifier(&chip->usb_nb);
++		if (rc)
++			return rc;
++		rc = devm_add_action_or_reset(chip->dev, smb_unregister_usb_notifier, chip);
++		if (rc)
++			return rc;
++	}
++
+ 	rc = smb_init_irq(chip, &irq, "bat-ov", smb_handle_batt_overvoltage);
+ 	if (rc < 0)
+ 		return rc;

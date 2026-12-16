@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Novice-PG <novice-pg@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 19:11:46 +0800
+Subject: drm/panel: defer panel init until the transport is ready
+
+The DSI host can call prepare and enable before the link is ready.  Record
+a request and replay it after the attach.  Keep all lifecycle state under
+one lock, so a cancel cannot race with the replay.
+---
+ drivers/gpu/drm/panel/panel-mipi.c | 108 +++++++++-
+ 1 file changed, 100 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-mipi.c b/drivers/gpu/drm/panel/panel-mipi.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/panel/panel-mipi.c
++++ b/drivers/gpu/drm/panel/panel-mipi.c
+@@ -154,6 +154,7 @@ struct panel_mipi {
+ 	struct mipi_dbi dbi;
+ 
+ 	struct mutex lock;
++	struct mutex state_lock;
+ 
+ 	struct regulator_bulk_data supplies[2];
+ 	struct gpio_desc *reset;
+@@ -163,6 +164,8 @@ struct panel_mipi {
+ 	bool pins_asleep;
+ 	bool transport_ready;
+ 	bool hw_initialized;
++	bool deferred_prepare;
++	bool deferred_enable;
+ 
+ 	unsigned int reset_delay;
+ 	unsigned int init_delay;
+@@ -590,14 +593,11 @@ static int panel_mipi_hw_init(struct panel_mipi *mipi)
+ 
+ static int panel_mipi_power_on(struct panel_mipi *mipi);
+ 
+-static int panel_mipi_enable(struct drm_panel *panel)
++static int panel_mipi_enable_locked(struct drm_panel *panel)
+ {
+ 	struct panel_mipi *mipi = to_panel_mipi(panel);
+ 	int err;
+ 
+-	if (!mipi->transport_ready)
+-		return 0;
+-
+ 	if (mipi->pins_asleep) {
+ 		err = pinctrl_pm_select_default_state(panel->dev);
+ 		if (err)
+@@ -631,17 +631,45 @@ static int panel_mipi_enable(struct drm_panel *panel)
+ 		msleep(mipi->backlight_delay);
+ 	}
+ 
++	mipi->deferred_prepare = false;
++	mipi->deferred_enable = false;
++
+ 	return 0;
+ }
+ 
++static int panel_mipi_enable(struct drm_panel *panel)
++{
++	struct panel_mipi *mipi = to_panel_mipi(panel);
++	int err;
++
++	mutex_lock(&mipi->state_lock);
++	if (!mipi->transport_ready) {
++		mipi->deferred_enable = true;
++		mutex_unlock(&mipi->state_lock);
++		return 0;
++	}
++	err = panel_mipi_enable_locked(panel);
++	mutex_unlock(&mipi->state_lock);
++
++	return err;
++}
++
+ static int panel_mipi_disable(struct drm_panel *panel)
+ {
+ 	struct panel_mipi *mipi = to_panel_mipi(panel);
+ 	int err = 0;
+ 
++	mutex_lock(&mipi->state_lock);
++	mipi->deferred_enable = false;
++	if (!mipi->transport_ready || !mipi->hw_initialized) {
++		mutex_unlock(&mipi->state_lock);
++		return 0;
++	}
++
+ 	PANEL_MIPI_TRANSACTION(mipi, {
+ 		err = panel_mipi_write(mipi, MIPI_DCS_SET_DISPLAY_OFF);
+ 	});
++	mutex_unlock(&mipi->state_lock);
+ 
+ 	return err;
+ }
+@@ -682,15 +710,23 @@ static int panel_mipi_power_on(struct panel_mipi *mipi)
+ static int panel_mipi_prepare(struct drm_panel *panel)
+ {
+ 	struct panel_mipi *mipi = to_panel_mipi(panel);
++	int err;
+ 
+-	/* DRM may prepare the panel from the attach hotplug. */
+-	if (!mipi->transport_ready)
++	mutex_lock(&mipi->state_lock);
++	if (!mipi->transport_ready) {
++		mipi->deferred_prepare = true;
++		mutex_unlock(&mipi->state_lock);
+ 		return 0;
++	}
++	err = panel_mipi_power_on(mipi);
++	if (!err)
++		mipi->deferred_prepare = false;
++	mutex_unlock(&mipi->state_lock);
+ 
+-	return panel_mipi_power_on(mipi);
++	return err;
+ }
+ 
+-static int panel_mipi_unprepare(struct drm_panel *panel)
++static int panel_mipi_unprepare_locked(struct drm_panel *panel)
+ {
+ 	struct panel_mipi *mipi = to_panel_mipi(panel);
+ 	int err;
+@@ -752,6 +788,49 @@ static int panel_mipi_unprepare(struct drm_panel *panel)
+ 	return 0;
+ }
+ 
++static int panel_mipi_unprepare(struct drm_panel *panel)
++{
++	struct panel_mipi *mipi = to_panel_mipi(panel);
++	int err;
++
++	mutex_lock(&mipi->state_lock);
++	mipi->deferred_prepare = false;
++	mipi->deferred_enable = false;
++	if (!mipi->transport_ready) {
++		mutex_unlock(&mipi->state_lock);
++		return 0;
++	}
++	err = panel_mipi_unprepare_locked(panel);
++	mutex_unlock(&mipi->state_lock);
++
++	return err;
++}
++
++/* Replay prepare/enable that ran on the attach hotplug before the link. */
++static int panel_mipi_replay_deferred(struct panel_mipi *mipi)
++{
++	bool prepare, enable;
++	int err = 0;
++
++	mutex_lock(&mipi->state_lock);
++	prepare = mipi->deferred_prepare;
++	enable = mipi->deferred_enable;
++	if (!prepare && !enable)
++		goto out;
++
++	if (enable)
++		err = panel_mipi_enable_locked(&mipi->panel);
++	else if (!mipi->hw_initialized)
++		err = panel_mipi_power_on(mipi);
++	if (!err) {
++		mipi->deferred_prepare = false;
++		mipi->deferred_enable = false;
++	}
++out:
++	mutex_unlock(&mipi->state_lock);
++	return err;
++}
++
+ static int panel_mipi_get_modes(struct drm_panel *panel,
+ 				struct drm_connector *connector)
+ {
+@@ -1110,6 +1189,7 @@ static int panel_mipi_probe(struct device *dev, int connector_type)
+ 		return PTR_ERR(mipi);
+ 
+ 	mutex_init(&mipi->lock);
++	mutex_init(&mipi->state_lock);
+ 
+ 	mipi->display_id = -1;
+ 
+@@ -1223,7 +1303,17 @@ static int panel_mipi_dsi_probe(struct mipi_dsi_device *dsi)
+ 		return dev_err_probe(&dsi->dev, err,
+ 				     "Failed to attach to DSI\n");
+ 	}
++	mutex_lock(&mipi->state_lock);
+ 	mipi->transport_ready = true;
++	mutex_unlock(&mipi->state_lock);
++
++	err = panel_mipi_replay_deferred(mipi);
++	if (err) {
++		panel_mipi_cleanup(mipi);
++		mipi_dsi_detach(dsi);
++		return dev_err_probe(&dsi->dev, err,
++				     "Failed to initialise the DSI panel\n");
++	}
+ 
+ 	err = panel_mipi_register_interfaces(&dsi->dev, mipi);
+ 	if (err) {
+@@ -1268,7 +1358,9 @@ static int panel_mipi_spi_probe(struct spi_device *spi)
+ 		panel_mipi_cleanup(mipi);
+ 		return dev_err_probe(&spi->dev, err, "Failed to init SPI\n");
+ 	}
++	mutex_lock(&mipi->state_lock);
+ 	mipi->transport_ready = true;
++	mutex_unlock(&mipi->state_lock);
+ 
+ 	err = panel_mipi_register(&spi->dev, mipi);
+ 	if (err) {
+-- 
+Armbian
+
