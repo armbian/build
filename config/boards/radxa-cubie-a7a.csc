@@ -39,6 +39,8 @@ AIC8800_VERSION="5.0+git20260123.5f7be68d-11"
 enable_extension "radxa-aic8800"
 
 SRC_EXTLINUX="yes"
+# SRC_EXTLINUX uses SRC_CMDLINE, not SERIALCON; keep serial and display consoles.
+SRC_CMDLINE="console=ttyS0,115200n8 console=tty1"
 
 # Set A7A_AC101=yes to apply the AC101-codec overlay by default (AC101
 # board revisions). AC101B units must leave it unset. The overlay is only
