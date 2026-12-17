@@ -61,9 +61,26 @@ function improved_git_fetch() {
 # <what: human description of what we are asking the remote> <ls-remote args...>
 function git_ls_remote_logged() {
 	declare what="${1}" && shift
-	display_alert "Querying git remote for ${what}" "${*}" "info" # display_alert writes to stderr, so this is safe inside $(...)
-	# A remote that accepts the connection and then goes silent must not hang the build.
-	git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=15 ls-remote "$@"
+	declare err_file
+	declare -i rc wait
+	err_file="$(mktemp)"
+	# GitHub throttles anonymous git when many builds share an IP. It then asks for a
+	# login or returns HTTP 429 or 5xx. Retry these errors for about 4 minutes.
+	# Other errors return at once: the caller asks the next remote.
+	for wait in 15 30 60 120 0; do
+		display_alert "Querying git remote for ${what}" "${*}" "info" # display_alert writes to stderr, so this is safe inside $(...)
+		rc=0
+		# A remote that accepts the connection and then goes silent must not hang the build.
+		git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=15 ls-remote "$@" 2> "${err_file}" || rc=$?
+		cat "${err_file}" >&2
+		if ((rc == 0 || wait == 0)) || ! grep -qE 'could not read Username|returned error: (429|5[0-9][0-9])' "${err_file}"; then
+			break
+		fi
+		skip_ci_special="yes" display_alert "Git remote throttled, retrying in ${wait}s" "${*}" "warn"
+		sleep "${wait}"
+	done
+	rm -f "${err_file}"
+	return "${rc}"
 }
 
 # Resolve a tag to the COMMIT it points at, in a single hit per remote.
