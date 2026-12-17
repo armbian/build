@@ -39,7 +39,9 @@ function artifact_rootfs_configng_desktops_hash() {
 		#       chars). The warn surfaces git's message from the file.
 		declare git_out git_rc git_err
 		git_err="$(mktemp 2> /dev/null)" || git_err=/dev/null
-		if git_out="$(git -C "${configng_dir}" log -1 --format=%H -- tools/modules/desktops/ 2> "${git_err}")"; then
+		# safe.directory on the command line: the config dump runs without HOME, so
+		# it does not see the global list and git refuses a clone of another owner.
+		if git_out="$(git -c safe.directory="${configng_dir}" -C "${configng_dir}" log -1 --format=%H -- tools/modules/desktops/ 2> "${git_err}")"; then
 			configng_desktops_hash="${git_out}"
 		else
 			git_rc=$?
