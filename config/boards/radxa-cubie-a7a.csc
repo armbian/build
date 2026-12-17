@@ -158,13 +158,46 @@ function post_family_config__cubie_a7a_uboot_offsets() {
 				echo "write_uboot_platform: ${DEVICE} sector size ${logical_sector_size} does not match requested ${expected_sector_size}" >&2
 				return 1
 			fi
+			local payload_bytes payload_sectors
+			payload_bytes="$(stat -c '%s' "${payload}")" ||
+				{ echo "write_uboot_platform: cannot read ${payload}" >&2; return 1; }
+			payload_sectors=$(( (payload_bytes + 511) / 512 ))
+
+			if [[ "${DPKG_MAINTSCRIPT_NAME:-}" == "postinst" && "${FORCE_UBOOT_UPDATE:-no}" == "yes" && "${DEVICE}" != /dev/loop* ]]; then
+				local boot_source boot_disk parent target_start target_end sys_block part_dir part_start part_size
+				boot_source="$(findmnt -n -o SOURCE --target /boot 2>/dev/null || true)"
+				[[ -n "${boot_source}" ]] || boot_source="$(findmnt -n -o SOURCE --target / 2>/dev/null || true)"
+				boot_source="${boot_source%%\[*}"
+				boot_disk="${boot_source}"
+				while [[ -n "${boot_disk}" ]]; do
+					parent="$(lsblk -ndo pkname "${boot_disk}" 2>/dev/null | head -n1 || true)"
+					[[ -n "${parent}" ]] || break
+					boot_disk="/dev/${parent}"
+				done
+				if [[ -z "${boot_disk}" || "${boot_disk}" != "${DEVICE}" ]]; then
+					echo "write_uboot_platform: refusing to update ${DEVICE}; /boot is on ${boot_disk:-unknown}" >&2
+					return 1
+				fi
+				target_start=$(( seek * 512 ))
+				target_end=$(( target_start + payload_bytes ))
+				sys_block="/sys/class/block/${DEVICE#/dev/}"
+				if [[ -d "${sys_block}" ]]; then
+					for part_dir in "${sys_block}"/*/; do
+						[[ -r "${part_dir}start" && -r "${part_dir}size" ]] || continue
+						part_start="$(cat "${part_dir}start" 2>/dev/null || true)"
+						part_size="$(cat "${part_dir}size" 2>/dev/null || true)"
+						[[ "${part_start}" =~ ^[0-9]+$ && "${part_size}" =~ ^[0-9]+$ ]] || continue
+						if (( part_start * 512 < target_end && (part_start + part_size) * 512 > target_start )); then
+							echo "write_uboot_platform: refusing to update ${DEVICE}; U-Boot range overlaps partition ${part_dir%/}" >&2
+							return 1
+						fi
+					done
+				fi
+			fi
+
 			local backup
 			backup="$(mktemp "${SCRIPT_DIR}/u-boot-backup_cubie-a7a.XXXXXX")" ||
 				{ echo "write_uboot_platform: cannot create a backup file in ${SCRIPT_DIR}" >&2; return 1; }
-			local payload_bytes payload_sectors
-			payload_bytes="$(stat -c '%s' "${payload}")" ||
-				{ echo "write_uboot_platform: cannot read ${payload}" >&2; rm -f "${backup}"; return 1; }
-			payload_sectors=$(( (payload_bytes + 511) / 512 ))
 			dd conv=fsync status=none if="${DEVICE}" of="${backup}" bs=512 skip="${seek}" count="${payload_sectors}" ||
 				{ echo "write_uboot_platform: cannot back up the current U-Boot region of ${DEVICE}" >&2; rm -f "${backup}"; return 1; }
 			if dd conv=notrunc,fsync status=none if="${payload}" of="${DEVICE}" bs=512 seek="${seek}" &&
