@@ -4,6 +4,7 @@ Date: Sat, 15 Aug 2026 19:27:10 +0200
 Subject: Add common NanoPi 6 series board support
 
 Select the board and boot media for NanoPi R6, NanoPi M6, and NanoPC T6.
+Expose the M6 SPI flash module to Linux when present.
 
 Source commits in Armbian Build:
   f582eeee5a0928d792699fa28fcaf53862efd8ca  0002: Unified NanoPi 6 image
@@ -14,6 +15,8 @@ Source commits in Armbian Build:
   63363f1a6a3ef74a83f159c65c63783025f3bb0b  0007: T6 environment fallback
   db7d3b7be8708a113a21edfaa2e761663f1da6a2  0004–0007: NanoPC T6 integration
   b76a41f1f6bd14f6a78ee211a574bd1dd816b956  0002–0007: Move to U-Boot v2026.10
+  8c2a9402ee913d2a474626d3f73ce2102c870a90  0008: M6 SPI module detection
+  2cd9be08f99b1ad0282775a82d71bc3de9057746  0008: FDT diagnostics and build fix
 
 Original patch messages:
 
@@ -23,17 +26,22 @@ Original patch messages:
   0005: cache board model & add env_get_location support for T6
   0006: nanopi6-series: make misc_init_r() tolerant of OTP read failure
   0007: nanopi6-series: fall back to compiled env when T6 SPI flash is absent
+  0008: [PATCH] nanopi6-series: detect the M6 SPI flash module by its ID
+
+    The M6 eMMC socket holds an eMMC or an SPI flash module, on shared
+    pins. After an SD boot, probe the SPI flash. With a flash, enable it
+    in the kernel FDT, so the system can install to NVMe and boot from SPI.
 
 Co-authored-by: Igor Pecovnik <igor@armbian.com>
 Assisted-by: Claude Opus 5.5
 Signed-off-by: Igor Pecovnik <igor@armbian.com>
 ---
  arch/arm/mach-rockchip/rk3588/Kconfig                           |   6 +
- board/friendlyelec/nanopi6-series-rk3588s/Kconfig               |  12 ++
+ board/friendlyelec/nanopi6-series-rk3588s/Kconfig               |  12 +
  board/friendlyelec/nanopi6-series-rk3588s/Makefile              |   3 +
- .../nanopi6-series-rk3588s/nanopi6-series-rk3588s.c             | 256 ++++++++++++++++++++++++++++
- include/configs/nanopi6-series-rk3588s.h                        |  12 ++
- 5 files changed, 289 insertions(+)
+ .../nanopi6-series-rk3588s/nanopi6-series-rk3588s.c             | 347 ++++++++++++++++++++++++++++
+ include/configs/nanopi6-series-rk3588s.h                        |  12 +
+ 5 files changed, 380 insertions(+)
 
 diff --git a/arch/arm/mach-rockchip/rk3588/Kconfig b/arch/arm/mach-rockchip/rk3588/Kconfig
 index 841ae490e85a4c879f331bdbd8f105f739917523..0257f16d51226f84990c39b843b2bee0f12e5128 100644
@@ -88,13 +96,17 @@ index 0000000000000000000000000000000000000000..fe8145c2cc3ad0682a4866b3d99014de
 +obj-y += nanopi6-series-rk3588s.o
 diff --git a/board/friendlyelec/nanopi6-series-rk3588s/nanopi6-series-rk3588s.c b/board/friendlyelec/nanopi6-series-rk3588s/nanopi6-series-rk3588s.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..fcfc8f951ef565592fd5f19c35021fa4336b21c0
+index 0000000000000000000000000000000000000000..574e411094c73fd295363f2da80b62d0d4af9469
 --- /dev/null
 +++ b/board/friendlyelec/nanopi6-series-rk3588s/nanopi6-series-rk3588s.c
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,347 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +
 +#include <adc.h>
++#include <dm.h>
++#include <dm/device-internal.h>
++#include <dm/pinctrl.h>
++#include <dm/uclass-internal.h>
 +#include <env.h>
 +#include <env_internal.h>
 +#include <fdt_support.h>
@@ -266,6 +278,43 @@ index 0000000000000000000000000000000000000000..fcfc8f951ef565592fd5f19c35021fa4
 +{
 +}
 +
++/* M6: the eMMC socket holds an SPI flash module. Set at late init. */
++static bool m6_spi_module;
++
++/*
++ * U-Boot proper cannot read the BootROM boot source: BL31 makes the IRAM secure.
++ * Use the device path that SPL puts in /chosen/bootsource.
++ */
++static bool bootsource_is(const char *path)
++{
++	const char *src = ofnode_read_chosen_string("bootsource");
++
++	return src && !strcmp(src, path);
++}
++
++/*
++ * The M6 eMMC socket holds an eMMC or an SPI flash module, on shared pins.
++ * Probe the SPI flash ID after SD boot to detect a blank SPI module.
++ * The boot source only identifies the SD card in this case.
++ * eMMC commands can interfere with the SPI flash.
++ */
++static bool m6_spi_flash_present(void)
++{
++	ofnode node = ofnode_path("/spi@fe2b0000/flash@0");
++	struct udevice *dev;
++
++	if (!ofnode_valid(node))
++		return false;
++	if (!uclass_get_device_by_ofnode(UCLASS_SPI_FLASH, node, &dev))
++		return true;
++
++	/* No SPI flash: give the pins back to the eMMC. */
++	if (!uclass_find_device_by_ofnode(UCLASS_MMC, ofnode_path("/mmc@fe2e0000"), &dev) &&
++	    device_active(dev))
++		pinctrl_select_state(dev, "default");
++	return false;
++}
++
 +// Set some board-specific environment variables based on the detected model and boot source.
 +// Used to set kernel FDT file name, bootargs, and boot order for the board.
 +int rk_board_late_init(void)
@@ -286,6 +335,10 @@ index 0000000000000000000000000000000000000000..fcfc8f951ef565592fd5f19c35021fa4
 +	// Set the FDT file name for the board model, if not detected use R6S.
 +	fdtfile = model ? model->fdtfile : "rockchip/rk3588s-nanopi-r6s.dtb";
 +	env_set("fdtfile", fdtfile);
++
++	if (is_m6(model))
++		m6_spi_module = bootsource_is("/spi@fe2b0000/flash@0") ||
++				(bootsource_is("/mmc@fe2c0000") && m6_spi_flash_present());
 +
 +	return 0;
 +}
@@ -348,6 +401,52 @@ index 0000000000000000000000000000000000000000..fcfc8f951ef565592fd5f19c35021fa4
 +	return 0;
 +}
 +#endif /* CONFIG_MISC_INIT_R */
++
++/* M6 with an SPI flash module: give the shared pins to the SPI flash in the kernel FDT. */
++int ft_board_setup(void *blob, struct bd_info *bd)
++{
++	int sfc, flash, pins;
++	u32 phandle;
++
++	if (!m6_spi_module)
++		return 0;
++
++	pins = fdt_path_offset(blob, "/pinctrl/fspi/fspim0-pins");
++	if (pins < 0)
++		goto fail;
++	phandle = fdt_create_phandle(blob, pins);
++	if (!phandle)
++		goto fail;
++
++	sfc = fdt_path_offset(blob, "/spi@fe2b0000");
++	if (sfc < 0)
++		goto fail;
++	flash = fdt_subnode_offset(blob, sfc, "flash@0");
++	if (flash < 0)
++		flash = fdt_add_subnode(blob, sfc, "flash@0");
++	if (flash < 0)
++		goto fail;
++	fdt_setprop_string(blob, flash, "compatible", "jedec,spi-nor");
++	fdt_setprop_u32(blob, flash, "reg", 0);
++	fdt_setprop_u32(blob, flash, "spi-max-frequency", 50000000);
++	fdt_setprop_u32(blob, flash, "spi-rx-bus-width", 4);
++	fdt_setprop_u32(blob, flash, "spi-tx-bus-width", 1);
++
++	/* Adding nodes and properties moves offsets. */
++	sfc = fdt_path_offset(blob, "/spi@fe2b0000");
++	fdt_setprop_string(blob, sfc, "pinctrl-names", "default");
++	fdt_setprop_u32(blob, sfc, "pinctrl-0", phandle);
++	fdt_set_node_status(blob, sfc, FDT_STATUS_OKAY);
++	do_fixup_by_path(blob, "/mmc@fe2e0000", "status", "disabled", sizeof("disabled"), 1);
++	printf("NanoPi M6: SPI flash module, enabled in the kernel FDT\n");
++
++	return 0;
++
++fail:
++	/* Not fatal: boot without the SPI flash. */
++	printf("NanoPi M6: SPI flash module, kernel FDT fixup failed\n");
++	return 0;
++}
 diff --git a/include/configs/nanopi6-series-rk3588s.h b/include/configs/nanopi6-series-rk3588s.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..03005a14ac96f335c1980fee045443748663f4f0
