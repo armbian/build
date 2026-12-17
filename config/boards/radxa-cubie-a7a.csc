@@ -191,10 +191,15 @@ function post_family_tweaks__cubie_a7a_mesa_gpu() {
 function pre_package_uboot_image__cubie_a7a_install_uboot_payload() {
 	[[ "${BRANCH}" == "vendor" ]] || return 0
 	run_host_command_logged install -m 644 "${SUNXI_UBOOT_MONOLITHIC}" "${destination}/usr/lib/${uboot_name}/u-boot-monolithic_cubie-a7a.bin"
+	postinst_functions+=(cubie_a7a_uboot_postinst)
 }
 
-# The HYM8563 NACKs for the first seconds after power-on, so the module probe
-# fails at udev time. Retry the bind until the chip answers.
+function cubie_a7a_uboot_postinst() {
+	[[ "${uboot_write_status:-0}" == 0 ]] || exit "${uboot_write_status}"
+}
+
+# The HYM8563 NACKs for the first seconds after power-on, so the initial probe
+# fails. Retry the bind until the chip answers.
 function post_family_tweaks__cubie_a7a_rtc_bind() {
 	[[ "${BRANCH}" == "vendor" ]] || return 0
 	cat > "${SDCARD}/etc/systemd/system/hym8563-rtc-bind.service" <<- 'EOD'
@@ -204,7 +209,7 @@ function post_family_tweaks__cubie_a7a_rtc_bind() {
 		[Service]
 		Type=oneshot
 		RemainAfterExit=yes
-		ExecStart=/bin/sh -c "modprobe rtc-hym8563 2>/dev/null; for i in $(seq 1 90); do if [ -e /sys/bus/i2c/devices/14-0051/driver ]; then exit 0; fi; echo 14-0051 > /sys/bus/i2c/drivers/rtc-hym8563/bind 2>/dev/null; sleep 2; done; [ -e /sys/bus/i2c/devices/14-0051/driver ] && exit 0; exit 1"
+		ExecStart=/bin/sh -c "for i in $(seq 1 90); do if [ -e /sys/bus/i2c/devices/14-0051/driver ]; then exit 0; fi; echo 14-0051 > /sys/bus/i2c/drivers/rtc-hym8563/bind 2>/dev/null; sleep 2; done; [ -e /sys/bus/i2c/devices/14-0051/driver ] && exit 0; exit 1"
 	EOD
 	cat > "${SDCARD}/etc/systemd/system/hym8563-rtc-bind.timer" <<- 'EOD'
 		[Unit]
