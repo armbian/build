@@ -148,8 +148,10 @@ function post_family_tweaks__cubie_a7a_mesa_gpu() {
 
 	[[ "${BUILD_MINIMAL}" == "yes" ]] && return 0
 
-	mkdir -p "${SDCARD}/etc/environment.d"
+	mkdir -p "${SDCARD}/etc/environment.d" "${SDCARD}/etc/profile.d"
 	printf 'MESA_LOADER_DRIVER_OVERRIDE=zink\nGALLIUM_DRIVER=zink\nPVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1\n' > "${SDCARD}/etc/environment.d/50-powervr-zink.conf"
+	# systemd user sessions read environment.d; login shells read profile.d.
+	printf 'export MESA_LOADER_DRIVER_OVERRIDE=zink\nexport GALLIUM_DRIVER=zink\nexport PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1\n' > "${SDCARD}/etc/profile.d/50-powervr-zink.sh"
 
 	# Mesa 25+ (PowerVR Vulkan) is in the backports pocket of the supported
 	# Debian and Ubuntu releases; unstable has no backports. Armbian's sources
