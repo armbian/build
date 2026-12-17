@@ -582,6 +582,16 @@ function docker_cli_prepare_launch() {
 		"--env" "OCI_GIT_PATH=${OCI_GIT_PATH:-}"
 	)
 
+	# The git proxy also serves the github.com URLs that are written out in full.
+	# The host does this in ~/.gitconfig, which the container does not see.
+	if [[ -n "${GITPROXY_ADDRESS:-}" ]]; then
+		DOCKER_ARGS+=(
+			"--env" "GIT_CONFIG_COUNT=1"
+			"--env" "GIT_CONFIG_KEY_0=url.${GITPROXY_ADDRESS%/}/.insteadOf"
+			"--env" "GIT_CONFIG_VALUE_0=https://github.com/"
+		)
+	fi
+
 	# Pass in host DNS server so container can resolve hostnames on proxy
 	declare _dns_resolv_file="/etc/resolv.conf"
 	[[ -f "/run/systemd/resolve/resolv.conf" ]] && _dns_resolv_file="/run/systemd/resolve/resolv.conf"
