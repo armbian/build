@@ -210,7 +210,7 @@ function artifact_rootfs_cli_adapter_config_prep() {
 	# interactive_desktop_main_configuration, which fetches configng for image builds.
 	# The config dump does not need it: the inventory step fetches configng first.
 	if [[ "${BUILD_DESKTOP}" == "yes" && "${CONFIG_DEFS_ONLY}" != "yes" ]]; then
-		fetch_from_repo "https://github.com/armbian/configng" "armbian-configng" "branch:main"
+		fetch_armbian_configng
 	fi
 
 	declare -g -r ARCH="${ARCH}" # make readonly for finding who tries to change it
