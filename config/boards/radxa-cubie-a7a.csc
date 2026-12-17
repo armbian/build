@@ -93,10 +93,16 @@ function post_family_config__cubie_a7a_uboot_offsets() {
 			if [[ ! -f "${payload}" ]]; then
 				{ echo "write_uboot_platform: missing u-boot-monolithic_cubie-a7a.bin" >&2; return 1; }
 			fi
-			local logical_sector_size
-			logical_sector_size="$(blockdev --getss "${DEVICE}" 2>/dev/null || echo 512)"
-			local seek=256
-			[[ "${logical_sector_size}" -ge 4096 ]] && seek=2064
+			local logical_sector_size seek
+			logical_sector_size="$(blockdev --getss "${DEVICE}" 2>/dev/null)" || logical_sector_size=""
+			case "${logical_sector_size}" in
+				512) seek=256 ;;
+				4096) seek=2064 ;;
+				*)
+					echo "write_uboot_platform: cannot read sector size of ${DEVICE} (got '${logical_sector_size}')" >&2
+					return 1
+					;;
+			esac
 			dd conv=notrunc,fsync status=none if="${payload}" of="${DEVICE}" bs=512 seek="${seek}" ||
 				{ echo "write_uboot_platform: monolithic write at sector ${seek} failed" >&2; return 1; }
 			sync "${DEVICE}"
