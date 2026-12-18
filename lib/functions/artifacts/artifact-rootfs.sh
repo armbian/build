@@ -7,50 +7,43 @@
 # This file is a part of the Armbian Build Framework
 # https://github.com/armbian/build/
 
-# Sets CONFIGNG_DESKTOPS_HASH once per build: the latest commit touching configng's
-# desktop definitions. The image build calls it too, not only the config dump.
+# Sets CONFIGNG_DESKTOPS_HASH once per build: the configng commit of the desktop definitions.
+# Same value in the config dump (CI matrix), the rootfs artifact build and the image build.
 function artifact_rootfs_configng_desktops_hash() {
-	# Track the latest commit touching configng's desktop definitions.
 	# Any change to YAML, parser, or module code in tools/modules/desktops/
 	# invalidates the desktop rootfs cache — the package list, browser
 	# mapping, tier overrides, or branding may have changed. Scoped to
-	# desktop builds and the desktop subtree because armbian-config is
-	# only invoked at build time for desktop installs
-	# (`module_desktops install mode=build`); for CLI builds the .deb
-	# is just installed and its contents don't affect the rootfs.
+	# desktop builds because armbian-config is only invoked at build time
+	# for desktop installs (`module_desktops install mode=build`); for CLI
+	# builds the .deb is just installed and its contents don't affect the rootfs.
 	[[ -n "${CONFIGNG_DESKTOPS_HASH:-}" ]] && return 0
-	declare -g CONFIGNG_DESKTOPS_HASH="undetermined"
-	declare configng_desktops_hash="undetermined"
-	local configng_dir="${SRC}/cache/sources/armbian-configng"
-	if [[ -d "${configng_dir}/.git" ]]; then
-		# Best-effort knob for cache-invalidation, not a build blocker - if
-		# git can't read this clone (torn checkout, stale files, broken HEAD,
-		# permissions) we warn and fall through to "unknown" rather than
-		# aborting an hour-long build. create-cache.sh skips the fingerprint
-		# fold on "unknown" / "undetermined", so the image still builds, it
-		# just doesn't get the configng-aware cache bust.
-		#
-		# Two subtleties, both load-bearing under compile.sh's `set -e`:
-		#   (1) `if cmd; then` — NOT a bare `var=$(cmd)`, which under errexit
-		#       aborts the build on git failure before the fallback runs.
-		#   (2) stderr to a file, never merged into the SHA — `git log` can
-		#       exit 0 yet still print hint:/advice:/fsmonitor lines that would
-		#       pollute the cache key (create-cache.sh folds in the first 8
-		#       chars). The warn surfaces git's message from the file.
-		declare git_out git_rc git_err
-		git_err="$(mktemp 2> /dev/null)" || git_err=/dev/null
-		# safe.directory on the command line: the config dump runs without HOME, so
-		# it does not see the global list and git refuses a clone of another owner.
-		if git_out="$(git -c safe.directory="${configng_dir}" -C "${configng_dir}" log -1 --format=%H -- tools/modules/desktops/ 2> "${git_err}")"; then
-			configng_desktops_hash="${git_out}"
-		else
-			git_rc=$?
-			display_alert "configng_desktops hash: git log failed (rc=${git_rc}) in ${configng_dir}" "$(< "${git_err}" 2> /dev/null)" "warn"
-			configng_desktops_hash="unknown"
-		fi
-		[[ "${git_err}" != /dev/null ]] && rm -f "${git_err}"
+
+	# The pin (config/sources/configng.conf) is the last commit under tools/modules/desktops/: it is the hash, no clone needed.
+	if configng_ref_is_pinned; then
+		declare -g CONFIGNG_DESKTOPS_HASH="${CONFIGNG_REF#commit:}"
+		return 0
 	fi
-	CONFIGNG_DESKTOPS_HASH="${configng_desktops_hash}"
+
+	# A branch:/tag: CONFIGNG_REF (development) moves: the CI matrix would plan a version that the build jobs then don't produce.
+	if [[ "${CONFIG_DEFS_ONLY}" == "yes" ]]; then
+		exit_with_error "CONFIGNG_REF must be commit:<sha1> for the config dump (CI matrix)" "'${CONFIGNG_REF}'; unset it to use the pin in config/sources/configng.conf"
+	fi
+
+	# Development: hash what the ref points at now, like the pin: the last commit under tools/modules/desktops/.
+	fetch_armbian_configng
+	declare -g CONFIGNG_DESKTOPS_HASH="undetermined"
+	local configng_dir="${SRC}/cache/sources/armbian-configng"
+	declare git_out git_err
+	git_err="$(mktemp)"
+	# `if cmd; then`, not a bare `var=$(cmd)`: errexit. stderr to a file: never part of the hash.
+	# safe.directory on the command line: a clone owned by another user ("dubious ownership").
+	if git_out="$(git -c safe.directory="${configng_dir}" -C "${configng_dir}" log -1 --format=%H -- tools/modules/desktops/ 2> "${git_err}")" && [[ "${git_out}" =~ ^[0-9a-f]{40}$ ]]; then
+		CONFIGNG_DESKTOPS_HASH="${git_out}"
+	else
+		exit_with_error "configng desktops hash: git log failed in ${configng_dir}" "$(< "${git_err}")"
+	fi
+	rm -f "${git_err}"
+	display_alert "configng desktops hash from ${CONFIGNG_REF}, not the pin" "${CONFIGNG_DESKTOPS_HASH}" "warn"
 }
 
 function artifact_rootfs_config_dump() {
@@ -205,13 +198,6 @@ function artifact_rootfs_cli_adapter_config_prep() {
 
 	# prep_conf_main_only_rootfs_ni is prep_conf_main_only_rootfs_ni() + mark_aggregation_required_in_default_build_start()
 	prep_conf_main_only_rootfs_ni < /dev/null # no stdin for this, so it bombs if tries to be interactive.
-
-	# The rootfs version needs the configng desktops hash. This path skips
-	# interactive_desktop_main_configuration, which fetches configng for image builds.
-	# The config dump does not need it: the inventory step fetches configng first.
-	if [[ "${BUILD_DESKTOP}" == "yes" && "${CONFIG_DEFS_ONLY}" != "yes" ]]; then
-		fetch_armbian_configng
-	fi
 
 	declare -g -r ARCH="${ARCH}" # make readonly for finding who tries to change it
 	if [[ "${ARCH}" != "${__wanted_rootfs_arch}" ]]; then

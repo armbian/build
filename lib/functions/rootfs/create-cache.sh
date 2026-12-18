@@ -89,8 +89,9 @@ function calculate_rootfs_cache_id() {
 	# affect their rootfs.
 	#
 	# CONFIGNG_DESKTOPS_HASH is set by artifact_rootfs_configng_desktops_hash
-	# (artifact-rootfs.sh) from `git log -1 -- tools/modules/desktops/` in the
-	# cache/sources/armbian-configng clone. 8-char prefix keeps
+	# (artifact-rootfs.sh): the configng pin in config/sources/configng.conf
+	# (or, for a branch:/tag: CONFIGNG_REF, `git log -1 -- tools/modules/desktops/`
+	# in the cache/sources/armbian-configng clone). 8-char prefix keeps
 	# the tag readable while still giving us ~2^32 of
 	# collision resistance — same truncation style the rest of
 	# this file uses for the hash_hooks/bash_hash components.
