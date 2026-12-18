@@ -1,0 +1,394 @@
+From bb97eb3b73612e56c5ca3c1f773ca19b866ed534 Mon Sep 17 00:00:00 2001
+From: Jianfeng Liu <liujianfeng1994@gmail.com>
+Date: Fri, 11 Dec 2026 11:14:54 +0800
+Subject: [PATCH] arm: qcom: boot the Elish recovery UKI from RAM or UFS
+
+Use one EFI-first boot sequence for an image started via fastboot or loaded from a boot slot. If the EFI attempts return, start the recovery UKI from the reserved ABL ramdisk or read the booted UFS slot.
+
+Bound UFS reads and retain support for the legacy FIT payload. Let Stubble select the Linux DTB using the panel identity passed by U-Boot.
+
+Signed-off-by: Jianfeng Liu <liujianfeng1994@gmail.com>
+---
+ arch/arm/mach-snapdragon/Kconfig          |   7 +
+ arch/arm/mach-snapdragon/Makefile         |   1 +
+ arch/arm/mach-snapdragon/board.c          |   5 +
+ arch/arm/mach-snapdragon/elish.h          |   2 +
+ arch/arm/mach-snapdragon/elish_recovery.c | 237 ++++++++++++++++++++++
+ board/qualcomm/xiaomi-elish.config        |   3 +
+ board/qualcomm/xiaomi-elish.env           |  32 ++-
+ 7 files changed, 285 insertions(+), 2 deletions(-)
+ create mode 100644 arch/arm/mach-snapdragon/elish_recovery.c
+
+diff --git a/arch/arm/mach-snapdragon/Kconfig b/arch/arm/mach-snapdragon/Kconfig
+index d3de8693b5a..afc97f27e26 100644
+--- a/arch/arm/mach-snapdragon/Kconfig
++++ b/arch/arm/mach-snapdragon/Kconfig
+@@ -3,6 +3,13 @@ if ARCH_SNAPDRAGON
+ config SYS_SOC
+ 	default "snapdragon"
+ 
++config CMD_ELISH_RECOVERY
++	bool "Load Xiaomi Elish recovery from the booted Android slot"
++	depends on CMD_BOOTI && CMD_XIMG && FIT && SCSI && FASTBOOT
++	help
++	  Read a recovery FIT from the ramdisk of the booted boot_a/boot_b image.
++	  This does not depend on ABL preserving the ramdisk in memory.
++
+ config SYS_VENDOR
+ 	string "Snapdragon board vendor"
+ 	default "qualcomm"
+diff --git a/arch/arm/mach-snapdragon/Makefile b/arch/arm/mach-snapdragon/Makefile
+index a5c4e5475b2..2e45879c7e4 100644
+--- a/arch/arm/mach-snapdragon/Makefile
++++ b/arch/arm/mach-snapdragon/Makefile
+@@ -4,6 +4,7 @@
+ 
+ obj-y += board.o
+ obj-y += elish.o
++obj-$(CONFIG_CMD_ELISH_RECOVERY) += elish_recovery.o
+ obj-$(CONFIG_EFI_HAVE_CAPSULE_SUPPORT) += capsule_update.o
+ obj-$(CONFIG_OF_LIVE) += of_fixup.o
+ obj-$(CONFIG_GENERATE_SMBIOS_TABLE) += elish_smbios.o
+diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
+index 692a8832eb5..697599c6c12 100644
+--- a/arch/arm/mach-snapdragon/board.c
++++ b/arch/arm/mach-snapdragon/board.c
+@@ -265,6 +265,8 @@ int board_fdt_blob_setup(void **fdtp)
+ 	if (!fdt_node_check_compatible(*fdtp, 0, "xiaomi,elish")) {
+ 		qcom_elish_panel = qcom_elish_detect_panel(external_valid ? external_fdt : NULL);
+ 		qcom_elish_slot = qcom_elish_detect_slot(external_valid ? external_fdt : NULL);
++		if (IS_ENABLED(CONFIG_CMD_ELISH_RECOVERY) && external_valid)
++			qcom_elish_find_recovery_uki(external_fdt);
+ 	}
+ 
+ 	qcom_psci_fixup(*fdtp);
+@@ -535,6 +537,9 @@ int board_late_init(void)
+ 	phys_addr_t addr;
+ 	struct fdt_header *fdt_blob = (struct fdt_header *)gd->fdt_blob;
+ 
++	if (IS_ENABLED(CONFIG_CMD_ELISH_RECOVERY))
++		qcom_elish_reserve_recovery_uki();
++
+ 	/* We need to be fairly conservative here as we support boards with just 1G of TOTAL RAM */
+ 	status |= !lmb_alloc(SZ_128M, &addr) ?
+ 		env_set_hex("loadaddr", addr) : 1;
+diff --git a/arch/arm/mach-snapdragon/elish.h b/arch/arm/mach-snapdragon/elish.h
+index f17c8cd15d9..cfca78208e7 100644
+--- a/arch/arm/mach-snapdragon/elish.h
++++ b/arch/arm/mach-snapdragon/elish.h
+@@ -23,5 +23,7 @@ extern enum qcom_elish_panel qcom_elish_panel;
+ enum qcom_elish_panel qcom_elish_detect_panel(const void *abl_fdt);
+ const char *qcom_elish_get_model(enum qcom_elish_panel panel);
+ int qcom_elish_fixup_fdt(void *fdt, enum qcom_elish_panel panel);
++void qcom_elish_find_recovery_uki(const void *fdt);
++void qcom_elish_reserve_recovery_uki(void);
+ 
+ #endif /* __QCOM_ELISH_H__ */
+diff --git a/arch/arm/mach-snapdragon/elish_recovery.c b/arch/arm/mach-snapdragon/elish_recovery.c
+new file mode 100644
+index 00000000000..36eba2567a4
+--- /dev/null
++++ b/arch/arm/mach-snapdragon/elish_recovery.c
+@@ -0,0 +1,237 @@
++// SPDX-License-Identifier: GPL-2.0+
++
++#include <android_image.h>
++#include <asm/cache.h>
++#include <blk.h>
++#include <command.h>
++#include <dm/device.h>
++#include <env.h>
++#include <fdtdec.h>
++#include <lmb.h>
++#include <malloc.h>
++#include <mapmem.h>
++#include <part.h>
++#include <linux/libfdt.h>
++#include <linux/sizes.h>
++
++#include "elish.h"
++
++#define ELISH_BOOT_PAGE_SIZE SZ_4K
++#define ELISH_RECOVERY_READ_SIZE SZ_1M
++
++extern enum qcom_elish_slot qcom_elish_slot;
++
++/* Preserve the ABL handoff across relocation and BSS clearing. */
++static bool recovery_requested __section(".data") = false;
++static phys_addr_t recovery_start __section(".data") = 0;
++static phys_addr_t recovery_end __section(".data") = 0;
++
++static phys_addr_t recovery_address(const void *fdt, int node, const char *name)
++{
++	const fdt32_t *cells;
++	int len;
++
++	cells = fdt_getprop(fdt, node, name, &len);
++	if (!cells || (len != sizeof(*cells) && len != 2 * sizeof(*cells)))
++		return 0;
++
++	return fdtdec_get_number(cells, len / sizeof(*cells));
++}
++
++void qcom_elish_find_recovery_uki(const void *fdt)
++{
++	const char option[] = "elish.fastboot_recovery=1";
++	const char separators[] = " \t\r\n";
++	const char *args;
++	int chosen, len;
++	size_t token;
++
++	chosen = fdt_path_offset(fdt, "/chosen");
++	if (chosen < 0)
++		return;
++	args = fdt_getprop(fdt, chosen, "bootargs", &len);
++	if (!args || len <= 0 || args[len - 1])
++		return;
++
++	while (*args) {
++		args += strspn(args, separators);
++		token = strcspn(args, separators);
++		if (token == sizeof(option) - 1 && !memcmp(args, option, token)) {
++			recovery_requested = true;
++			recovery_start = recovery_address(fdt, chosen, "linux,initrd-start");
++			recovery_end = recovery_address(fdt, chosen, "linux,initrd-end");
++			return;
++		}
++		args += token;
++	}
++}
++
++void qcom_elish_reserve_recovery_uki(void)
++{
++	phys_addr_t start = recovery_start;
++	phys_size_t size, reserved;
++	const void *image;
++
++	if (!recovery_requested)
++		return;
++	if (!start || !IS_ALIGNED(start, SZ_4K) || recovery_end <= start ||
++	    recovery_end - start < SZ_4K || recovery_end - start > SZ_128M ||
++	    recovery_end > (phys_addr_t)-SZ_4K) {
++		puts("Fastboot recovery: ABL did not pass a usable ramdisk\n");
++		return;
++	}
++
++	size = recovery_end - start;
++	reserved = ALIGN(size, SZ_4K);
++	if (lmb_alloc_mem(LMB_MEM_ALLOC_ADDR, 0, &start, reserved, LMB_NOOVERWRITE)) {
++		puts("Fastboot recovery: cannot reserve the ABL ramdisk\n");
++		return;
++	}
++	image = map_sysmem(start, sizeof("MZ") - 1);
++	if (memcmp(image, "MZ", sizeof("MZ") - 1)) {
++		puts("Fastboot recovery: ABL ramdisk does not contain the recovery UKI\n");
++		unmap_sysmem(image);
++		lmb_free(start, reserved, LMB_NOOVERWRITE);
++		return;
++	}
++	unmap_sysmem(image);
++	env_set_hex("elish_recovery_uki", start);
++	env_set_hex("elish_recovery_uki_size", size);
++}
++
++static int do_elish_recovery(struct cmd_tbl *cmdtp, int flag, int argc,
++			     char *const argv[])
++{
++	struct disk_partition part, found;
++	struct blk_desc *desc = NULL, *candidate;
++	struct andr_boot_img_hdr_v0 *header;
++	struct udevice *dev;
++	const char *slot = qcom_elish_get_slot_suffix(qcom_elish_slot);
++	char name[8];
++	ulong address = env_get_hex("fastboot_addr_r", 0);
++	u64 offset, bytes;
++	lbaint_t header_blocks, start, blocks, max_blocks, done, count;
++	u32 size;
++	u8 *payload;
++	bool is_uki;
++	int ret, err;
++
++	if (!slot || !address) {
++		printf("Recovery: missing booted slot or load buffer\n");
++		return CMD_RET_FAILURE;
++	}
++	snprintf(name, sizeof(name), "boot%s", slot);
++	for (ret = blk_first_device(UCLASS_SCSI, &dev); !ret;
++	     ret = blk_next_device(&dev)) {
++		candidate = dev_get_uclass_plat(dev);
++		if (part_get_info_by_name(candidate, name, &part) < 0)
++			continue;
++		if (desc) {
++			printf("Recovery: ambiguous %s partition\n", name);
++			return CMD_RET_FAILURE;
++		}
++		desc = candidate;
++		found = part;
++	}
++	if (!desc) {
++		printf("Recovery: cannot find %s\n", name);
++		return CMD_RET_FAILURE;
++	}
++	if (desc->blksz < SZ_512 || desc->blksz > ELISH_BOOT_PAGE_SIZE ||
++	    ELISH_BOOT_PAGE_SIZE % desc->blksz ||
++	    (u64)found.size * desc->blksz < ELISH_BOOT_PAGE_SIZE) {
++		printf("Recovery: unsupported sector geometry in %s\n", name);
++		return CMD_RET_FAILURE;
++	}
++
++	header = memalign(ARCH_DMA_MINALIGN, ELISH_BOOT_PAGE_SIZE);
++	if (!header) {
++		printf("Recovery: cannot allocate Android header buffer\n");
++		return CMD_RET_FAILURE;
++	}
++	ret = CMD_RET_FAILURE;
++	header_blocks = ELISH_BOOT_PAGE_SIZE / desc->blksz;
++	if (blk_dread(desc, found.start, header_blocks, header) != header_blocks) {
++		printf("Recovery: cannot read Android header in %s\n", name);
++		goto out;
++	}
++	if (memcmp(header->magic, ANDR_BOOT_MAGIC, ANDR_BOOT_MAGIC_SIZE)) {
++		printf("Recovery: no Android boot header in %s\n", name);
++		goto out;
++	}
++	if (header->header_version || header->page_size != ELISH_BOOT_PAGE_SIZE) {
++		printf("Recovery: unsupported Android header in %s (v%u, page %u)\n",
++		       name, header->header_version, header->page_size);
++		goto out;
++	}
++	size = header->ramdisk_size;
++	if (!size) {
++		printf("Recovery: %s has no embedded ramdisk\n", name);
++		goto out;
++	}
++	offset = ELISH_BOOT_PAGE_SIZE +
++		 ALIGN((u64)header->kernel_size, ELISH_BOOT_PAGE_SIZE);
++	bytes = ALIGN((u64)size, desc->blksz);
++	if (!header->kernel_size || size < sizeof(struct fdt_header) ||
++	    bytes > SZ_128M || bytes > CONFIG_FASTBOOT_BUF_SIZE ||
++	    offset + bytes > (u64)found.size * desc->blksz) {
++		printf("Recovery: invalid ramdisk range in %s (offset %#llx, size %u)\n",
++		       name, (unsigned long long)offset, size);
++		goto out;
++	}
++	start = found.start + offset / desc->blksz;
++	blocks = bytes / desc->blksz;
++	payload = map_sysmem(address, bytes);
++	if (blk_dread(desc, start, 1, payload) != 1) {
++		printf("Recovery: cannot read ramdisk header from %s\n", name);
++		goto unmap;
++	}
++	is_uki = size >= SZ_4K && !memcmp(payload, "MZ", 2);
++	if (!is_uki) {
++		err = fdt_check_header(payload);
++		if (err || fdt_totalsize(payload) > size) {
++			printf("Recovery: invalid ramdisk header in %s at %#llx (%s)\n",
++			       name, (unsigned long long)offset,
++			       err ? fdt_strerror(err) : "size exceeds ramdisk");
++			goto unmap;
++		}
++	}
++
++	/* Keep each read below the SCSI READ(10) transfer length limit. */
++	max_blocks = ELISH_RECOVERY_READ_SIZE / desc->blksz;
++	for (done = 1; done < blocks; done += count) {
++		count = min(blocks - done, max_blocks);
++		if (blk_dread(desc, start + done, count, payload + done * desc->blksz) != count) {
++			printf("Recovery: cannot read ramdisk data from %s at LBA " LBAF "\n",
++			       name, start + done);
++			goto unmap;
++		}
++	}
++	if (!is_uki) {
++		err = fdt_check_full(payload, size);
++		if (err) {
++			printf("Recovery: malformed FIT in %s (%s)\n", name, fdt_strerror(err));
++			goto unmap;
++		}
++		if (fdt_path_offset(payload, "/images/kernel") < 0 ||
++		    fdt_path_offset(payload, "/images/ramdisk") < 0) {
++			printf("Recovery: FIT in %s lacks a kernel or ramdisk\n", name);
++			goto unmap;
++		}
++	}
++	if (env_set("elish_recovery_slot", slot) ||
++	    env_set_hex("elish_slot_uki_size", is_uki ? size : 0)) {
++		printf("Recovery: cannot set the slot image parameters\n");
++		goto unmap;
++	}
++	printf("Recovery: loaded %s (%u bytes) from %s\n", is_uki ? "UKI" : "FIT", size, name);
++	ret = CMD_RET_SUCCESS;
++unmap:
++	unmap_sysmem(payload);
++out:
++	free(header);
++	return ret;
++}
++
++U_BOOT_CMD(elish_recovery, 1, 0, do_elish_recovery,
++	   "load the booted slot's recovery ramdisk into fastboot_addr_r", "");
+diff --git a/board/qualcomm/xiaomi-elish.config b/board/qualcomm/xiaomi-elish.config
+index 30cab440700..87cb14c811a 100644
+--- a/board/qualcomm/xiaomi-elish.config
++++ b/board/qualcomm/xiaomi-elish.config
+@@ -8,6 +8,9 @@ CONFIG_RTC_EMULATION=y
+ CONFIG_EFI_SET_TIME=y
+ CONFIG_EFI_RT_VOLATILE_STORE=y
+ CONFIG_CMD_EXT4_WRITE=y
++CONFIG_CMD_XIMG=y
++CONFIG_CMD_ELISH_RECOVERY=y
++CONFIG_SYS_XIMG_LEN=0x08000000
+ CONFIG_FASTBOOT_BUF_SIZE=0x10000000
+ CONFIG_USB_GADGET_VENDOR_NUM=0x17cb
+ CONFIG_USB_GADGET_PRODUCT_NUM=0xd00d
+diff --git a/board/qualcomm/xiaomi-elish.env b/board/qualcomm/xiaomi-elish.env
+index 41ca7f59a7d..52008d3eb76 100644
+--- a/board/qualcomm/xiaomi-elish.env
++++ b/board/qualcomm/xiaomi-elish.env
+@@ -24,9 +24,36 @@ boot_usb=echo Boot: trying USB EFI; usb start; \
+ boot_efi=run boot_usb; \
+ 	echo Boot: USB attempt returned, trying EFI boot manager; \
+ 	bootefi bootmgr
+-bootcmd=run boot_efi; pause; run menucmd
++boot_recovery_fit=setenv verify yes; \
++	if imxtract ${fastboot_addr_r} kernel ${kernel_addr_r} && \
++		imxtract ${fastboot_addr_r} ramdisk ${ramdisk_addr_r}; then \
++		setenv recovery_ramdisk_size ${filesize}; \
++		if test ${fdtfile} = qcom/sm8250-xiaomi-elish-boe.dtb; then \
++			setenv recovery_fdt fdt-boe; \
++		else setenv recovery_fdt fdt-csot; fi; \
++		if imxtract ${fastboot_addr_r} ${recovery_fdt} ${fdt_addr_r}; then \
++			setenv bootargs rdinit=/init elish.recovery=1 console=tty0 slot_suffix=${elish_recovery_slot}; \
++			booti ${kernel_addr_r} ${ramdisk_addr_r}:${recovery_ramdisk_size} ${fdt_addr_r}; \
++		fi; \
++	fi
++boot_recovery_slot=if elish_recovery; then \
++	if test "${elish_slot_uki_size}" != 0; then \
++		echo Boot: starting Stubble recovery from the boot slot; \
++		setenv bootargs; \
++		bootefi ${fastboot_addr_r}:${elish_slot_uki_size} ${fdtcontroladdr}; \
++	else run boot_recovery_fit; fi; \
++	fi
++boot_recovery=echo Boot: starting built-in recovery; \
++	if test -n "${elish_recovery_uki}"; then \
++		echo Boot: starting Stubble recovery from RAM; \
++		setenv bootargs; \
++		bootefi ${elish_recovery_uki}:${elish_recovery_uki_size} ${fdtcontroladdr}; \
++	fi; \
++	run boot_recovery_slot
++boot_with_recovery=run boot_efi; run boot_recovery
++bootcmd=run boot_with_recovery; pause; run menucmd
+ menucmd=setenv bootcmd run menucmd; bootmenu -1
+-bootmenu_0=Boot (USB first)=run boot_efi; pause
++bootmenu_0=Boot (USB first)=run boot_with_recovery; pause
+ bootmenu_1=Enable serial console gadget=run serial_gadget
+ bootmenu_2=Enable USB mass storage=ums 0 scsi ${ums_devices}
+ bootmenu_3=Reset device=reset
+@@ -37,6 +64,7 @@ bootmenu_7=Dump bootargs=fdt addr ${fdt_addr_r}; fdt print /chosen bootargs; pau
+ bootmenu_8=Enable fastboot mode=run fastboot
+ bootmenu_9=Drop to shell=setenv bootretry -1
+ bootmenu_10=Power off=poweroff
++bootmenu_11=Built-in Linux recovery=run boot_recovery; pause
+ 
+ button_cmd_0_name=Power Button
+ button_cmd_0=run menucmd
