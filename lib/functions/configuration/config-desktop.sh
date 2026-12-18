@@ -57,33 +57,25 @@ function interactive_desktop_main_configuration() {
 
 	display_alert "desktop-config" "DESKTOP_ENVIRONMENT entry: ${DESKTOP_ENVIRONMENT}" "debug"
 
-	# Refresh the armbian-configng clone on EVERY desktop build,
-	# regardless of whether DESKTOP_ENVIRONMENT was pre-set. The
-	# clone feeds two downstream consumers:
+	# The clone feeds the interactive DE-selection dialog below (only
+	# when DESKTOP_ENVIRONMENT is empty) and checks that the desktop
+	# parser exists. The desktop rootfs hash does not need it: it comes
+	# from the pin (artifact_rootfs_configng_desktops_hash).
 	#
-	#   1. The interactive DE-selection dialog below — only fires
-	#      when DESKTOP_ENVIRONMENT is empty.
-	#   2. artifact_rootfs_config_dump, which reads the clone's
-	#      `git log -1 -- tools/modules/desktops/` as the
-	#      CONFIGNG_DESKTOPS_HASH input that (via create-cache.sh's
-	#      cache_type) fingerprints the rootfs tarball filename.
-	#
-	# Keeping the fetch inside the `-z DESKTOP_ENVIRONMENT` branch
-	# meant every non-interactive build (CI, items-from-inventory,
-	# scripted local) skipped it — so the hash was computed against
-	# whatever stale clone happened to be on disk and the build
-	# happily cache-hit a pre-configng-change rootfs. Hoisting the
-	# fetch up here makes the clone authoritative for every
-	# BUILD_DESKTOP=yes invocation.
-	fetch_armbian_configng
-
+	# The config dump (CI matrix, one per image) never fetches configng:
+	# it has no dialog, so it needs DESKTOP_ENVIRONMENT set.
 	local configng_dir="${SRC}/cache/sources/armbian-configng"
 	local yaml_dir="${configng_dir}/tools/modules/desktops/yaml"
 	local parser="${configng_dir}/tools/modules/desktops/scripts/parse_desktop_yaml.py"
 
-	if [[ ! -f "${parser}" ]]; then
-		exit_with_error "Desktop parser not found at ${parser}" \
-			"armbian-config clone may be incomplete"
+	if [[ "${CONFIG_DEFS_ONLY}" == "yes" ]]; then
+		[[ -z $DESKTOP_ENVIRONMENT ]] && exit_with_error "DESKTOP_ENVIRONMENT must be set for the config dump"
+	else
+		fetch_armbian_configng
+		if [[ ! -f "${parser}" ]]; then
+			exit_with_error "Desktop parser not found at ${parser}" \
+				"armbian-config clone may be incomplete"
+		fi
 	fi
 
 	# --- DE selection ---
