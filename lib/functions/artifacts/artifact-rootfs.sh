@@ -47,6 +47,8 @@ function artifact_rootfs_configng_desktops_hash() {
 }
 
 function artifact_rootfs_config_dump() {
+	# Targets that differ only in these need their own rootfs: the CI matrix merges jobs with equal inputs.
+	artifact_input_variables[SKIP_ARMBIAN_REPO]="${SKIP_ARMBIAN_REPO:-no}"
 	artifact_input_variables[ARCH]="${ARCH}"
 	artifact_input_variables[RELEASE]="${RELEASE}"
 	artifact_input_variables[SELECTED_CONFIGURATION]="${SELECTED_CONFIGURATION}" # should be represented below anyway
