@@ -17,6 +17,10 @@ PACKAGE_LIST_BOARD="i2c-tools"
 # Override family config for this board; let's avoid conditionals in family config.
 function post_family_config__tspi_use_radxa_vendor() {
 	display_alert "$BOARD" "Mainline U-Boot overrides for $BOARD - $BRANCH" "info"
+
+	# The NPU (rocket RK356x patches) is only in edge: enable its overlay there by default.
+	[[ "${BRANCH}" == edge ]] && declare -g DEFAULT_OVERLAYS="${DEFAULT_OVERLAYS:+${DEFAULT_OVERLAYS} }npu"
+
 	BOOTDELAY=1
 	BOOTSOURCE="https://github.com/u-boot/u-boot"
 	BOOTBRANCH="tag:v2025.04"
