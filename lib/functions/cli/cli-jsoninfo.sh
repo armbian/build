@@ -126,12 +126,19 @@ function cli_json_info_run() {
 		declare OUTDATED_ARTIFACTS_IMAGES_FILE="${BASE_INFO_OUTPUT_DIR}/outdated-artifacts-images.json"
 
 		# Userspace inventory: RELEASES, and DESKTOPS and their possible ARCH'es, names, and support status.
-		# The desktop half comes from configng's YAML matrix — make sure
-		# the configng cache is populated before userspace-inventory.py
-		# runs, otherwise the desktop build matrix will be empty.
+		# The desktop half comes from configng's YAML matrix; only targets with `desktops: yes`
+		# (items-from-inventory) use it. Fetch configng (at the pin) only then: once, here in the main process.
+		# Without it, the desktop half comes from an existing clone, or is empty.
 		if [[ ! -f "${ALL_USERSPACE_INVENTORY_FILE}" ]]; then
-			display_alert "Fetching armbian-configng" "for desktop inventory" "info"
-			fetch_armbian_configng
+			declare targets_file_for_desktops="${TARGETS_FILE}"
+			[[ -f "${targets_file_for_desktops}" ]] || targets_file_for_desktops="${SRC}/config/templates/${TARGETS_TEMPLATE:-"targets-default.yaml"}"
+			if grep -q -i -E "^[[:space:]]*desktops:[[:space:]]*[\"']?(yes|true|on)([\"'[:space:]#]|$)" "${targets_file_for_desktops}" 2> /dev/null; then
+				configng_ref_is_pinned || exit_with_error "CONFIGNG_REF must be commit:<sha1> for the desktop inventory (CI matrix)" "'${CONFIGNG_REF}'; unset it to use the pin in config/sources/configng.conf"
+				display_alert "Fetching armbian-configng" "for desktop inventory: ${CONFIGNG_REF}" "info"
+				fetch_armbian_configng
+			else
+				display_alert "No 'desktops: yes' in targets" "not fetching armbian-configng for the inventory" "info"
+			fi
 			display_alert "Generating userspace inventory" "all_userspace_inventory.json" "info"
 			run_host_command_logged "${PYTHON3_VARS[@]}" "${PYTHON3_INFO[BIN]}" "${INFO_TOOLS_DIR}"/userspace-inventory.py ">" "${ALL_USERSPACE_INVENTORY_FILE}"
 		fi
