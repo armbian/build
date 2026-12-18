@@ -77,6 +77,10 @@ function artifact_rootfs_prepare_version() {
 	if [[ "${BUILD_DESKTOP}" == "yes" && "${SKIP_ARMBIAN_REPO}" == "yes" ]]; then
 		exit_with_error "SKIP_ARMBIAN_REPO=yes does not work with BUILD_DESKTOP=yes" "the desktop install needs the Armbian repo; leave SKIP_ARMBIAN_REPO unset or 'no'"
 	fi
+	# ... and armbian-config from its own repo (extensions/armbian-config.sh), which has the current version.
+	if [[ "${BUILD_DESKTOP}" == "yes" && "${SKIP_ARMBIAN_CONFIG:-no}" == "yes" ]]; then
+		exit_with_error "SKIP_ARMBIAN_CONFIG=yes does not work with BUILD_DESKTOP=yes" "the desktop install needs armbian-config and its repo; leave SKIP_ARMBIAN_CONFIG unset or 'no'"
+	fi
 
 	[[ "${BUILD_DESKTOP}" == "yes" ]] && artifact_rootfs_configng_desktops_hash
 	calculate_rootfs_cache_id # sets rootfs_cache_id

@@ -70,6 +70,10 @@ If you are unsure about the documentation then invoke `$ grep -r -A5 -B5 "BUILD_
     - Values:
         - yes: Exclude the armbian repo (armbian.sources stays `.disabled`), also while the rootfs is built. Not with `BUILD_DESKTOP=yes`: the desktop install needs the repo
         - no: Include the armbian repo (default)
+- **SKIP_ARMBIAN_CONFIG** ( boolean ): Whether to leave armbian-config, and its repository (`github.armbian.com/configng`), out of the rootfs and the built image
+    - Values:
+        - yes: No armbian-config, and no armbian-config repository (the package ships it). Not with `BUILD_DESKTOP=yes`: the desktop install needs armbian-config
+        - no: Install armbian-config, with its repository (default)
 - **POWER_MANAGEMENT_FEATURES** (boolean): Controls whether system sleep functionality (suspend, hibernate, hybrid sleep) is allowed on the built image.
     - Values:
          - yes: Enable power-management sleep features (allow systemd sleep modes)
