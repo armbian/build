@@ -73,6 +73,11 @@ function artifact_rootfs_prepare_version() {
 
 	declare -g rootfs_cache_id="none_yet"
 
+	# A desktop rootfs installs armbian-config from apt.armbian.com (module_desktops install mode=build, in rootfs-create.sh).
+	if [[ "${BUILD_DESKTOP}" == "yes" && "${SKIP_ARMBIAN_REPO}" == "yes" ]]; then
+		exit_with_error "SKIP_ARMBIAN_REPO=yes does not work with BUILD_DESKTOP=yes" "the desktop install needs the Armbian repo; leave SKIP_ARMBIAN_REPO unset or 'no'"
+	fi
+
 	[[ "${BUILD_DESKTOP}" == "yes" ]] && artifact_rootfs_configng_desktops_hash
 	calculate_rootfs_cache_id # sets rootfs_cache_id
 
@@ -183,16 +188,8 @@ function artifact_rootfs_cli_adapter_config_prep() {
 	declare -g -r RELEASE="${RELEASE}" # make readonly for finding who tries to change it
 	declare -g -r NEEDS_BINFMT="yes"   # make sure binfmts are installed during prepare_host_interactive
 
-	# Don't force SKIP_ARMBIAN_REPO=yes for rootfs artifact builds anymore.
-	# The new desktop install path (module_desktops install mode=build,
-	# invoked from rootfs-create.sh) needs apt.armbian.com's
-	# <release>-utils (armbian-config itself) and <release>-desktop
-	# (firefox, chromium, gnome-branded bits) components to be reachable
-	# while the rootfs is being assembled. Default to "no" (repo ON)
-	# and let boards/userpatches opt out explicitly if they still need
-	# the repo-free rootfs behaviour for whatever reason.
-	declare -g SKIP_ARMBIAN_REPO="${SKIP_ARMBIAN_REPO:-no}"
-	declare -g -r SKIP_ARMBIAN_REPO # make it readonly to ensure sanity if hooks try to change it
+	# SKIP_ARMBIAN_REPO is not set here: the config (board, userpatches, extensions) decides, as for `build`.
+	# Unset or "no": the rootfs is built with apt.armbian.com; "yes": without it (desktops refuse that, see artifact_rootfs_prepare_version).
 
 	track_general_config_variables "in artifact_rootfs_cli_adapter_config_prep"
 

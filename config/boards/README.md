@@ -68,7 +68,7 @@ If you are unsure about the documentation then invoke `$ grep -r -A5 -B5 "BUILD_
 	- Example: `ttyS0:15000000,ttyGS1`
 - **SKIP_ARMBIAN_REPO** ( boolean ): Whether to exclude the armbian repository from the built image
     - Values:
-        - yes: Exclude the armbian repo (armbian.sources stays `.disabled`)
+        - yes: Exclude the armbian repo (armbian.sources stays `.disabled`), also while the rootfs is built. Not with `BUILD_DESKTOP=yes`: the desktop install needs the repo
         - no: Include the armbian repo (default)
 - **POWER_MANAGEMENT_FEATURES** (boolean): Controls whether system sleep functionality (suspend, hibernate, hybrid sleep) is allowed on the built image.
     - Values:
