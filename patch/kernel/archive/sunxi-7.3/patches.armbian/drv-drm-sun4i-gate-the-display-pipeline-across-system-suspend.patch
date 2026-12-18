@@ -1,0 +1,669 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Novice-PG <novice-pg@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:00:00 +0800
+Subject: drm/sun4i: gate the display pipeline across system suspend
+
+Save and restore the DE2, TCON and clock state around s2idle, keep the pipeline off while suspended and block the RCQ timer.
+---
+ drivers/clk/sunxi-ng/ccu-sun8i-de2.c   |  57 +++++
+ drivers/gpu/drm/sun4i/sun4i_drv.c      |  66 ++++-
+ drivers/gpu/drm/sun4i/sun4i_drv.h      |   1 +
+ drivers/gpu/drm/sun4i/sun4i_tcon.c     |  90 ++++++-
+ drivers/gpu/drm/sun4i/sun4i_tcon.h     |   3 +
+ drivers/gpu/drm/sun4i/sun55i_de.c      |  17 +-
+ drivers/gpu/drm/sun4i/sun55i_de.h      |   1 +
+ drivers/gpu/drm/sun4i/sun8i_mixer.c    | 119 +++++++++-
+ drivers/gpu/drm/sun4i/sun8i_mixer.h    |   4 +
+ drivers/gpu/drm/sun4i/sun8i_tcon_top.h |   2 +
+ drivers/gpu/drm/sun4i/sunxi_engine.h   |  12 +
+ 11 files changed, 361 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/clk/sunxi-ng/ccu-sun8i-de2.c b/drivers/clk/sunxi-ng/ccu-sun8i-de2.c
+index 111111111111..222222222222 100644
+--- a/drivers/clk/sunxi-ng/ccu-sun8i-de2.c
++++ b/drivers/clk/sunxi-ng/ccu-sun8i-de2.c
+@@ -315,14 +315,64 @@ static const struct regmap_config sun8i_de2_ccu_regmap_config = {
+ 	.rd_table	= &sun8i_de2_ccu_regmap_accessible_table,
+ };
+ 
++struct sunxi_de2_clk_state {
++	struct clk *bus;
++	struct clk *mod;
++	bool system_pm;
++	bool suspended;
++};
++
++static int __maybe_unused sunxi_de2_clk_suspend_late(struct device *dev)
++{
++	struct sunxi_de2_clk_state *state = dev_get_drvdata(dev);
++
++	if (!state->system_pm || state->suspended)
++		return 0;
++
++	/* Normal DRM suspend has quiesced all consumers. Keep registers retained. */
++	clk_disable_unprepare(state->mod);
++	clk_disable_unprepare(state->bus);
++	state->suspended = true;
++	return 0;
++}
++
++static int __maybe_unused sunxi_de2_clk_resume_early(struct device *dev)
++{
++	struct sunxi_de2_clk_state *state = dev_get_drvdata(dev);
++	int ret;
++
++	if (!state->suspended)
++		return 0;
++	ret = clk_prepare_enable(state->bus);
++	if (ret)
++		return ret;
++	ret = clk_prepare_enable(state->mod);
++	if (ret) {
++		clk_disable_unprepare(state->bus);
++		return ret;
++	}
++	state->suspended = false;
++	return 0;
++}
++
++static const struct dev_pm_ops sunxi_de2_clk_pm_ops = {
++	.suspend_late = pm_sleep_ptr(sunxi_de2_clk_suspend_late),
++	.resume_early = pm_sleep_ptr(sunxi_de2_clk_resume_early),
++};
++
+ static int sunxi_de2_clk_probe(struct platform_device *pdev)
+ {
+ 	struct clk *bus_clk, *mod_clk;
++	struct sunxi_de2_clk_state *state;
+ 	struct reset_control *rstc;
+ 	void __iomem *reg;
+ 	const struct sunxi_ccu_desc *ccu_desc;
+ 	int ret;
+ 
++	state = devm_kzalloc(&pdev->dev, sizeof(*state), GFP_KERNEL);
++	if (!state)
++		return -ENOMEM;
++
+ 	ccu_desc = of_device_get_match_data(&pdev->dev);
+ 	if (!ccu_desc)
+ 		return -EINVAL;
+@@ -387,6 +437,12 @@ static int sunxi_de2_clk_probe(struct platform_device *pdev)
+ 			goto err_assert_reset;
+ 	}
+ 
++	state->bus = bus_clk;
++	state->mod = mod_clk;
++	state->system_pm = of_device_is_compatible(pdev->dev.of_node,
++						 "allwinner,sun50i-h616-de33-clk");
++	platform_set_drvdata(pdev, state);
++
+ 	ret = devm_sunxi_ccu_probe(&pdev->dev, reg, ccu_desc);
+ 	if (ret)
+ 		goto err_assert_reset;
+@@ -443,6 +499,7 @@ static struct platform_driver sunxi_de2_clk_driver = {
+ 	.probe	= sunxi_de2_clk_probe,
+ 	.driver	= {
+ 		.name	= "sunxi-de2-clks",
++		.pm	= pm_sleep_ptr(&sunxi_de2_clk_pm_ops),
+ 		.of_match_table	= sunxi_de2_clk_ids,
+ 	},
+ };
+diff --git a/drivers/gpu/drm/sun4i/sun4i_drv.c b/drivers/gpu/drm/sun4i/sun4i_drv.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_drv.c
++++ b/drivers/gpu/drm/sun4i/sun4i_drv.c
+@@ -32,6 +32,7 @@
+ #include "sun4i_framebuffer.h"
+ #include "sun4i_tcon.h"
+ #include "sun8i_tcon_top.h"
++#include "sunxi_engine.h"
+ 
+ static int drm_sun4i_gem_dumb_create(struct drm_file *file_priv,
+ 				     struct drm_device *drm,
+@@ -86,6 +87,7 @@ static int sun4i_drv_bind(struct device *dev)
+ 	drm->dev_private = drv;
+ 	INIT_LIST_HEAD(&drv->frontend_list);
+ 	INIT_LIST_HEAD(&drv->engine_list);
++	INIT_LIST_HEAD(&drv->engine_pm_list);
+ 	INIT_LIST_HEAD(&drv->tcon_list);
+ 
+ 	ret = of_reserved_mem_device_init(dev);
+@@ -355,16 +357,78 @@ static int sun4i_drv_add_endpoints(struct device *dev,
+ }
+ 
+ #ifdef CONFIG_PM_SLEEP
++static int sun4i_drv_resume_resources(struct drm_device *drm)
++{
++	struct sun4i_drv *drv = drm->dev_private;
++	struct sunxi_engine_pm *pm;
++	struct sun4i_tcon *tcon;
++	int ret;
++
++	list_for_each_entry(pm, &drv->engine_pm_list, list) {
++		ret = pm->resume(pm->engine);
++		if (ret)
++			return ret;
++	}
++	list_for_each_entry(tcon, &drv->tcon_list, list) {
++		ret = sun4i_tcon_resume(tcon);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
+ static int sun4i_drv_drm_sys_suspend(struct device *dev)
+ {
+ 	struct drm_device *drm = dev_get_drvdata(dev);
++	struct sun4i_drv *drv = drm->dev_private;
++	struct sunxi_engine_pm *pm;
++	struct sun4i_tcon *tcon;
++	int ret, restore_ret;
+ 
+-	return drm_mode_config_helper_suspend(drm);
++	/*
++	 * If an earlier resume failed, keep the original pre-failure snapshot.
++	 * Taking a new one would record the already-off outputs.
++	 */
++	if (!drm->mode_config.suspend_state) {
++		ret = drm_mode_config_helper_suspend(drm);
++		if (ret)
++			return ret;
++	}
++
++	list_for_each_entry(tcon, &drv->tcon_list, list)
++		sun4i_tcon_suspend(tcon);
++	list_for_each_entry(pm, &drv->engine_pm_list, list) {
++		ret = pm->suspend(pm->engine);
++		if (ret)
++			goto err_restore;
++	}
++	return 0;
++
++err_restore:
++	restore_ret = sun4i_drv_resume_resources(drm);
++	if (!restore_ret)
++		restore_ret = drm_mode_config_helper_resume(drm);
++	if (restore_ret)
++		dev_err(dev, "Display suspend rollback failed: %d\n", restore_ret);
++	return ret;
+ }
+ 
+ static int sun4i_drv_drm_sys_resume(struct device *dev)
+ {
+ 	struct drm_device *drm = dev_get_drvdata(dev);
++	int ret;
++
++	ret = sun4i_drv_resume_resources(drm);
++	if (ret) {
++		/*
++		 * The display stays off: the clocks are not back, so the
++		 * snapshot must not be committed to hardware.  Keep it for a
++		 * later resume and do not let the next suspend replace it.
++		 */
++		dev_err(dev, "Display resume failed: %d; keeping saved state\n",
++			ret);
++		return ret;
++	}
+ 
+ 	return drm_mode_config_helper_resume(drm);
+ }
+diff --git a/drivers/gpu/drm/sun4i/sun4i_drv.h b/drivers/gpu/drm/sun4i/sun4i_drv.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_drv.h
++++ b/drivers/gpu/drm/sun4i/sun4i_drv.h
+@@ -15,6 +15,7 @@
+ 
+ struct sun4i_drv {
+ 	struct list_head	engine_list;
++	struct list_head	engine_pm_list;
+ 	struct list_head	frontend_list;
+ 	struct list_head	tcon_list;
+ };
+diff --git a/drivers/gpu/drm/sun4i/sun4i_tcon.c b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+@@ -86,6 +86,20 @@ module_param(arm_line_min, int, 0444);
+ module_param(arm_line_max, int, 0444);
+ module_param(arm_line_count, int, 0444);
+ 
++/* PM state, kept out of the exported struct sun4i_tcon. */
++struct sun4i_tcon_pm {
++	struct sun4i_tcon tcon;
++	int irq;
++	bool system_pm;
++	bool clocks_enabled;
++	bool clocks_suspended;
++};
++
++static struct sun4i_tcon_pm *sun4i_tcon_pm(struct sun4i_tcon *tcon)
++{
++	return container_of(tcon, struct sun4i_tcon_pm, tcon);
++}
++
+ static struct drm_connector *sun4i_tcon_get_connector(const struct drm_encoder *encoder)
+ {
+ 	struct drm_connector *connector;
+@@ -983,17 +997,74 @@ static irqreturn_t sun4i_tcon_handler(int irq, void *private)
+ 	return IRQ_HANDLED;
+ }
+ 
++static void sun4i_tcon_disable_clocks(void *data)
++{
++	struct sun4i_tcon *tcon = data;
++
++	if (!sun4i_tcon_pm(tcon)->clocks_enabled)
++		return;
++	if (tcon->quirks->has_channel_0)
++		clk_disable_unprepare(tcon->sclk0);
++	clk_disable_unprepare(tcon->clk);
++	sun4i_tcon_pm(tcon)->clocks_enabled = false;
++}
++
++static int sun4i_tcon_enable_clocks(struct sun4i_tcon *tcon)
++{
++	int ret;
++
++	ret = clk_prepare_enable(tcon->clk);
++	if (ret)
++		return ret;
++	if (tcon->quirks->has_channel_0) {
++		ret = clk_prepare_enable(tcon->sclk0);
++		if (ret) {
++			clk_disable_unprepare(tcon->clk);
++			return ret;
++		}
++	}
++	sun4i_tcon_pm(tcon)->clocks_enabled = true;
++	return 0;
++}
++
++void sun4i_tcon_suspend(struct sun4i_tcon *tcon)
++{
++	if (!sun4i_tcon_pm(tcon)->system_pm || sun4i_tcon_pm(tcon)->clocks_suspended)
++		return;
++
++	/* Drain handlers before either TCON or its associated mixer loses clocks. */
++	disable_irq(sun4i_tcon_pm(tcon)->irq);
++	sun4i_tcon_disable_clocks(tcon);
++	sun4i_tcon_pm(tcon)->clocks_suspended = true;
++}
++
++int sun4i_tcon_resume(struct sun4i_tcon *tcon)
++{
++	int ret;
++
++	if (!sun4i_tcon_pm(tcon)->clocks_suspended)
++		return 0;
++	ret = sun4i_tcon_enable_clocks(tcon);
++	if (ret)
++		return ret;
++	sun4i_tcon_pm(tcon)->clocks_suspended = false;
++	enable_irq(sun4i_tcon_pm(tcon)->irq);
++	return 0;
++}
++
+ static int sun4i_tcon_init_clocks(struct device *dev,
+ 				  struct sun4i_tcon *tcon)
+ {
+-	tcon->clk = devm_clk_get_enabled(dev, "ahb");
++	int ret;
++
++	tcon->clk = devm_clk_get(dev, "ahb");
+ 	if (IS_ERR(tcon->clk)) {
+ 		dev_err(dev, "Couldn't get the TCON bus clock\n");
+ 		return PTR_ERR(tcon->clk);
+ 	}
+ 
+ 	if (tcon->quirks->has_channel_0) {
+-		tcon->sclk0 = devm_clk_get_enabled(dev, "tcon-ch0");
++		tcon->sclk0 = devm_clk_get(dev, "tcon-ch0");
+ 		if (IS_ERR(tcon->sclk0)) {
+ 			dev_err(dev, "Couldn't get the TCON channel 0 clock\n");
+ 			return PTR_ERR(tcon->sclk0);
+@@ -1008,7 +1079,11 @@ static int sun4i_tcon_init_clocks(struct device *dev,
+ 		}
+ 	}
+ 
+-	return 0;
++	ret = sun4i_tcon_enable_clocks(tcon);
++	if (ret)
++		return ret;
++
++	return devm_add_action_or_reset(dev, sun4i_tcon_disable_clocks, tcon);
+ }
+ 
+ static int sun4i_tcon_init_irq(struct device *dev,
+@@ -1031,6 +1106,7 @@ static int sun4i_tcon_init_irq(struct device *dev,
+ 		return ret;
+ 	}
+ 
++	sun4i_tcon_pm(tcon)->irq = irq;
+ 	return 0;
+ }
+ 
+@@ -1322,6 +1398,7 @@ static int sun4i_tcon_bind(struct device *dev, struct device *master,
+ 	struct sunxi_engine *engine;
+ 	struct device_node *remote;
+ 	struct sun4i_tcon *tcon;
++	struct sun4i_tcon_pm *pm;
+ 	struct reset_control *edp_rstc;
+ 	bool has_lvds_rst, has_lvds_alt, can_lvds;
+ 	int ret;
+@@ -1332,9 +1409,12 @@ static int sun4i_tcon_bind(struct device *dev, struct device *master,
+ 		return -EPROBE_DEFER;
+ 	}
+ 
+-	tcon = devm_kzalloc(dev, sizeof(*tcon), GFP_KERNEL);
+-	if (!tcon)
++	pm = devm_kzalloc(dev, sizeof(*pm), GFP_KERNEL);
++	if (!pm)
+ 		return -ENOMEM;
++	pm->system_pm = of_device_is_compatible(dev->of_node, "allwinner,sun50i-h616-tcon-lcd") ||
++			of_device_is_compatible(dev->of_node, "allwinner,sun50i-h616-tcon-tv");
++	tcon = &pm->tcon;
+ 	dev_set_drvdata(dev, tcon);
+ 	tcon->drm = drm;
+ 	tcon->dev = dev;
+diff --git a/drivers/gpu/drm/sun4i/sun4i_tcon.h b/drivers/gpu/drm/sun4i/sun4i_tcon.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.h
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.h
+@@ -309,6 +309,9 @@ struct sun4i_tcon {
+ struct drm_bridge *sun4i_tcon_find_bridge(struct device_node *node);
+ struct drm_panel *sun4i_tcon_find_panel(struct device_node *node);
+ 
++void sun4i_tcon_suspend(struct sun4i_tcon *tcon);
++int sun4i_tcon_resume(struct sun4i_tcon *tcon);
++
+ void sun4i_tcon_enable_vblank(struct sun4i_tcon *tcon, bool enable);
+ void sun4i_tcon_mode_set(struct sun4i_tcon *tcon,
+ 			 const struct drm_encoder *encoder,
+diff --git a/drivers/gpu/drm/sun4i/sun55i_de.c b/drivers/gpu/drm/sun4i/sun55i_de.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun55i_de.c
++++ b/drivers/gpu/drm/sun4i/sun55i_de.c
+@@ -1009,7 +1009,7 @@ static void sun55i_de_schedule_arm(struct sun55i_de *de)
+ 	u32 target, cur_line;
+ 	u64 lines;
+ 
+-	if (!de->ns_per_line || !tcon_curline_io)
++	if (de->suspended || !de->ns_per_line || !tcon_curline_io)
+ 		return;
+ 
+ 	target = sun55i_de_arm_target(de);
+@@ -1052,9 +1052,17 @@ void sun55i_de_commit(struct sun8i_mixer *mixer)
+ 	}
+ 
+ 	/* ensure shadow + heads are visible to the DMA before it is armed */
++	if (mixer->clocks_suspended)
++		return;
++
+ 	wmb();
+ 
+ 	spin_lock_irqsave(&de->arm_lock, flags);
++	if (de->suspended) {
++		de->arm_pending = false;
++		spin_unlock_irqrestore(&de->arm_lock, flags);
++		return;
++	}
+ 	/* TEMP: a stage landing while one is still pending = no vblank in between */
+ 	if (de->arm_pending) {
+ 		de->coalesced++;
+@@ -1155,6 +1163,10 @@ static enum hrtimer_restart sun55i_de_arm_timer(struct hrtimer *t)
+ 	spin_lock_irqsave(&de->arm_lock, flags);
+ 	/* hrtimer fired: a racing commit must see this and re-schedule itself */
+ 	de->arm_sched = false;
++	if (de->suspended) {
++		spin_unlock_irqrestore(&de->arm_lock, flags);
++		return HRTIMER_NORESTART;
++	}
+ 	if (de->arm_pending) {
+ 		u32 cur = tcon_curline_io ? readl(tcon_curline_io) & 0xfff : 0;
+ 
+@@ -1206,6 +1218,9 @@ void sun55i_de_vblank_quirk(struct sun8i_mixer *mixer, unsigned int cur_line)
+ 
+ 	spin_lock_irqsave(&de->arm_lock, flags);
+ 
++	if (de->suspended)
++		goto out;
++
+ 	/* nothing staged, or a timed arm is already pending for this commit */
+ 	if (!de->arm_pending || de->arm_sched)
+ 		goto out;
+diff --git a/drivers/gpu/drm/sun4i/sun55i_de.h b/drivers/gpu/drm/sun4i/sun55i_de.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun55i_de.h
++++ b/drivers/gpu/drm/sun4i/sun55i_de.h
+@@ -130,6 +130,7 @@ struct sun55i_de {
+ 	bool				arm_pending;	/* RCQ staged, not armed */
+ 	bool				arm_sched;	/* hrtimer queued for the arm */
+ 	bool				armed_once;	/* datapath fully loaded once */
++	bool				suspended;	/* clocks gated, no arms */
+ 	/*
+ 	 * Full-reload arms left to issue after a modeset. A single full-reload
+ 	 * RCQ load does not reliably latch every block (live-verified: the
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.c b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -521,6 +521,103 @@ static void sun8i_mixer_disable_color_correction(struct sunxi_engine *engine)
+ 	regmap_write(engine->regs, SUN8I_MIXER_DCSC_EN, 0);
+ }
+ 
++/* H616/DE33 only. The DRM master has disabled planes and TCON IRQs. */
++static int sun50i_mixer_suspend(struct sunxi_engine *engine)
++{
++	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
++	int ret;
++
++	if (mixer->clocks_suspended)
++		return 0;
++
++	ret = regmap_read(mixer->top_regs, SUN8I_MIXER_GLOBAL_CTL,
++			  &mixer->saved_global_ctl);
++	if (ret)
++		return ret;
++	ret = regmap_read(mixer->top_regs, SUN50I_MIXER_GLOBAL_CLK,
++			  &mixer->saved_global_clk);
++	if (ret)
++		return ret;
++	ret = regmap_update_bits(mixer->top_regs, SUN8I_MIXER_GLOBAL_CTL,
++				 SUN8I_MIXER_GLOBAL_CTL_RT_EN, 0);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(mixer->top_regs, SUN50I_MIXER_GLOBAL_CLK, 0);
++	if (ret) {
++		regmap_write(mixer->top_regs, SUN8I_MIXER_GLOBAL_CTL,
++			     mixer->saved_global_ctl);
++		return ret;
++	}
++
++	if (mixer->cfg->uses_rcq && mixer->de) {
++		struct sun55i_de *de = mixer->de;
++		unsigned long flags;
++
++		/*
++		 * A pending RCQ arm timer can touch the mixer registers after
++		 * the clocks are gated.  Block new arms under arm_lock, then
++		 * cancel the timer outside it (the callback takes that lock).
++		 */
++		spin_lock_irqsave(&de->arm_lock, flags);
++		de->suspended = true;
++		de->arm_sched = false;
++		de->arm_pending = false;
++		spin_unlock_irqrestore(&de->arm_lock, flags);
++		hrtimer_cancel(&de->arm_timer);
++	}
++
++	/* OEM manager shutdown allows 5 ms for the disable to settle. */
++	usleep_range(5000, 6000);
++
++	/* Keep reset deasserted: configuration and plane mappings are retained. */
++	clk_disable_unprepare(mixer->mod_clk);
++	clk_disable_unprepare(mixer->bus_clk);
++	mixer->clocks_suspended = true;
++	return 0;
++}
++
++static int sun50i_mixer_resume(struct sunxi_engine *engine)
++{
++	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
++	int ret;
++
++	if (!mixer->clocks_suspended)
++		return 0;
++
++	ret = clk_prepare_enable(mixer->bus_clk);
++	if (ret)
++		return ret;
++	ret = clk_prepare_enable(mixer->mod_clk);
++	if (ret)
++		goto err_bus;
++	ret = regmap_write(mixer->top_regs, SUN50I_MIXER_GLOBAL_CLK,
++			   mixer->saved_global_clk);
++	if (ret)
++		goto err_mod;
++	ret = regmap_write(mixer->top_regs, SUN8I_MIXER_GLOBAL_CTL,
++			   mixer->saved_global_ctl);
++	if (ret)
++		goto err_mod;
++
++	if (mixer->cfg->uses_rcq && mixer->de) {
++		struct sun55i_de *de = mixer->de;
++		unsigned long flags;
++
++		spin_lock_irqsave(&de->arm_lock, flags);
++		de->suspended = false;
++		spin_unlock_irqrestore(&de->arm_lock, flags);
++	}
++
++	mixer->clocks_suspended = false;
++	return 0;
++err_mod:
++	clk_disable_unprepare(mixer->mod_clk);
++err_bus:
++	clk_disable_unprepare(mixer->bus_clk);
++	return ret;
++}
++
+ static const struct sunxi_engine_ops sun8i_engine_ops = {
+ 	.commit			= sun8i_mixer_commit,
+ 	.layers_init		= sun8i_layers_init,
+@@ -775,7 +872,9 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 		ret = PTR_ERR(mixer->bus_clk);
+ 		goto err_assert_reset;
+ 	}
+-	clk_prepare_enable(mixer->bus_clk);
++	ret = clk_prepare_enable(mixer->bus_clk);
++	if (ret)
++		goto err_assert_reset;
+ 
+ 	mixer->mod_clk = devm_clk_get(dev, "mod");
+ 	if (IS_ERR(mixer->mod_clk)) {
+@@ -795,7 +894,9 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 		clk_set_rate(mixer->mod_clk, mixer->cfg->mod_rate);
+ 	}
+ 
+-	clk_prepare_enable(mixer->mod_clk);
++	ret = clk_prepare_enable(mixer->mod_clk);
++	if (ret)
++		goto err_disable_bus_clk;
+ 
+ 	if (mixer->cfg->de_type == SUN8I_MIXER_DE33 && !mixer->cfg->uses_rcq) {
+ 		struct platform_device *pdev;
+@@ -833,6 +934,12 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 	}
+ 
+ 	list_add_tail(&mixer->engine.list, &drv->engine_list);
++	if (mixer->cfg->de_type == SUN8I_MIXER_DE33) {
++		mixer->pm.engine = &mixer->engine;
++		mixer->pm.suspend = sun50i_mixer_suspend;
++		mixer->pm.resume = sun50i_mixer_resume;
++		list_add_tail(&mixer->pm.list, &drv->engine_pm_list);
++	}
+ 
+ 	if (!mixer->hw_preconfigured) {
+ 	/* Reset registers and disable unused sub-engines */
+@@ -891,12 +998,16 @@ static void sun8i_mixer_unbind(struct device *dev, struct device *master,
+ 	struct sun8i_mixer *mixer = dev_get_drvdata(dev);
+ 
+ 	list_del(&mixer->engine.list);
++	if (mixer->cfg->de_type == SUN8I_MIXER_DE33)
++		list_del(&mixer->pm.list);
+ 
+ 	if (mixer->cfg->de_type == SUN8I_MIXER_DE33 && !mixer->cfg->uses_rcq)
+ 		put_device(mixer->planes_dev);
+ 
+-	clk_disable_unprepare(mixer->mod_clk);
+-	clk_disable_unprepare(mixer->bus_clk);
++	if (!mixer->clocks_suspended) {
++		clk_disable_unprepare(mixer->mod_clk);
++		clk_disable_unprepare(mixer->bus_clk);
++	}
+ 	reset_control_assert(mixer->reset);
+ }
+ 
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.h b/drivers/gpu/drm/sun4i/sun8i_mixer.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.h
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.h
+@@ -249,6 +249,7 @@ struct sun8i_mixer_cfg {
+ 
+ struct sun8i_mixer {
+ 	struct sunxi_engine		engine;
++	struct sunxi_engine_pm		pm;
+ 
+ 	const struct sun8i_mixer_cfg	*cfg;
+ 
+@@ -267,6 +268,9 @@ struct sun8i_mixer {
+ 	struct regmap			*detop_regs;	/* DE top mux/control 0x8000 */
+ 	struct sun55i_de		*de;		/* RCQ engine state */
+ 	u32				de_bg_color;	/* background (AARRGGBB) */
++	bool				clocks_suspended;
++	u32				saved_global_ctl;
++	u32				saved_global_clk;
+ };
+ 
+ enum {
+diff --git a/drivers/gpu/drm/sun4i/sun8i_tcon_top.h b/drivers/gpu/drm/sun4i/sun8i_tcon_top.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_tcon_top.h
++++ b/drivers/gpu/drm/sun4i/sun8i_tcon_top.h
+@@ -32,6 +32,8 @@ struct sun8i_tcon_top {
+ 	struct clk_hw_onecell_data	*clk_data;
+ 	void __iomem			*regs;
+ 	struct reset_control		*rst;
++	bool				system_pm;
++	bool				suspended;
+ 
+ 	unsigned int			tcon_map;
+ 
+diff --git a/drivers/gpu/drm/sun4i/sunxi_engine.h b/drivers/gpu/drm/sun4i/sunxi_engine.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sunxi_engine.h
++++ b/drivers/gpu/drm/sun4i/sunxi_engine.h
+@@ -148,6 +148,18 @@ struct sunxi_engine {
+ 	struct list_head		list;
+ };
+ 
++/*
++ * Engines that gate their clocks across system suspend register these with
++ * the DRM master, which suspends them after the TCONs and resumes them
++ * first: a TCON IRQ handler may touch its engine.
++ */
++struct sunxi_engine_pm {
++	struct sunxi_engine *engine;
++	int (*suspend)(struct sunxi_engine *engine);
++	int (*resume)(struct sunxi_engine *engine);
++	struct list_head list;
++};
++
+ /**
+  * sunxi_engine_commit() - commit all changes of the engine
+  * @engine:	pointer to the engine
+-- 
+Armbian
+
