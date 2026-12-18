@@ -54,7 +54,7 @@ function get_docker_info_once() {
 		DOCKER_INFO="$({ docker info 2> /dev/null && echo "DOCKER_INFO_OK"; } || true)"
 		declare -g -r DOCKER_INFO="${DOCKER_INFO}" # readonly
 
-		if docker --version | grep -q podman; then
+		if [[ "$(docker --version)" == *podman* ]]; then
 			DOCKER_IS_PODMAN="yes"
 		# when `docker` is a shim to `podman`, it will report its version as "podman version #.#.#"
 		else

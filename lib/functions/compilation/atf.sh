@@ -64,7 +64,7 @@ compile_atf() {
 		return 1
 	}
 	function ld_supports_flag() {
-		{ "$("${ATF_COMPILER}gcc" -print-prog-name=ld)" --help 2> /dev/null | grep -q -- "$1"; } && return 0
+		grep -q -- "$1" <<< "$("$("${ATF_COMPILER}gcc" -print-prog-name=ld)" --help 2> /dev/null)" && return 0
 		return 1
 	}
 	if gcc_accepts_flag --no-warn-rwx-segment; then

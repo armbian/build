@@ -25,6 +25,13 @@
 #   DESKTOP_ENVIRONMENT_CONFIG_NAME
 #   DESKTOP_APPGROUPS_SELECTED
 
+# Clones or updates armbian-configng in cache/sources.
+# CONFIGNG_REF pins it: branch:<name>, tag:<name> or commit:<sha>. Default: branch:main.
+# It pins the desktop list and the rootfs cache hash, not the armbian-config package in the image.
+function fetch_armbian_configng() {
+	fetch_from_repo "https://github.com/armbian/configng" "armbian-configng" "${CONFIGNG_REF:-"branch:main"}"
+}
+
 function interactive_desktop_main_configuration() {
 	[[ $BUILD_DESKTOP != "yes" ]] && return 0
 
@@ -48,7 +55,7 @@ function interactive_desktop_main_configuration() {
 	# happily cache-hit a pre-configng-change rootfs. Hoisting the
 	# fetch up here makes the clone authoritative for every
 	# BUILD_DESKTOP=yes invocation.
-	fetch_from_repo "https://github.com/armbian/configng" "armbian-configng" "branch:main"
+	fetch_armbian_configng
 
 	local configng_dir="${SRC}/cache/sources/armbian-configng"
 	local yaml_dir="${configng_dir}/tools/modules/desktops/yaml"
