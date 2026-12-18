@@ -25,11 +25,31 @@
 #   DESKTOP_ENVIRONMENT_CONFIG_NAME
 #   DESKTOP_APPGROUPS_SELECTED
 
-# Clones or updates armbian-configng in cache/sources.
-# CONFIGNG_REF pins it: branch:<name>, tag:<name> or commit:<sha>. Default: branch:main.
+# Sets CONFIGNG_REF, unless already set: commit:<sha1> from the pin in config/sources/configng.conf.
+# CONFIGNG_REF=branch:<name> or tag:<name> overrides the pin, for development; see configng_ref_is_pinned.
+function configng_resolve_ref() {
+	[[ -n "${CONFIGNG_REF:-}" ]] && return 0
+	# shellcheck source=config/sources/configng.conf
+	source "${SRC}/config/sources/configng.conf"
+	if [[ ! "${CONFIGNG_PIN_SHA1}" =~ ^[0-9a-f]{40}$ ]]; then
+		exit_with_error "CONFIGNG_PIN_SHA1 in config/sources/configng.conf is not a full sha1" "'${CONFIGNG_PIN_SHA1}'"
+	fi
+	declare -g CONFIGNG_REF="commit:${CONFIGNG_PIN_SHA1}"
+}
+
+# True if CONFIGNG_REF is a commit:<sha1>, the only kind that identifies the configng content without fetching it.
+function configng_ref_is_pinned() {
+	configng_resolve_ref
+	[[ "${CONFIGNG_REF}" =~ ^commit:[0-9a-f]{40}$ ]]
+}
+
+# Clones or updates armbian-configng in cache/sources, at CONFIGNG_REF (see configng_resolve_ref). Once per build.
 # It pins the desktop list and the rootfs cache hash, not the armbian-config package in the image.
 function fetch_armbian_configng() {
-	fetch_from_repo "https://github.com/armbian/configng" "armbian-configng" "${CONFIGNG_REF:-"branch:main"}"
+	[[ "${CONFIGNG_FETCHED:-no}" == "yes" ]] && return 0
+	configng_resolve_ref
+	fetch_from_repo "https://github.com/armbian/configng" "armbian-configng" "${CONFIGNG_REF}"
+	declare -g CONFIGNG_FETCHED="yes"
 }
 
 function interactive_desktop_main_configuration() {
