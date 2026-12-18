@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ricardo Pardini <ricardo@pardini.net>
+Date: Thu, 17 Dec 2026 17:25:42 +0100
+Subject: wifi: brcmfmac: skip the AWDL detach when it was never attached
+
+When the firmware request fails, brcmf_pcie_setup() releases its own
+driver, which runs brcmf_pcie_remove() -> brcmf_detach(). At that point
+brcmf_alloc() has set bus_if->drvr, but brcmf_attach() has not run, so
+brcmf_awdl_attach() has not initialized the works of the AWDL interface.
+wiphy_work_cancel() then does a list_del() on a zeroed list entry:
+
+  brcmfmac 0000:05:00.0: Direct firmware load for brcm/brcmfmac4364b3-pcie.bin failed with error -2
+  brcmfmac 0000:05:00.0: brcmf_pcie_setup: Dongle setup failed
+  ieee80211 phy0: brcmf_fw_crashed: Firmware has halted or crashed
+  list_del corruption, ffff8b7f0bd7f638->next is NULL
+  kernel BUG at lib/list_debug.c:52!
+  Workqueue: events request_firmware_work_func
+  Call Trace:
+   wiphy_work_cancel+0x3d/0xb0 [cfg80211]
+   brcmf_awdl_detach+0x33/0xe0 [brcmfmac]
+   brcmf_detach+0x3e/0x190 [brcmfmac]
+   brcmf_pcie_remove+0x92/0x1c0 [brcmfmac]
+   pci_device_remove+0x40/0xa0
+   device_release_driver_internal+0x16b/0x210
+   brcmf_fw_request_done+0x190/0x1f0 [brcmfmac]
+   request_firmware_work_func+0x59/0x100
+
+The worker dies with RTNL and the wiphy mutex held, so networking hangs
+too. Seen on a MacBookPro16,1 without the Apple firmware.
+
+Return early when the works were never initialized, as
+brcmf_bus_cancel_reset_work() does for bus_reset.
+---
+ drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.c
+index 111111111111..222222222222 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.c
+@@ -1155,6 +1155,10 @@ void brcmf_awdl_detach(struct brcmf_pub *drvr)
+ {
+ 	struct brcmf_awdl *awdl = &drvr->awdl;
+ 
++	/* brcmf_attach() did not run, eg. when the firmware is missing */
++	if (!awdl->ctrl_work.func)
++		return;
++
+ 	rtnl_lock();
+ 	wiphy_lock(drvr->wiphy);
+ 	wiphy_delayed_work_cancel(drvr->wiphy, &awdl->aftx_work);
+-- 
+Armbian
+
