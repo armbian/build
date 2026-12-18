@@ -1,6 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: danyi <308664957+mydanyi@users.noreply.github.com>
-Subject: [PATCH] wifi: ath12k: protect TX during associated range scans
+Date: Mon, 14 Dec 2026 14:57:20 +0000
+Subject: wifi: ath12k: protect TX during associated range scans
 
 Run associated range scans as one-channel batches. Existing TX is
 paused and drained before the scan starts, and the existing
@@ -9,9 +10,65 @@ communication window.
 
 The host timeout covers the wait periods, and recovery owns the pause
 state.
-
 ---
+ drivers/net/wireless/ath/ath12k/core.c | 16 ++-
+ drivers/net/wireless/ath/ath12k/core.h |  1 +
+ drivers/net/wireless/ath/ath12k/mac.c  | 71 +++++++++-
+ 3 files changed, 84 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/wireless/ath/ath12k/core.c b/drivers/net/wireless/ath/ath12k/core.c
+index 111111111111..222222222222 100644
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -1496,6 +1496,7 @@ static void ath12k_core_pre_reconfigure_recovery(struct ath12k_base *ab)
+ 	struct ath12k *ar;
+ 	struct ath12k_hw *ah;
+ 	int i, j;
++	bool scan_tx_paused;
+ 
+ 	spin_lock_bh(&ab->base_lock);
+ 	ab->stats.fw_crash_counter++;
+@@ -1512,12 +1513,25 @@ static void ath12k_core_pre_reconfigure_recovery(struct ath12k_base *ab)
+ 
+ 		wiphy_lock(ah->hw->wiphy);
+ 
++		scan_tx_paused = false;
++		for (j = 0; j < ah->num_radio; j++) {
++			ar = &ah->radio[j];
++			if (ar->scan.range_tx_paused) {
++				/* Recovery now owns the TX pause; keep the
++				 * queues stopped until the normal recovery
++				 * wake.
++				 */
++				ar->scan.range_tx_paused = false;
++				scan_tx_paused = true;
++			}
++		}
++
+ 		/* If queue 0 is stopped, it is safe to assume that all
+ 		 * other queues are stopped by driver via
+ 		 * ieee80211_stop_queues() below. This means, there is
+ 		 * no need to stop it again and hence continue
+ 		 */
+-		if (ieee80211_queue_stopped(ah->hw, 0)) {
++		if (ieee80211_queue_stopped(ah->hw, 0) && !scan_tx_paused) {
+ 			wiphy_unlock(ah->hw->wiphy);
+ 			continue;
+ 		}
+diff --git a/drivers/net/wireless/ath/ath12k/core.h b/drivers/net/wireless/ath/ath12k/core.h
+index 111111111111..222222222222 100644
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -631,6 +631,7 @@ struct ath12k {
+ 		struct wiphy_delayed_work timeout;
+ 		enum ath12k_scan_state state;
+ 		bool is_roc;
++		bool range_tx_paused;
+ 		int roc_freq;
+ 		bool roc_notify;
+ 		bool finish_queued;
 diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/ath12k/mac.c
+index 111111111111..222222222222 100644
 --- a/drivers/net/wireless/ath/ath12k/mac.c
 +++ b/drivers/net/wireless/ath/ath12k/mac.c
 @@ -7,6 +7,7 @@
@@ -22,7 +79,7 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  
  #include "mac.h"
  #include "core.h"
-@@ -5357,11 +5358,55 @@
+@@ -5386,12 +5387,56 @@ static u32 ath12k_mac_scan_range_count(const u32 *freqs, u32 n_freqs,
  	return i;
  }
  
@@ -73,12 +130,13 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  	struct ath12k_wmi_scan_req_arg *req;
  
  	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
-+
-+	ath12k_mac_scan_range_tx_resume(ar);
  
++	ath12k_mac_scan_range_tx_resume(ar);
++
  	spin_lock_bh(&ar->data_lock);
  	req = ar->scan.range_req;
-@@ -5394,6 +5439,10 @@
+ 	ar->scan.range_req = NULL;
+@@ -5423,6 +5468,10 @@ static int ath12k_mac_scan_range_start(struct ath12k *ar)
  					arg->num_chan - next,
  					ar->scan.range_split_freq);
  
@@ -89,7 +147,7 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  	part = kzalloc_flex(*part, chan_list, n);
  	if (!part)
  		return -ENOMEM;
-@@ -5405,7 +5454,17 @@
+@@ -5434,7 +5483,17 @@ static int ath12k_mac_scan_range_start(struct ath12k *ar)
  
  	ar->scan.range_next = next + n;
  
@@ -108,7 +166,7 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  	kfree(part);
  
  	return ret;
-@@ -5568,6 +5627,8 @@
+@@ -5597,6 +5656,8 @@ static void ath12k_scan_vdev_clean_work(struct wiphy *wiphy, struct wiphy_work *
  
  	lockdep_assert_wiphy(wiphy);
  
@@ -117,7 +175,7 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  	arvif = ar->scan.arvif;
  
  	/* The scan vdev has already been deleted. This can occur when a
-@@ -5994,9 +6055,13 @@
+@@ -6023,10 +6084,14 @@ static int ath12k_mac_initiate_hw_scan(struct ieee80211_hw *hw,
  	max_scan_time = arg->max_scan_time;
  	split_freq = ath12k_mac_scan_split_freq(ar);
  	if (split_freq &&
@@ -127,58 +185,13 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
 +					 split_freq) < arg->num_chan ||
 +	     arvif->is_up))
  		split_scan = true;
-+
+ 
 +	if (split_scan && arvif->is_up)
 +		max_scan_time += 2 * arg->min_rest_time * arg->num_chan;
- 
++
  	if (split_scan) {
  		spin_lock_bh(&ar->data_lock);
-diff --git a/drivers/net/wireless/ath/ath12k/core.c b/drivers/net/wireless/ath/ath12k/core.c
---- a/drivers/net/wireless/ath/ath12k/core.c
-+++ b/drivers/net/wireless/ath/ath12k/core.c
-@@ -1461,6 +1461,7 @@
- 	struct ath12k *ar;
- 	struct ath12k_hw *ah;
- 	int i, j;
-+	bool scan_tx_paused;
- 
- 	spin_lock_bh(&ab->base_lock);
- 	ab->stats.fw_crash_counter++;
-@@ -1477,12 +1478,25 @@
- 
- 		wiphy_lock(ah->hw->wiphy);
- 
-+		scan_tx_paused = false;
-+		for (j = 0; j < ah->num_radio; j++) {
-+			ar = &ah->radio[j];
-+			if (ar->scan.range_tx_paused) {
-+				/* Recovery now owns the TX pause; keep the
-+				 * queues stopped until the normal recovery
-+				 * wake.
-+				 */
-+				ar->scan.range_tx_paused = false;
-+				scan_tx_paused = true;
-+			}
-+		}
-+
- 		/* If queue 0 is stopped, it is safe to assume that all
- 		 * other queues are stopped by driver via
- 		 * ieee80211_stop_queues() below. This means, there is
- 		 * no need to stop it again and hence continue
- 		 */
--		if (ieee80211_queue_stopped(ah->hw, 0)) {
-+		if (ieee80211_queue_stopped(ah->hw, 0) && !scan_tx_paused) {
- 			wiphy_unlock(ah->hw->wiphy);
- 			continue;
- 		}
-diff --git a/drivers/net/wireless/ath/ath12k/core.h b/drivers/net/wireless/ath/ath12k/core.h
---- a/drivers/net/wireless/ath/ath12k/core.h
-+++ b/drivers/net/wireless/ath/ath12k/core.h
-@@ -640,6 +640,7 @@
- 		struct wiphy_delayed_work timeout;
- 		enum ath12k_scan_state state;
- 		bool is_roc;
-+		bool range_tx_paused;
- 		int roc_freq;
- 		bool roc_notify;
- 		bool finish_queued;
+ 		ar->scan.range_req = arg;
+-- 
+Armbian
+
