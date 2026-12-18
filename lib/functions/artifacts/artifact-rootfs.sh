@@ -206,6 +206,13 @@ function artifact_rootfs_cli_adapter_config_prep() {
 	# prep_conf_main_only_rootfs_ni is prep_conf_main_only_rootfs_ni() + mark_aggregation_required_in_default_build_start()
 	prep_conf_main_only_rootfs_ni < /dev/null # no stdin for this, so it bombs if tries to be interactive.
 
+	# The rootfs version needs the configng desktops hash. This path skips
+	# interactive_desktop_main_configuration, which fetches configng for image builds.
+	# The config dump does not need it: the inventory step fetches configng first.
+	if [[ "${BUILD_DESKTOP}" == "yes" && "${CONFIG_DEFS_ONLY}" != "yes" ]]; then
+		fetch_armbian_configng
+	fi
+
 	declare -g -r ARCH="${ARCH}" # make readonly for finding who tries to change it
 	if [[ "${ARCH}" != "${__wanted_rootfs_arch}" ]]; then
 		exit_with_error "Param 'ARCH' is set to '${ARCH}' after config, but different from wanted '${__wanted_rootfs_arch}'"
