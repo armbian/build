@@ -105,6 +105,10 @@ function calculate_rootfs_cache_id() {
 		fi
 	fi
 
+	# A rootfs built without the Armbian repo has other packages (and none of its sources): its own name.
+	# Only for SKIP_ARMBIAN_REPO=yes (never a desktop, see artifact_rootfs_prepare_version), so the default names don't change.
+	[[ "${SKIP_ARMBIAN_REPO}" == "yes" ]] && cache_type="${cache_type}-noarmbianrepo"
+
 	# allow extensions to modify cache_type, since they may have used add_packages_to_rootfs() or remove_packages()
 	cache_type="${cache_type}${EXTRA_ROOTFS_NAME:-""}"
 
