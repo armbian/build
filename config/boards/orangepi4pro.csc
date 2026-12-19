@@ -27,3 +27,27 @@ function write_uboot_platform_mtd() {
 	mtd_debug write /dev/mtd0 262144 "$(stat -c%s "$SCRIPT_DIR/boot_package.fex")" "$SCRIPT_DIR/boot_package.fex"
 	sync
 }
+
+# Board files: NVMe recovery in the initramfs, readable console font. Source: packages/bsp/orangepi4pro/
+function post_family_tweaks__orangepi4pro() {
+	display_alert "Orange Pi 4 Pro board tweaks" "${BOARD}" "info"
+	local bsp="${SRC}/packages/bsp/orangepi4pro"
+
+	# The kernel builds NVMe as a module. The initramfs needs all storage drivers.
+	if [[ -f "${SDCARD}/etc/initramfs-tools/initramfs.conf" ]]; then
+		sed -i 's/^MODULES=.*/MODULES=most/' "${SDCARD}/etc/initramfs-tools/initramfs.conf"
+	fi
+	run_host_command_logged install -D -m 0755 "${bsp}/a733-nvme-pcie-recover" "${SDCARD}/etc/initramfs-tools/scripts/local-top/a733-nvme-pcie-recover"
+
+	# Large console font: the 1080p console is readable on a TV. Value taken from the working board.
+	# Only when the release ships that font (trixie does), otherwise setupcon finds no font and configures none.
+	if [[ -f "${SDCARD}/etc/default/console-setup" ]] && compgen -G "${SDCARD}/usr/share/consolefonts/*DejaVuBold36x20.psf.gz" > /dev/null; then
+		sed -i 's/^FONTFACE=.*/FONTFACE="DejaVuBold"/; s/^FONTSIZE=.*/FONTSIZE="20x36"/' "${SDCARD}/etc/default/console-setup"
+	fi
+	return 0
+}
+
+# The family sets BOOTENV_FILE after the board file is read. Override it here.
+function post_family_config__orangepi4pro_bootenv() {
+	declare -g BOOTENV_FILE="orangepi4pro.txt"
+}
