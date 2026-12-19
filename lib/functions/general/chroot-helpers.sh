@@ -28,6 +28,20 @@ function mount_chroot() {
 	mount -t devpts chpts "${target}"/dev/pts || mount --bind /dev/pts "${target}"/dev/pts
 }
 
+# kill_chroot_processes <target>
+# A process left in the chroot keeps its mounts busy, for example the
+# gpg-agent that flatpak remote-add starts.
+function kill_chroot_processes() {
+	local target="$1" root pid
+	for root in /proc/[0-9]*/root; do
+		[[ "$(readlink "${root}" 2> /dev/null)" == "${target}" ]] || continue
+		pid="${root#/proc/}"
+		pid="${pid%/root}"
+		display_alert "Killing process left in chroot" "${pid}: $(tr '\0' ' ' < "/proc/${pid}/cmdline" 2> /dev/null)" "warn"
+		kill -KILL "${pid}" 2> /dev/null || true
+	done
+}
+
 # umount_chroot <target>
 function umount_chroot() {
 	if [[ "x${LOG_SECTION}x" == "xx" ]]; then
@@ -36,8 +50,13 @@ function umount_chroot() {
 	local target
 	target="$(realpath "$1")" # normalize, remove last slash if dir
 	display_alert "Unmounting" "$target" "info"
+	local tries=0
 	while grep -Eq "${target}\/(dev|proc|sys|tmp|var\/tmp|run\/user\/0)" /proc/mounts; do
+		if [[ $((tries++)) -ge 10 ]]; then
+			exit_with_error "Cannot unmount chroot" "${target}"
+		fi
 		display_alert "Unmounting..." "target: ${target}" "debug"
+		kill_chroot_processes "${target}"
 		umount "${target}"/dev/pts || true
 		umount --recursive "${target}"/dev || true
 		umount "${target}"/proc || true
