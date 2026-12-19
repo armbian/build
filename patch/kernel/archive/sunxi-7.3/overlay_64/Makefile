@@ -103,6 +103,7 @@ dtb-$(CONFIG_ARCH_SUNXI) += \
 	sun50i-h616-walnutpi-zerow-expansion.dtbo \
 	sun50i-h616-ws2812.dtbo \
 	sun50i-h616-light.dtbo \
+	sun50i-h616-tanix-tx6s-ac200-eth.dtbo \
 	sun55i-t527-avaota-a1-disable-lcd.dtbo \
 	sun55i-t527-npu.dtbo \
 	sun55i-a527-usb3.dtbo
