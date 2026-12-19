@@ -198,6 +198,7 @@ function git_ensure_safe_directory() {
 function fetch_from_repo() {
 	display_alert "fetch_from_repo" "$*" "git"
 	local url=$1
+	local configured_url=$1
 	local dir=$2
 	local ref=$3
 	local ref_subdir=$4
@@ -447,11 +448,11 @@ function fetch_from_repo() {
 
 	if [[ "${ref_type}" == "branch" ]]; then
 		declare cached_revision
-		cached_revision="$(_git_sources_pinned_sha1 "${url}" "${ref_name}")"
+		cached_revision="$(_git_sources_pinned_sha1 "${configured_url}" "${ref_name}")"
 		if [[ "${cached_revision}" =~ ^[0-9a-f]{40}$ ]]; then
 			fetched_revision="${cached_revision}"
 		elif [[ -n "${cached_revision}" ]]; then
-			exit_with_error "Invalid pinned SHA1 '${cached_revision}' for '${url}' '${ref_name}' in config/sources/git_sources.json"
+			exit_with_error "Invalid pinned SHA1 '${cached_revision}' for '${configured_url}' '${ref_name}' in config/sources/git_sources.json"
 		fi
 	fi
 
