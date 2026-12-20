@@ -24,12 +24,12 @@ function obtain_and_check_host_release_and_arch() {
 			;;
 	esac
 
-	# Ubuntu Jammy x86_64 or arm64 is the only fully supported host OS release
+	# Debian Trixie x86_64 or arm64 is the only fully supported host OS release
 	# Using Docker/VirtualBox is the only supported way to run the build script on other Linux distributions
 	#
 	# NO_HOST_RELEASE_CHECK overrides the check for a supported host system
 	# Disable host OS check at your own risk. Any issues reported with unsupported releases will be closed without discussion
-	if [[ -z $HOSTRELEASE || "bookworm trixie forky sid jammy kinetic lunar vanessa vera victoria virginia wilma mantic noble resolute" != *"$HOSTRELEASE"* ]]; then
+	if [[ -z $HOSTRELEASE || "trixie forky sid wilma noble resolute" != *"$HOSTRELEASE"* ]]; then
 		if [[ $NO_HOST_RELEASE_CHECK == yes ]]; then
 			display_alert "You are running on an unsupported system" "${HOSTRELEASE:-(unknown)}" "wrn"
 			display_alert "Do not report any errors, warnings or other issues encountered beyond this point" "" "wrn"
