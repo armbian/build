@@ -18,8 +18,6 @@ BOOTPATCHDIR="v2026.10-sunxi64"
 PACKAGE_LIST_BOARD="rfkill bluetooth bluez bluez-tools libgpiod-dev gpiod"
 ENABLE_EXTENSIONS="ffmpeg-v4l2-request"
 
-enable_extension "swt6621s-dkms"
-
 # KickPi ships a WiFi watchdog in their image; carry the fixed version
 # (their interface-name extraction bug caused ~94s periodic restarts).
 function post_family_tweaks_bsp__kickpi_k2b_v2_wifi_watchdog() {
@@ -37,11 +35,4 @@ function post_family_tweaks__enable_kickpi_k2b_v2_wifi_watchdog() {
 	else
 		display_alert "$BOARD" "kickpi-wifi-watchdog.service not found in image" "warn"
 	fi
-}
-
-function post_family_tweaks_bsp__kickpi_k2b_v2_wifi_modules_load() {
-	display_alert "$BOARD" "Installing SWT6621S module load order" "info"
-	install -d "${destination}/etc/modules-load.d"
-	install -m 0644 "${SRC}/packages/bsp/kickpi-k2b-v2/etc/modules-load.d/vs6621s-wifi.conf" \
-		"${destination}/etc/modules-load.d/vs6621s-wifi.conf"
 }
