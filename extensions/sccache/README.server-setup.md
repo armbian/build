@@ -159,10 +159,55 @@ eviction job — KvRocks honours TTL via RocksDB compaction).
 With `SCCACHE_GHA_ENABLED=on` sccache uses the GitHub Actions cache of
 the repository. It needs `ACTIONS_RESULTS_URL` and
 `ACTIONS_RUNTIME_TOKEN`, which GitHub gives only to actions, so a step
-of the workflow has to export them; the extension passes them on.
+of the workflow has to export them; the extension passes them on:
+
+```yaml
+- uses: actions/checkout@v7
+- uses: actions/github-script@v9
+  with:
+    script: |
+      for (const name of ['ACTIONS_RESULTS_URL', 'ACTIONS_RUNTIME_TOKEN', 'ACTIONS_CACHE_SERVICE_V2'])
+        core.exportVariable(name, process.env[name] || '');
+- run: ./compile.sh kernel BOARD=helios64 BRANCH=edge KERNEL_GIT=shallow ENABLE_EXTENSIONS=sccache
+  env:
+    SCCACHE_GHA_ENABLED: "on"
+```
+
+The `ccache` extension can use the same cache through `actions/cache`,
+which saves the whole cache directory as one entry:
+
+```yaml
+- uses: actions/checkout@v7
+- uses: actions/cache@v6
+  with:
+    path: cache/ccache
+    key: ccache-helios64-edge-${{ github.run_id }}
+    restore-keys: ccache-helios64-edge-
+- run: ./compile.sh kernel BOARD=helios64 BRANCH=edge KERNEL_GIT=shallow ENABLE_EXTENSIONS=ccache PRIVATE_CCACHE=yes
+# The build in Docker writes as root; actions/cache reads as the user of the runner.
+- run: sudo chown -R "$(id -u):$(id -g)" cache/ccache
+```
+
+A package that Armbian has already published is downloaded, not
+compiled; `ARTIFACT_IGNORE_CACHE=yes` builds it anyway.
+
+**For a kernel take ccache.** One run of each on `ubuntu-latest` (4
+cores), helios64 edge 7.3, 14.6k compiles; the speed of the runners
+varies, so compare within a row:
+
+| | empty cache | full cache |
+|---|---|---|
+| sccache | 4674 s | 2440 s, 87 % hits |
+| ccache with `actions/cache` | 7714 s | 533 s, 99 % hits |
+
+sccache makes a cache entry of every object, and GitHub takes 200 new
+entries a minute per repository: 1832 of the 14633 objects were not
+stored in the first build. U-Boot gains nothing from sccache there, 51 s
+and 48 s; with ccache it took 54 s and 11 s.
 
 Mind GitHub's 10 GiB free per-repo cap and the metered billing for
-overage after late 2025.
+overage after late 2025. The ccache directory of this kernel takes
+2.2 GB in every run that saves it.
 
 ## Local disk in front of a server
 
