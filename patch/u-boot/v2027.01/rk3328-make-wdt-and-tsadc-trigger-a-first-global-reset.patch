@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Slothouber <chris@praqsys.net>
+Date: Wed, 9 Dec 2026 02:47:25 -0800
+Subject: [PATCH] rockchip: rk3328: Make WDT and TSADC trigger a first global
+ reset
+
+On RK3328 the watchdog and the TSADC trigger a second global reset by
+default (CRU_GLB_CNT_TH bits 15 and 14 clear). According to the RK3328
+TRM, that reset covers all logic except the GRF and the GPIOs, so pin
+muxing, the SD card's power switch and the I/O voltage settings keep the
+state the OS gave them. On a Libre Computer ROC-RK3328-CC booting from
+SD, the board then never came back after a watchdog reset: no TPL
+output, the board dark until power cycled. That defeats the watchdog.
+
+Set both bits in arch_cpu_init() so that the watchdog and the TSADC
+trigger a first global reset, which resets all logic. PX30 does the same
+in arch_cpu_init() since commit 4b564460023a ("rockchip: px30: make
+watchdog and tsadc trigger a first global reset"), and RK3399 sets the
+equivalent bit in U-Boot and TF-A.
+
+Tested on a ROC-RK3328-CC (2 GiB) booting from SD, with this change on
+v2026.01 (rk3328.c is identical in master):
+- at the U-Boot prompt after a cold boot, CRU_GLB_CNT_TH reads
+  0x3a98c064 (reset value 0x3a980064);
+- with the Linux watchdog feeder stopped, the board reset and booted on
+  its own 3 times out of 3; after a kernel panic with panic=0, 2 out of
+  2; CRU_GLB_RST_ST read 0x4 after each;
+- normal reboots are unchanged (CRU_GLB_RST_ST 0x1).
+Before the change the board stayed dark after each of the three
+watchdog resets we saw.
+
+Signed-off-by: Chris Slothouber <chris@praqsys.net>
+---
+ arch/arm/mach-rockchip/rk3328/rk3328.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/arch/arm/mach-rockchip/rk3328/rk3328.c b/arch/arm/mach-rockchip/rk3328/rk3328.c
+index 12ad17d9e8b..af574aa762a 100644
+--- a/arch/arm/mach-rockchip/rk3328/rk3328.c
++++ b/arch/arm/mach-rockchip/rk3328/rk3328.c
+@@ -5,10 +5,13 @@
+ 
+ #include <init.h>
+ #include <asm/arch-rockchip/bootrom.h>
++#include <asm/arch-rockchip/cru_rk3328.h>
+ #include <asm/arch-rockchip/hardware.h>
+ #include <asm/arch-rockchip/grf_rk3328.h>
+ #include <asm/arch-rockchip/uart.h>
+ #include <asm/armv8/mmu.h>
++#include <asm/io.h>
++#include <linux/bitops.h>
+ 
+ #define CRU_BASE		0xFF440000
+ #define GRF_BASE		0xFF100000
+@@ -63,10 +66,21 @@ struct mm_region *mem_map = rk3328_mem_map;
+ int arch_cpu_init(void)
+ {
+ #ifdef CONFIG_XPL_BUILD
++	struct rk3328_cru *cru = (struct rk3328_cru *)CRU_BASE;
+ 	u32 reg;
+ 
+ 	/* We do some SoC one time setting here. */
+ 
++	/*
++	 * Make the watchdog and TSADC trigger a first global reset
++	 * (CRU_GLB_CNT_TH wdt_glb_srst_ctrl, tsadc_glb_srst_ctrl). The default,
++	 * a second global reset, leaves the GRF and the GPIOs as they were, so
++	 * e.g. the SD card's power switch and I/O settings keep the state the
++	 * OS gave them and the BootROM may fail to load from the card: the board
++	 * hangs instead of rebooting. PX30 and RK3399 do the same.
++	 */
++	setbits_le32(&cru->glb_cnt_th, BIT(15) | BIT(14));
++
+ 	/* Disable the ddr secure region setting to make it non-secure */
+ 	rk_setreg(FW_DDR_CON_REG, 0x200);
+ 
