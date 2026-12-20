@@ -43,6 +43,7 @@ case $BRANCH in
 		declare -g KERNEL_MAJOR_MINOR="7.4"
 		declare -g LINUXFAMILY=rockchip64
 		declare -g LINUXCONFIG='linux-rockchip64-'$BRANCH
+		enable_extension "kernel-rust"
 		;;
 esac
 
