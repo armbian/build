@@ -4,7 +4,7 @@
 function post_armbian_repo_customize_image__install_armbian_agent_skills() {
 	[[ "${PACKAGE_LIST_RM}" == *armbian-agent-skills* ]] && return 0
 	declare candidate
-	candidate=$(chroot "${SDCARD}" apt-cache policy armbian-agent-skills 2> /dev/null | sed -n 's/^ *Candidate: //p')
+	candidate=$(LC_ALL=C chroot "${SDCARD}" apt-cache policy armbian-agent-skills 2> /dev/null | sed -n 's/^ *Candidate: //p')
 	if [[ -z "${candidate}" || "${candidate}" == "(none)" ]]; then
 		display_alert "armbian-agent-skills" "not in the repository for ${RELEASE}/${ARCH}" "info"
 		return 0
