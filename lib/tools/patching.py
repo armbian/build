@@ -141,11 +141,19 @@ for b4_config in pconfig.b4_am_configs:
 	import common.b4_caller as b4_caller  # imported here: only this step needs 'b4'
 
 	log.info(f"b4-am '{b4_config.prefix}': getting '{b4_config.lore}'...")
-	for b4_patch in b4_caller.get_patches_via_b4(b4_config.lore):
-		b4_patch_file = os.path.join(pconfig.config_dir, f"{b4_config.prefix}-{b4_patch['name']}.patch")
-		with open(b4_patch_file, 'wb') as f:
-			f.write(b4_patch["body"])
-		log.info(f"b4-am '{b4_config.prefix}': wrote '{b4_patch_file}'")
+	b4_patch_files: list[str] = []
+	try:
+		for b4_patch in b4_caller.get_patches_via_b4(b4_config.lore):
+			b4_patch_files.append(os.path.join(pconfig.config_dir, f"{b4_config.prefix}-{b4_patch['name']}.patch"))
+			with open(b4_patch_files[-1], 'wb') as f:
+				f.write(b4_patch["body"])
+			log.info(f"b4-am '{b4_config.prefix}': wrote '{b4_patch_files[-1]}'")
+	except BaseException:
+		# An incomplete set of files must not look like a complete series at the next run.
+		for b4_patch_file in b4_patch_files:
+			if os.path.exists(b4_patch_file):
+				os.remove(b4_patch_file)
+		raise
 
 PATCH_FILES_FIRST: list[patching_utils.PatchFileInDir] = []
 EXTRA_PATCH_FILES_FIRST: list[str] = armbian_utils.parse_env_for_tokens("EXTRA_PATCH_FILES_FIRST")
