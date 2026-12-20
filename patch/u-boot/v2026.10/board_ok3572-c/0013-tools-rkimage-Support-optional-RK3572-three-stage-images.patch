@@ -1,0 +1,404 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cunhao Lu <1579567540@qq.com>
+Date: Mon, 19 Oct 2026 13:33:50 +0800
+Subject: [PATCH] tools: rkimage: Support optional RK3572 three-stage images
+
+RK3572 needs RBOOT v1.00 before DDR v1.07 and SPL on SD and eMMC.
+Keep the one- and two-file formats for existing images.
+
+The SRAM addresses and 4 KiB alignment follow RKBOOT/RK3572MINIALL.ini
+in rockchip-linux/rkbin. U-Boot SPL runs at 0x40000000, unlike the
+vendor SPL.
+
+Signed-off-by: Cunhao Lu <1579567540@qq.com>
+
+diff --git a/tools/rkcommon.c b/tools/rkcommon.c
+index 0d3d76a5eef..eebc29cb808 100644
+--- a/tools/rkcommon.c
++++ b/tools/rkcommon.c
+@@ -4,6 +4,7 @@
+  * Written by Simon Glass <sjg@chromium.org>
+  *
+  * (C) 2017 Theobroma Systems Design und Consulting GmbH
++ * Copyright (c) 2026 Cunhao Lu <1579567540@qq.com>
+  *
+  * Helper functions for Rockchip images
+  */
+@@ -20,6 +21,16 @@ enum {
+ 	RK_MAGIC_V2		= 0x534E4B52,
+ };
+ 
++/* Three-stage RK3572 images use byte addresses and 4 KiB alignment. */
++enum {
++	RK3572_RBOOT_ALIGN	= 4096,
++	RK3572_RBOOT_LOAD_ADDR	= 0x3ffc0000,
++	RK3572_DDR_LOAD_ADDR	= 0x3ff81000,
++	RK3572_SPL_LOAD_ADDR	= 0x40000000,
++	RK3572_RBOOT_MAX_SIZE	= 0x40000,
++	RK3572_DDR_MAX_SIZE	= RK3572_RBOOT_LOAD_ADDR - RK3572_DDR_LOAD_ADDR,
++};
++
+ enum {
+ 	RK_HEADER_V1	= 1,
+ 	RK_HEADER_V2	= 2,
+@@ -32,14 +43,14 @@ enum hash_type {
+ };
+ 
+ /**
+- * struct image_entry
+- *
+- * @size_and_off:	[31:16]image size;[15:0]image offset
+- * @address:	default as 0xFFFFFFFF
+- * @flag:	no use
+- * @counter:	no use
+- * @hash:	hash of image
++ * struct image_entry - payload descriptor in a v2 image header
+  *
++ * @size_and_off:	Size in bits [31:16], offset in bits [15:0], in 512-byte blocks
++ * @address:	Load address, or 0xffffffff if no address is specified
++ * @flag:	Unused, set to zero
++ * @counter:	One-based image index
++ * @reserved:	Unused, set to zero
++ * @hash:	Hash of the padded payload
+  */
+ struct image_entry {
+ 	uint32_t size_and_off;
+@@ -161,6 +172,8 @@ static struct spl_info spl_infos[] = {
+ /**
+  * struct spl_params - spl params parsed in check_params()
+  *
++ * @rboot_file:		RBOOT firmware path, or NULL for one- and two-file images
++ * @rboot_size:		RBOOT firmware size in bytes, including alignment padding
+  * @init_file:		Init data file path
+  * @init_size:		Aligned size of init data in bytes
+  * @boot_file:		Boot data file path
+@@ -168,6 +181,8 @@ static struct spl_info spl_infos[] = {
+  */
+ 
+ struct spl_params {
++	char *rboot_file;
++	uint32_t rboot_size;
+ 	char *init_file;
+ 	uint32_t init_size;
+ 	char *boot_file;
+@@ -195,24 +210,59 @@ static struct spl_info *rkcommon_get_spl_info(char *imagename)
+ 	return NULL;
+ }
+ 
++static int rkcommon_get_alignment(void)
++{
++	return spl_params.rboot_file ? RK3572_RBOOT_ALIGN : RK_SIZE_ALIGN;
++}
++
++/**
++ * rkcommon_get_aligned_size() - get the padded size of a payload
++ * @params: Image parameters used for error reporting
++ * @fname: Payload file path
++ *
++ * Three-stage RK3572 images require nonempty regular files whose sizes fit
++ * the 16-bit block count before conversion to int and alignment.
++ *
++ * Return: Padded size in bytes, or -1 if the file size cannot be determined
++ * or is invalid.
++ */
+ static int rkcommon_get_aligned_size(struct image_tool_params *params,
+ 				     const char *fname)
+ {
++	struct stat sbuf;
+ 	int size;
+ 
+-	size = imagetool_get_filesize(params, fname);
+-	if (size < 0)
+-		return -1;
++	if (spl_params.rboot_file) {
++		if (stat(fname, &sbuf) < 0) {
++			fprintf(stderr, "%s: Can't stat %s: %s\n",
++				params->cmdname, fname, strerror(errno));
++			return -1;
++		}
++		if (!S_ISREG(sbuf.st_mode) || sbuf.st_size <= 0 ||
++		    sbuf.st_size > UINT16_MAX * RK_BLK_SIZE) {
++			fprintf(stderr, "Error: invalid RK3572 image size: %s\n", fname);
++			return -1;
++		}
++		size = sbuf.st_size;
++	} else {
++		size = imagetool_get_filesize(params, fname);
++		if (size < 0)
++			return -1;
++	}
+ 
+ 	/*
+ 	 * Pad to a 2KB alignment, as required for init/boot size by the ROM
+ 	 * (see https://patch.msgid.link/CANbgqAQPw5Dxp7Qm_aZoL1nggg9Mm1SQoKvx=V5a8p-9+DTDNw@mail.gmail.com/)
++	 *
++	 * Three-stage RK3572 images require 4 KiB alignment for each payload.
+ 	 */
+-	return ROUND(size, RK_SIZE_ALIGN);
++	return ROUND(size, rkcommon_get_alignment());
+ }
+ 
+ int rkcommon_check_params(struct image_tool_params *params)
+ {
++	struct spl_info *info;
++	char *sep;
+ 	int i, size;
+ 
+ 	/*
+@@ -222,10 +272,27 @@ int rkcommon_check_params(struct image_tool_params *params)
+ 	if (params->lflag || params->iflag)
+ 		return EXIT_SUCCESS;
+ 
+-	if (!rkcommon_get_spl_info(params->imagename))
++	info = rkcommon_get_spl_info(params->imagename);
++	if (!info)
+ 		goto err_spl_info;
+ 
++	memset(&spl_params, 0, sizeof(spl_params));
+ 	spl_params.init_file = params->datafile;
++	sep = strchr(params->datafile, ':');
++	if (!strcmp(info->imagename, "rk3572") && sep &&
++	    strchr(sep + 1, ':')) {
++		if (params->skipcpy) {
++			fprintf(stderr, "Error: RK3572 three-stage images require payloads\n");
++			return EXIT_FAILURE;
++		}
++		if (params->type != IH_TYPE_RKSD) {
++			fprintf(stderr, "Error: RK3572 requires rksd image type\n");
++			return EXIT_FAILURE;
++		}
++		spl_params.rboot_file = params->datafile;
++		*sep = '\0';
++		spl_params.init_file = sep + 1;
++	}
+ 
+ 	spl_params.boot_file = strchr(spl_params.init_file, ':');
+ 	if (spl_params.boot_file) {
+@@ -233,12 +300,27 @@ int rkcommon_check_params(struct image_tool_params *params)
+ 		spl_params.boot_file += 1;
+ 	}
+ 
++	if (spl_params.rboot_file) {
++		if (!*spl_params.rboot_file || !*spl_params.init_file ||
++		    !spl_params.boot_file || !*spl_params.boot_file ||
++		    strchr(spl_params.boot_file, ':'))
++			goto err_rk3572_files;
++		size = rkcommon_get_aligned_size(params, spl_params.rboot_file);
++		if (size < 0)
++			return EXIT_FAILURE;
++		if (size > RK3572_RBOOT_MAX_SIZE) {
++			fprintf(stderr, "Error: RK3572 RBOOT image is too large\n");
++			return EXIT_FAILURE;
++		}
++		spl_params.rboot_size = size;
++	}
++
+ 	size = rkcommon_get_aligned_size(params, spl_params.init_file);
+ 	if (size < 0)
+ 		return EXIT_FAILURE;
+ 	spl_params.init_size = size;
+ 
+-	/* Boot file is optional, and only for back-to-bootrom functionality. */
++	/* Three-stage RK3572 images require SPL after RBOOT and DDR firmware. */
+ 	if (spl_params.boot_file) {
+ 		size = rkcommon_get_aligned_size(params, spl_params.boot_file);
+ 		if (size < 0)
+@@ -246,6 +328,11 @@ int rkcommon_check_params(struct image_tool_params *params)
+ 		spl_params.boot_size = size;
+ 	}
+ 
++	if (spl_params.rboot_file && spl_params.init_size > RK3572_DDR_MAX_SIZE) {
++		fprintf(stderr, "Error: RK3572 DDR image is too large\n");
++		return EXIT_FAILURE;
++	}
++
+ 	if (spl_params.init_size > rkcommon_get_spl_size(params)) {
+ 		fprintf(stderr,
+ 			"Error: SPL image is too large (size %#x than %#x)\n",
+@@ -253,8 +340,19 @@ int rkcommon_check_params(struct image_tool_params *params)
+ 		return EXIT_FAILURE;
+ 	}
+ 
++	if (spl_params.rboot_file &&
++	    (RK3572_RBOOT_ALIGN + spl_params.rboot_size +
++	     spl_params.init_size + spl_params.boot_size) / RK_BLK_SIZE > UINT16_MAX) {
++		fprintf(stderr, "Error: RK3572 image exceeds IDB size fields\n");
++		return EXIT_FAILURE;
++	}
++
+ 	return EXIT_SUCCESS;
+ 
++err_rk3572_files:
++	fprintf(stderr, "Error: RK3572 requires -d rboot:ddr:spl\n");
++	return EXIT_FAILURE;
++
+ err_spl_info:
+ 	fprintf(stderr, "ERROR: imagename (%s) is not supported!\n",
+ 		params->imagename ? params->imagename : "NULL");
+@@ -341,29 +439,45 @@ static void rkcommon_set_header0(void *buf, struct image_tool_params *params)
+ 	rc4_encode(buf, RK_BLK_SIZE, rc4_key);
+ }
+ 
++/* Fill v2 descriptors and hash the aligned payloads and header. */
+ static void rkcommon_set_header0_v2(void *buf, struct image_tool_params *params)
+ {
++	static const uint32_t rk3572_load_addrs[] = {
++		RK3572_RBOOT_LOAD_ADDR,
++		RK3572_DDR_LOAD_ADDR,
++		RK3572_SPL_LOAD_ADDR,
++	};
+ 	struct header0_info_v2 *hdr = buf;
+ 	uint32_t sector_offset, image_sector_count;
+-	uint32_t image_size_array[2];
++	uint32_t image_size_array[3];
++	int image_count = spl_params.rboot_file ? 3 : 2;
+ 	uint8_t *image_ptr = NULL;
+ 	int i;
+ 
+ 	printf("Image Type:   Rockchip %s boot image\n",
+ 		rkcommon_get_spl_hdr(params));
+-	memset(buf, '\0', RK_INIT_OFFSET * RK_BLK_SIZE);
++	memset(buf, '\0', rkcommon_get_alignment());
+ 	hdr->magic   = cpu_to_le32(RK_MAGIC_V2);
+-	hdr->size_and_nimage = cpu_to_le32((2 << 16) + 384);
++	hdr->size_and_nimage = cpu_to_le32((image_count << 16) +
++					offsetof(struct header0_info_v2, hash) /
++					sizeof(uint32_t));
+ 	hdr->boot_flag = cpu_to_le32(HASH_SHA256);
+-	sector_offset = 4;
+-	image_size_array[0] = spl_params.init_size;
+-	image_size_array[1] = spl_params.boot_size;
++	sector_offset = rkcommon_get_alignment() / RK_BLK_SIZE;
++	if (spl_params.rboot_file) {
++		image_size_array[0] = spl_params.rboot_size;
++		image_size_array[1] = spl_params.init_size;
++		image_size_array[2] = spl_params.boot_size;
++	} else {
++		image_size_array[0] = spl_params.init_size;
++		image_size_array[1] = spl_params.boot_size;
++	}
+ 
+-	for (i = 0; i < 2; i++) {
++	for (i = 0; i < image_count; i++) {
+ 		image_sector_count = image_size_array[i] / RK_BLK_SIZE;
+ 		hdr->images[i].size_and_off = cpu_to_le32((image_sector_count
+ 							<< 16) + sector_offset);
+-		hdr->images[i].address = 0xFFFFFFFF;
++		hdr->images[i].address = cpu_to_le32(spl_params.rboot_file ?
++						   rk3572_load_addrs[i] : 0xffffffff);
+ 		hdr->images[i].counter = cpu_to_le32(i + 1);
+ 		image_ptr = buf + sector_offset * RK_BLK_SIZE;
+ 		do_sha256_hash(image_ptr, image_size_array[i],
+@@ -507,7 +621,7 @@ void rkcommon_print_header(const void *buf, struct image_tool_params *params)
+ 	struct header0_info_v2 header0_v2;
+ 	struct spl_info *spl_info;
+ 	uint8_t image_type;
+-	int ret, boot_size, init_size;
++	int ret, boot_size, init_size, init_index;
+ 
+ 	if ((*(uint32_t *)buf) == RK_MAGIC_V2) {
+ 		ret = rkcommon_parse_header_v2(buf, &header0_v2);
+@@ -517,9 +631,14 @@ void rkcommon_print_header(const void *buf, struct image_tool_params *params)
+ 			return;
+ 		}
+ 
+-		init_size = header0_v2.images[0].size_and_off >> 16;
++		init_index = (le32_to_cpu(header0_v2.size_and_nimage) >> 16) == 3;
++		if (init_index)
++			printf("RBOOT Data Size: %u bytes\n",
++			       (le32_to_cpu(header0_v2.images[0].size_and_off) >> 16) *
++			       RK_BLK_SIZE);
++		init_size = le32_to_cpu(header0_v2.images[init_index].size_and_off) >> 16;
+ 		init_size = init_size * RK_BLK_SIZE;
+-		boot_size = header0_v2.images[1].size_and_off >> 16;
++		boot_size = le32_to_cpu(header0_v2.images[init_index + 1].size_and_off) >> 16;
+ 		boot_size = boot_size * RK_BLK_SIZE;
+ 	} else {
+ 		ret = rkcommon_parse_header(buf, &header0, &spl_info);
+@@ -565,7 +684,7 @@ int rkcommon_vrec_header(struct image_tool_params *params,
+ 			 struct image_type_params *tparams)
+ {
+ 	/*
+-	 * The SPL image looks as follows:
++	 * The v1 SPL image looks as follows:
+ 	 *
+ 	 * 0x0    header0 (see rkcommon.c)
+ 	 * 0x800  spl_name ('RK30', ..., 'RK33')
+@@ -584,8 +703,13 @@ int rkcommon_vrec_header(struct image_tool_params *params,
+ 	 * prepadded using the boot0 hook for all targets): the first
+ 	 * 4 bytes of these images can safely be overwritten using the
+ 	 * boot magic.
++	 *
++	 * V2 headers record the offsets of the unmodified payloads.
++	 * Three-stage RK3572 images reserve 4 KiB before RBOOT, DDR firmware
++	 * and SPL, with each payload padded to 4 KiB. One- and two-file v2
++	 * images reserve 2 KiB and use 2 KiB payload alignment.
+ 	 */
+-	tparams->header_size = RK_SPL_HDR_START;
++	tparams->header_size = rkcommon_get_alignment();
+ 
+ 	/* Allocate, clear and install the header */
+ 	tparams->hdr = malloc(tparams->header_size);
+@@ -601,9 +725,9 @@ int rkcommon_vrec_header(struct image_tool_params *params,
+ 	 * imagetool does not set this during its adjustment of file_size.
+ 	 */
+ 	params->orig_file_size = tparams->header_size +
+-		spl_params.init_size + spl_params.boot_size;
++		spl_params.rboot_size + spl_params.init_size + spl_params.boot_size;
+ 
+-	params->file_size = ROUND(params->orig_file_size, RK_SIZE_ALIGN);
++	params->file_size = ROUND(params->orig_file_size, rkcommon_get_alignment());
+ 
+ 	/* Ignoring pad len, since we are using our own copy_image() */
+ 	return 0;
+@@ -689,6 +813,13 @@ int rockchip_copy_image(int ifd, struct image_tool_params *params)
+ {
+ 	int ret;
+ 
++	if (spl_params.rboot_file) {
++		ret = copy_file(params, ifd, spl_params.rboot_file,
++				spl_params.rboot_size);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = copy_file(params, ifd, spl_params.init_file,
+ 			spl_params.init_size);
+ 	if (ret)
+diff --git a/tools/rkcommon.h b/tools/rkcommon.h
+index 5d2770a80f1..381870087e1 100644
+--- a/tools/rkcommon.h
++++ b/tools/rkcommon.h
+@@ -17,9 +17,13 @@ enum {
+ };
+ 
+ /**
+- * rkcommon_check_params() - check params
++ * rkcommon_check_params() - validate Rockchip image inputs and sizes
++ * @params: Image parameters; datafile is split into paths in place
+  *
+- * Return: 0 if OK, -1 if ERROR.
++ * RK3572 accepts rboot:ddr:spl input for three-stage SD/eMMC images.
++ * Other inputs retain the one- or two-file format.
++ *
++ * Return: EXIT_SUCCESS if valid, EXIT_FAILURE otherwise.
+  */
+ int rkcommon_check_params(struct image_tool_params *params);
+ 
+@@ -43,10 +47,13 @@ int rkcommon_get_spl_size(struct image_tool_params *params);
+ 
+ /**
+  * rkcommon_set_header() - set up the header for a Rockchip boot image
++ * @buf: Image buffer containing reserved header space and padded payloads
++ * @sbuf: Input file status (unused)
++ * @ifd: Image file descriptor (unused)
++ * @params: Image parameters
+  *
+- * This sets up a 2KB header which can be interpreted by the Rockchip boot ROM.
+- *
+- * @buf:	Pointer to header place (must be at least 2KB in size)
++ * Reserve 4 KiB before the payloads for three-stage RK3572 images and
++ * 2 KiB for other images. The header records the aligned payload sizes.
+  */
+ void rkcommon_set_header(void *buf,  struct stat *sbuf,  int ifd,
+ 			 struct image_tool_params *params);
