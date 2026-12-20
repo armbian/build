@@ -7,6 +7,7 @@
 # This file is a part of the Armbian Build Framework
 # https://github.com/armbian/build/
 #
+import glob
 import logging
 import os
 import shutil
@@ -129,6 +130,22 @@ for root_type in CONST_ROOT_TYPES_CONFIG_ORDER:
 
 # load the configs and merge them.
 pconfig: PatchingConfig = PatchingConfig(all_yaml_config_files)
+
+# Get each 'b4-am' patch series that has no patch file yet. Write one file per patch, next to the config file.
+# To get a series again, delete its files.
+for b4_config in pconfig.b4_am_configs:
+	b4_glob = os.path.join(glob.escape(pconfig.config_dir), "**", f"{glob.escape(b4_config.prefix)}-*.patch")
+	if glob.glob(b4_glob, recursive=True):
+		log.debug(f"b4-am '{b4_config.prefix}': patch files found, nothing to get.")
+		continue
+	import common.b4_caller as b4_caller  # imported here: only this step needs 'b4'
+
+	log.info(f"b4-am '{b4_config.prefix}': getting '{b4_config.lore}'...")
+	for b4_patch in b4_caller.get_patches_via_b4(b4_config.lore):
+		b4_patch_file = os.path.join(pconfig.config_dir, f"{b4_config.prefix}-{b4_patch['name']}.patch")
+		with open(b4_patch_file, 'wb') as f:
+			f.write(b4_patch["body"])
+		log.info(f"b4-am '{b4_config.prefix}': wrote '{b4_patch_file}'")
 
 PATCH_FILES_FIRST: list[patching_utils.PatchFileInDir] = []
 EXTRA_PATCH_FILES_FIRST: list[str] = armbian_utils.parse_env_for_tokens("EXTRA_PATCH_FILES_FIRST")
