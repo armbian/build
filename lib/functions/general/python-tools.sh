@@ -31,13 +31,13 @@ function prepare_python_and_pip() {
 		display_alert "Using  '${python3_binary_path}' for" "'$HOSTRELEASE' has outdated python3, using python3.9" "warn"
 	fi
 
-	# Check that the actual python3 --version is 3.9 at least
+	# Check that the actual python3 --version is 3.12 at least
 	declare python3_version python3_version_full
 	python3_version_full="$("${python3_binary_path}" --version)" # "cut" below masks errors, do it twice.
 	python3_version="$("${python3_binary_path}" --version | cut -d' ' -f2)"
 	display_alert "Python3 version" "${python3_version} - '${python3_version_full}'" "info"
-	if ! linux-version compare "${python3_version}" ge "3.9"; then
-		exit_with_error "Python3 version is too old (${python3_version}), need at least 3.9"
+	if ! linux-version compare "${python3_version}" ge "3.12"; then
+		exit_with_error "Python3 version is too old (${python3_version}), need at least 3.12"
 	fi
 
 	declare python3_version_majorminor python3_version_string
