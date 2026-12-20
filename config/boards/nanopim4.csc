@@ -17,7 +17,7 @@ BOOT_SCENARIO="binman-atf-mainline"
 
 function post_family_config__nanopim4_atf() {
 	display_alert "$BOARD" "u-boot: TF-A lts-v2.14.11" "info"
-	declare -g ATFSOURCE="https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
+	declare -g ATFSOURCE="https://github.com/ARM-software/arm-trusted-firmware"
 	declare -g ATFBRANCH="tag:lts-v2.14.11"
 	declare -g ATFPATCHDIR="atf-rockchip64/v2.14"
 }
