@@ -48,7 +48,7 @@ driver_wifi_injection() {
 # Sets armbian_drivers_dir. The caller declares that variable.
 function kernel_drivers_fetch_armbian_drivers() {
 	# Attach to specific commit (is branch:main)
-	local armbian_drivers_ver='commit:c727a91191310b265552dccfa3f8da9c0f4182c2' # Commit date: Dec 20th 2026 (please update when updating commit ref)
+	local armbian_drivers_ver='commit:3e78160447f1a3bd000d8381200ba6442f845b90' # Commit date: Dec 21st 2026 (please update when updating commit ref)
 
 	fetch_from_repo "$GITHUB_SOURCE/armbian/drivers" "armbian-drivers" "${armbian_drivers_ver}" "yes" # https://github.com/armbian/drivers
 	armbian_drivers_dir="${SRC}/cache/sources/armbian-drivers/${armbian_drivers_ver#*:}"
@@ -503,6 +503,42 @@ driver_uwe5622() {
 		display_alert "Done adding" "Wireless drivers for Unisoc uwe5622 driver" "info"
 	else
 		display_alert "Skipping" "Wireless drivers for Unisoc uwe5622 driver" "info"
+	fi
+}
+
+driver_swt6621s() {
+
+	# Wireless/Bluetooth drivers for the Seekwave SWT6621S (SV6160LITE) SDIO module
+	# rk35xx vendor (Mekotronics R35), rockchip64 edge (KickPi K3B), sunxi64 current/edge (KickPi K2B V2)
+	# Firmware: armbian-firmware seekwave/ (found without firmware_dir); modules autoload by SDIO/platform alias
+
+	if [[ ("${LINUXFAMILY}" == rk35xx && "${BRANCH}" == vendor) ||
+		("${LINUXFAMILY}" == rockchip64 && "${BRANCH}" == edge) ||
+		("${LINUXFAMILY}" == sunxi64 && ("${BRANCH}" == current || "${BRANCH}" == edge)) ]]; then
+
+		display_alert "Adding" "Wireless drivers for Seekwave SWT6621S" "info"
+
+		local armbian_drivers_dir
+		kernel_drivers_fetch_armbian_drivers
+		cd "$kerneldir" || exit
+
+		kernel_drivers_rm_sources "$kerneldir/drivers/net/wireless/swt6621s"
+		mkdir -p "$kerneldir/drivers/net/wireless/swt6621s/"
+
+		# Copy the driver source (Kconfig, Makefile, swt6621s-config.h, include, the three module dirs)
+		cp -R "${armbian_drivers_dir}"/swt6621s/src/{Kconfig,Makefile,swt6621s-config.h,include,seekwaveplatform_lite,swt6621s_wifi,swtbt4l} \
+			"$kerneldir/drivers/net/wireless/swt6621s"
+
+		# Add to section Makefile
+		echo "obj-\$(CONFIG_SWT6621S) += swt6621s/" >> "$kerneldir/drivers/net/wireless/Makefile"
+
+		# Add to Kconfig
+		sed -i '/source "drivers\/net\/wireless\/ti\/Kconfig"/a source "drivers\/net\/wireless\/swt6621s\/Kconfig"' \
+			"$kerneldir/drivers/net/wireless/Kconfig"
+
+		display_alert "Done adding" "Wireless drivers for Seekwave SWT6621S" "info"
+	else
+		display_alert "Skipping" "Wireless drivers for Seekwave SWT6621S" "info"
 	fi
 }
 
