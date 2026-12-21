@@ -53,8 +53,8 @@ Co-authored-by: Rosen Penev <rosenp@gmail.com>
 Assisted-by: Claude:claude-opus-4.8
 Signed-off-by: Igor Velkov <325961+iav@users.noreply.github.com>
 ---
- drivers/gpio/gpio-mvebu.c | 389 ++++++++--
- 1 file changed, 307 insertions(+), 82 deletions(-)
+ drivers/gpio/gpio-mvebu.c | 370 ++++++++--
+ 1 file changed, 303 insertions(+), 67 deletions(-)
 
 diff --git a/drivers/gpio/gpio-mvebu.c b/drivers/gpio/gpio-mvebu.c
 index 111111111111..222222222222 100644
@@ -136,7 +136,7 @@ index 111111111111..222222222222 100644
  struct mvebu_gpio_chip {
  	struct gpio_chip   chip;
  	struct regmap     *regs;
-@@ -286,14 +336,14 @@ mvebu_gpio_write_level_mask(struct mvebu_gpio_chip *mvchip, u32 val)
+@@ -286,14 +336,14 @@ mvebu_gpio_write_level_mask(struct mvebu
   * Functions returning offsets of individual registers for a given
   * PWM controller.
   */
@@ -155,7 +155,7 @@ index 111111111111..222222222222 100644
  }
  
  /*
-@@ -659,40 +709,105 @@ static int mvebu_pwm_request(struct pwm_chip *chip, struct pwm_device *pwm)
+@@ -661,22 +711,71 @@ static int mvebu_pwm_request(struct pwm_
  {
  	struct mvebu_pwm *mvpwm = to_mvebu_pwm(chip);
  	struct mvebu_gpio_chip *mvchip = mvpwm->mvchip;
@@ -164,27 +164,20 @@ index 111111111111..222222222222 100644
 +	enum mvebu_pwm_counter_id id;
 +	bool incomplete = false;
  	struct gpio_desc *desc;
- 	unsigned long flags;
--	int ret = 0;
- 
--	spin_lock_irqsave(&mvpwm->lock, flags);
++	unsigned long flags;
++
 +	if (test_and_set_bit(pwm->hwpwm, mvpwm->hwlock))
 +		return -EBUSY;
  
--	if (mvpwm->gpiod) {
--		ret = -EBUSY;
--	} else {
--		desc = gpiochip_request_own_desc(&mvchip->chip,
--						 pwm->hwpwm, "mvebu-pwm",
--						 GPIO_ACTIVE_HIGH,
--						 GPIOD_OUT_LOW);
--		if (IS_ERR(desc)) {
--			ret = PTR_ERR(desc);
--			goto out;
-+	/*
+ 	/*
+-	 * The PWM core calls .request and .free with pwm_lock held, which
+-	 * serialises them; gpiochip_request_own_desc() may sleep, so it must
+-	 * not run under mvpwm->lock.
 +	 * Reserve a counter before requesting the GPIO, so a request that
 +	 * ultimately fails never takes the line and drives it low.
-+	 */
+ 	 */
+-	if (mvpwm->gpiod)
+-		return -EBUSY;
 +	spin_lock_irqsave(&mvebu_pwm_lock, flags);
 +	if (mvpwm->shared) {
 +		unsigned int published = 0;
@@ -198,7 +191,7 @@ index 111111111111..222222222222 100644
 +				counter = mvebu_pwm_pool[id];
 +				break;
 +			}
- 		}
++		}
 +		/* An empty slot only fills in if a bank still owes a counter. */
 +		incomplete = published < mvebu_pwm_pool_expected;
 +	} else if (!mvpwm->counter.in_use) {
@@ -217,20 +210,18 @@ index 111111111111..222222222222 100644
 +		return incomplete ? -EPROBE_DEFER : -EBUSY;
 +	}
  
--		mvpwm->gpiod = desc;
-+	desc = gpiochip_request_own_desc(&mvchip->chip, pwm->hwpwm, "mvebu-pwm",
-+					 GPIO_ACTIVE_HIGH, GPIOD_OUT_LOW);
+ 	desc = gpiochip_request_own_desc(&mvchip->chip, pwm->hwpwm, "mvebu-pwm",
+ 					 GPIO_ACTIVE_HIGH, GPIOD_OUT_LOW);
+-	if (IS_ERR(desc))
 +	if (IS_ERR(desc)) {
 +		spin_lock_irqsave(&mvebu_pwm_lock, flags);
 +		counter->in_use = false;
 +		spin_unlock_irqrestore(&mvebu_pwm_lock, flags);
 +		clear_bit(pwm->hwpwm, mvpwm->hwlock);
-+		return PTR_ERR(desc);
- 	}
--out:
--	spin_unlock_irqrestore(&mvpwm->lock, flags);
--	return ret;
-+
+ 		return PTR_ERR(desc);
++	}
+ 
+-	mvpwm->gpiod = desc;
 +	/* Route this line to the claimed counter (select bit: 0 -> A, 1 -> B). */
 +	spin_lock_irqsave(&mvebu_pwm_lock, flags);
 +	regmap_update_bits(mvchip->regs,
@@ -240,22 +231,20 @@ index 111111111111..222222222222 100644
 +	line->counter = counter;
 +	line->gpiod = desc;
 +	spin_unlock_irqrestore(&mvebu_pwm_lock, flags);
-+
-+	return 0;
- }
  
+ 	return 0;
+ }
+@@ -684,9 +783,33 @@ static int mvebu_pwm_request(struct pwm_
  static void mvebu_pwm_free(struct pwm_chip *chip, struct pwm_device *pwm)
  {
  	struct mvebu_pwm *mvpwm = to_mvebu_pwm(chip);
 +	struct mvebu_gpio_chip *mvchip = mvpwm->mvchip;
 +	struct mvebu_pwm_line *line = &mvpwm->line[pwm->hwpwm];
 +	struct gpio_desc *desc;
- 	unsigned long flags;
++	unsigned long flags;
  
--	spin_lock_irqsave(&mvpwm->lock, flags);
 -	gpiochip_free_own_desc(mvpwm->gpiod);
 -	mvpwm->gpiod = NULL;
--	spin_unlock_irqrestore(&mvpwm->lock, flags);
 +	spin_lock_irqsave(&mvebu_pwm_lock, flags);
 +	/*
 +	 * Stop the line while the counter is still ours: whoever claims that
@@ -281,7 +270,7 @@ index 111111111111..222222222222 100644
  }
  
  static int mvebu_pwm_get_state(struct pwm_chip *chip,
-@@ -702,36 +817,38 @@ static int mvebu_pwm_get_state(struct pwm_chip *chip,
+@@ -696,33 +819,38 @@ static int mvebu_pwm_get_state(struct pw
  
  	struct mvebu_pwm *mvpwm = to_mvebu_pwm(chip);
  	struct mvebu_gpio_chip *mvchip = mvpwm->mvchip;
@@ -293,11 +282,11 @@ index 111111111111..222222222222 100644
  
 -	spin_lock_irqsave(&mvpwm->lock, flags);
 +	spin_lock_irqsave(&mvebu_pwm_lock, flags);
-+
-+	/* Before the line is requested, report the bank's own counter. */
-+	counter = line->counter ? line->counter : &mvpwm->counter;
  
 -	regmap_read(mvpwm->regs, mvebu_pwmreg_blink_on_duration(mvpwm), &u);
++	/* Before the line is requested, report the bank's own counter. */
++	counter = line->counter ? line->counter : &mvpwm->counter;
++
 +	regmap_read(counter->regs, mvebu_pwmreg_blink_on_duration(counter), &u);
  	/* Hardware treats zero as 2^32. See mvebu_pwm_apply(). */
  	if (u > 0)
@@ -319,18 +308,14 @@ index 111111111111..222222222222 100644
 +	state->period = DIV_ROUND_UP_ULL(val * NSEC_PER_SEC, counter->clk_rate);
  
  	regmap_read(mvchip->regs, GPIO_BLINK_EN_OFF + mvchip->offset, &u);
--	if (u)
--		state->enabled = true;
--	else
--		state->enabled = false;
-+	state->enabled = !!(u & BIT(pwm->hwpwm));
+ 	state->enabled = !!(u & BIT(pwm->hwpwm));
  
 -	spin_unlock_irqrestore(&mvpwm->lock, flags);
 +	spin_unlock_irqrestore(&mvebu_pwm_lock, flags);
  
  	return 0;
  }
-@@ -741,6 +858,8 @@ static int mvebu_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
+@@ -732,6 +860,8 @@ static int mvebu_pwm_apply(struct pwm_ch
  {
  	struct mvebu_pwm *mvpwm = to_mvebu_pwm(chip);
  	struct mvebu_gpio_chip *mvchip = mvpwm->mvchip;
@@ -339,7 +324,7 @@ index 111111111111..222222222222 100644
  	unsigned long long val;
  	unsigned long flags;
  	unsigned int on, off;
-@@ -748,7 +867,7 @@ static int mvebu_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
+@@ -739,7 +869,7 @@ static int mvebu_pwm_apply(struct pwm_ch
  	if (state->polarity != PWM_POLARITY_NORMAL)
  		return -EINVAL;
  
@@ -348,7 +333,7 @@ index 111111111111..222222222222 100644
  	do_div(val, NSEC_PER_SEC);
  	if (val > UINT_MAX + 1ULL)
  		return -EINVAL;
-@@ -763,7 +882,7 @@ static int mvebu_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
+@@ -754,7 +884,7 @@ static int mvebu_pwm_apply(struct pwm_ch
  	else
  		on = 1;
  
@@ -357,7 +342,7 @@ index 111111111111..222222222222 100644
  	do_div(val, NSEC_PER_SEC);
  	val -= on;
  	if (val > UINT_MAX + 1ULL)
-@@ -775,16 +894,16 @@ static int mvebu_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
+@@ -766,16 +896,16 @@ static int mvebu_pwm_apply(struct pwm_ch
  	else
  		off = 1;
  
@@ -378,7 +363,7 @@ index 111111111111..222222222222 100644
  
  	return 0;
  }
-@@ -799,25 +918,66 @@ static const struct pwm_ops mvebu_pwm_ops = {
+@@ -790,25 +920,66 @@ static const struct pwm_ops mvebu_pwm_op
  static void __maybe_unused mvebu_pwm_suspend(struct mvebu_gpio_chip *mvchip)
  {
  	struct mvebu_pwm *mvpwm = mvchip->mvpwm;
@@ -453,7 +438,7 @@ index 111111111111..222222222222 100644
  }
  
  static int mvebu_pwm_probe(struct platform_device *pdev,
-@@ -825,15 +985,20 @@ static int mvebu_pwm_probe(struct platform_device *pdev,
+@@ -816,15 +987,20 @@ static int mvebu_pwm_probe(struct platfo
  			   int id)
  {
  	struct device *dev = &pdev->dev;
@@ -476,7 +461,7 @@ index 111111111111..222222222222 100644
  		if (ret < 0)
  			return 0;
  	} else {
-@@ -851,28 +1016,21 @@ static int mvebu_pwm_probe(struct platform_device *pdev,
+@@ -842,28 +1018,21 @@ static int mvebu_pwm_probe(struct platfo
  	if (IS_ERR(mvchip->clk))
  		return PTR_ERR(mvchip->clk);
  
@@ -509,7 +494,7 @@ index 111111111111..222222222222 100644
  			break;
  		default:
  			return -EINVAL;
-@@ -882,37 +1040,97 @@ static int mvebu_pwm_probe(struct platform_device *pdev,
+@@ -873,37 +1042,97 @@ static int mvebu_pwm_probe(struct platfo
  		if (IS_ERR(base))
  			return PTR_ERR(base);
  
@@ -587,14 +572,14 @@ index 111111111111..222222222222 100644
 +	if (mvpwm->shared) {
 +		unsigned int expected = mvebu_pwm_expected_counters();
 +		unsigned long flags;
- 
--	return devm_pwmchip_add(dev, chip);
++
 +		spin_lock_irqsave(&mvebu_pwm_lock, flags);
 +		if (expected > mvebu_pwm_pool_expected)
 +			mvebu_pwm_pool_expected = expected;
 +		spin_unlock_irqrestore(&mvebu_pwm_lock, flags);
 +	}
-+
+ 
+-	return devm_pwmchip_add(dev, chip);
 +	ret = devm_pwmchip_add(dev, chip);
 +	if (ret)
 +		return ret;
@@ -623,7 +608,7 @@ index 111111111111..222222222222 100644
  }
  
  #ifdef CONFIG_DEBUG_FS
-@@ -1373,6 +1591,13 @@ static struct platform_driver mvebu_gpio_driver = {
+@@ -1414,6 +1643,13 @@ static struct platform_driver mvebu_gpio
  	.driver		= {
  		.name		= "mvebu-gpio",
  		.of_match_table = mvebu_gpio_of_match,

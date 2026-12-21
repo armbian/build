@@ -39,8 +39,8 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3318-box-wlan-ext.dtbo \
 	rockchip-rk3328-i2c0.dtbo \
 	rockchip-rk3328-i2s1-pcm5102.dtbo \
-	rockchip-rk3328-mksklipad50-enable-rtc-end1.dtbo \
 	rockchip-rk3328-mksklipad50-enable-v4l2.dtbo \
+	rockchip-rk3328-mksklipad50-v10-v11-wifi.dtbo \
 	rockchip-rk3328-mkspi-disable-lcd-spi.dtbo \
 	rockchip-rk3328-nanopi-neo3-pwm-fan.dtbo \
 	rockchip-rk3328-opp-1.4ghz.dtbo \

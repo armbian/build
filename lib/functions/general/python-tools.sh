@@ -25,19 +25,14 @@ function prepare_python_and_pip() {
 	fi
 
 	declare python3_binary_path="/usr/bin/python3"
-	# Determine what version of python3;  focal-like OS's have Python 3.8, but we need 3.9.
-	if [[ "focal ulyana ulyssa uma una" == *"$HOSTRELEASE"* ]]; then
-		python3_binary_path="/usr/bin/python3.9"
-		display_alert "Using  '${python3_binary_path}' for" "'$HOSTRELEASE' has outdated python3, using python3.9" "warn"
-	fi
 
-	# Check that the actual python3 --version is 3.9 at least
+	# Check that the actual python3 --version is 3.12 at least
 	declare python3_version python3_version_full
 	python3_version_full="$("${python3_binary_path}" --version)" # "cut" below masks errors, do it twice.
 	python3_version="$("${python3_binary_path}" --version | cut -d' ' -f2)"
 	display_alert "Python3 version" "${python3_version} - '${python3_version_full}'" "info"
-	if ! linux-version compare "${python3_version}" ge "3.9"; then
-		exit_with_error "Python3 version is too old (${python3_version}), need at least 3.9"
+	if ! linux-version compare "${python3_version}" ge "3.12"; then
+		exit_with_error "Python3 version is too old (${python3_version}), need at least 3.12"
 	fi
 
 	declare python3_version_majorminor python3_version_string
@@ -150,19 +145,4 @@ function prepare_python_and_pip() {
 
 	_already_prepared_python_and_pip="yes"
 	return 0
-}
-
-# Called during early_prepare_host_dependencies(); when building a Dockerfile, host_release is set to the Docker image name.
-function host_deps_add_extra_python() {
-	# check host_release is set, or bail.
-	[[ -z "${host_release}" ]] && exit_with_error "host_release is not set"
-
-	# host_release is from outer scope (
-	# Determine what version of python3;  focal-like OS's have Python 3.8, but we need 3.9.
-	if [[ "focal ulyana ulyssa uma una" == *"${host_release}"* ]]; then
-		display_alert "Using Python 3.9 for" "hostdeps: '${host_release}' has outdated python3, using python3.9" "warn"
-		host_dependencies+=("python::python3.9-dev")
-	else
-		display_alert "Using Python3 for" "hostdeps: '${host_release}' has python3 >= 3.9" "debug"
-	fi
 }
