@@ -509,12 +509,12 @@ driver_uwe5622() {
 driver_swt6621s() {
 
 	# Wireless/Bluetooth drivers for the Seekwave SWT6621S (SV6160LITE) SDIO module
-	# rk35xx vendor (Mekotronics R35), rockchip64 edge (KickPi K3B), sunxi64 current/edge (KickPi K2B V2)
+	# Sources are added by family and kernel version; the kernel configs decide where CONFIG_SWT6621S is on
 	# Firmware: armbian-firmware seekwave/ (found without firmware_dir); modules autoload by SDIO/platform alias
 
-	if [[ ("${LINUXFAMILY}" == rk35xx && "${BRANCH}" == vendor) ||
-		("${LINUXFAMILY}" == rockchip64 && "${BRANCH}" == edge) ||
-		("${LINUXFAMILY}" == sunxi64 && ("${BRANCH}" == current || "${BRANCH}" == edge)) ]]; then
+	if [[ "${LINUXFAMILY}" == rk35xx && "${BRANCH}" == vendor* ]] ||
+		{ [[ "${LINUXFAMILY}" == sunxi64 ]] && linux-version compare "${version}" ge 6.18; } ||
+		{ [[ "${LINUXFAMILY}" == rockchip64 ]] && linux-version compare "${version}" ge 7.3; }; then
 
 		display_alert "Adding" "Wireless drivers for Seekwave SWT6621S" "info"
 
