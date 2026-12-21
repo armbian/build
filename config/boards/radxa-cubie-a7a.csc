@@ -94,7 +94,9 @@ function fetch_custom_uboot__cubie_a7a_uboot_payload() {
 		display_alert "Downloading Radxa U-Boot" "${RADXA_UBOOT_VERSION}" "info"
 		tmp_deb="$(mktemp "${deb}.XXXXXX")" ||
 			exit_with_error "sun60iw2: cannot create a temporary file next to ${deb}"
-		wget --progress=dot:mega --local-encoding=UTF-8 --output-document="${tmp_deb}" "${RADXA_UBOOT_DEB_URL}" ||
+		curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 \
+			--proto '=https' --proto-redir '=https' \
+			--output "${tmp_deb}" "${RADXA_UBOOT_DEB_URL}" ||
 			{ rm -f "${tmp_deb}"; exit_with_error "sun60iw2: failed to download ${RADXA_UBOOT_DEB_URL}"; }
 		echo "${RADXA_UBOOT_DEB_SHA256}  ${tmp_deb}" | sha256sum -c --status ||
 			{ rm -f "${tmp_deb}"; exit_with_error "sun60iw2: checksum mismatch for ${RADXA_UBOOT_DEB_URL}"; }
