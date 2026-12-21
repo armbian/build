@@ -79,8 +79,8 @@ See [`config/boards/README.md`](config/boards/README.md) for the full list of pe
 
 ## Built With
 
-- **Bash** — build framework in `lib/`, entrypoint `compile.sh`, board/family config files and most of `extensions/`
-- **Python** — developer and build helpers invoked by the framework (e.g. `mkbootarea.py` under `packages/blobs/`)
+- **Bash** — build framework in `lib/`, entrypoint `compile.sh`, and board/family config files
+- **Python** — developer and build helpers invoked by the framework (e.g. `mkbootarea.py` under `packages/blobs/rtd129x/`)
 - **Make / Kbuild** — kernel and U-Boot build systems invoked by the framework; overlay `Makefile`s under `patch/kernel/archive/*/overlay/`; in-tree C helpers such as `packages/bsp/boardcon-em3588/rtk_hciattach/`
 - **Device Tree Source** (`.dts` / `.dtsi` / `.dtso`) — board and overlay sources carried under `patch/`
 - **GitHub Actions** (YAML) — repository automation under `.github/workflows/`
@@ -91,8 +91,6 @@ See [`config/boards/README.md`](config/boards/README.md) for the full list of pe
 Repository automation (board/maintainer data sync, labeling, security scanning, artifact builds, mirroring, etc.) lives in `.github/workflows/`. For a live overview of workflow runs and status, see:
 
 👉 **[CI overview for `armbian/build`](https://actions.armbian.com/?repo=build)**
-
-`armbian-config` handles the self-hosted runner setup.
 
 ## Using the GitHub Action
 
