@@ -94,7 +94,7 @@ function fetch_custom_uboot__cubie_a7a_uboot_payload() {
 		display_alert "Downloading Radxa U-Boot" "${RADXA_UBOOT_VERSION}" "info"
 		tmp_deb="$(mktemp "${deb}.XXXXXX")" ||
 			exit_with_error "sun60iw2: cannot create a temporary file next to ${deb}"
-		curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 \
+		curl --fail --location --retry 3 --retry-all-errors --connect-timeout 15 --max-time 300 \
 			--proto '=https' --proto-redir '=https' \
 			--output "${tmp_deb}" "${RADXA_UBOOT_DEB_URL}" ||
 			{ rm -f "${tmp_deb}"; exit_with_error "sun60iw2: failed to download ${RADXA_UBOOT_DEB_URL}"; }
@@ -197,11 +197,20 @@ function post_family_config__cubie_a7a_uboot_offsets() {
 				fi
 			fi
 
-			local backup
+			local backup backup_info device_id
 			backup="$(mktemp "${SCRIPT_DIR}/u-boot-backup_cubie-a7a.XXXXXX")" ||
 				{ echo "write_uboot_platform: cannot create a backup file in ${SCRIPT_DIR}" >&2; return 1; }
-			dd conv=fsync status=none if="${DEVICE}" of="${backup}" bs=512 skip="${seek}" count="${payload_sectors}" ||
-				{ echo "write_uboot_platform: cannot back up the current U-Boot region of ${DEVICE}" >&2; rm -f "${backup}"; return 1; }
+			backup_info="${backup}.info"
+			device_id="$(lsblk -ndo MODEL,SERIAL "${DEVICE}" 2>/dev/null | head -n1 | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
+			if ! dd conv=fsync status=none if="${DEVICE}" of="${backup}" bs=512 skip="${seek}" count="${payload_sectors}" ||
+				! printf 'device=%s\ndevice_id=%s\nsector_size=%s\noffset_bytes=%s\nlength_bytes=%s\n' \
+					"${DEVICE}" "${device_id}" "${logical_sector_size}" "$(( seek * 512 ))" "${payload_bytes}" > "${backup_info}" ||
+				! sync -f "${backup}"; then
+				echo "write_uboot_platform: cannot back up the current U-Boot region of ${DEVICE}" >&2
+				rm -f "${backup}" "${backup_info}"
+				return 1
+			fi
+			echo "write_uboot_platform: backup of ${DEVICE} saved to ${backup}" >&2
 			if dd conv=notrunc,fsync status=none if="${payload}" of="${DEVICE}" bs=512 seek="${seek}" &&
 				sync "${DEVICE}"; then
 				return 0
