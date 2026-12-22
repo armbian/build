@@ -10,19 +10,32 @@ fail() {
 dry_run=no
 case "${1:-}" in
 	--help | -h)
-		printf 'Usage: kebab-install-uboot [--dry-run] [u-boot-oneplus-kebab.img]\n'
+		printf 'Usage: kebab-install-uboot [--dry-run] [--] [u-boot-oneplus-kebab.img]\n'
 		exit 0
 		;;
 	--dry-run) dry_run=yes; shift ;;
 esac
+if [[ ${1:-} == -- ]]; then
+	shift
+fi
 [[ $# -le 1 ]] || fail "Expected at most one image path"
-image="${1:-/usr/lib/linux-u-boot-edge-oneplus-kebab/u-boot-oneplus-kebab.img}"
-image_tool=/usr/lib/u-boot/kebab-bundle-uboot.py
+image="${1-/usr/lib/linux-u-boot-edge-oneplus-kebab/u-boot-oneplus-kebab.img}"
 [[ $(id -u) == 0 ]] || fail "Run as root"
 tr '\0' '\n' < /proc/device-tree/compatible | grep -Fx oneplus,kebab > /dev/null ||
 	fail "This device is not OnePlus 8T"
 [[ -f "$image" && -s "$image" ]] || fail "Image is missing or empty: $image"
-python3 "$image_tool" --verify -- "$image"
+
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+staged="$work/u-boot.img"
+image_tool=/usr/lib/u-boot/kebab-bundle-uboot.py
+recovery="${image%/*}/recovery.efi"
+if [[ $# == 0 && -e "$recovery" ]]; then
+	python3 "$image_tool" --uki "$image" "$recovery" "$staged"
+else
+	cp -- "$image" "$staged"
+fi
+python3 "$image_tool" --verify -- "$staged"
 
 slot=""
 read -r -a cmdline < /proc/cmdline
@@ -52,22 +65,13 @@ while [[ "$device_path" == /sys/* ]]; do
 	device_path="${device_path%/*}"
 done
 [[ "$ufs" == yes ]] || fail "Target is not on UFS"
-
-recovery="${image%/*}/recovery.efi"
-if [[ $# == 0 && -e "$recovery" ]]; then
-	work=$(mktemp -d)
-	trap 'rm -rf "$work"' EXIT
-	python3 "$image_tool" --uki "$image" "$recovery" "$work/u-boot.img"
-	image="$work/u-boot.img"
-fi
-
-image_size=$(stat -c %s "$image")
+image_size=$(stat -c %s -- "$staged")
 partition_size=$(blockdev --getsize64 "$target")
 [[ "$image_size" -ge 4096 && "$image_size" -le "$partition_size" ]] ||
 	fail "Image does not fit the boot partition"
 
 printf 'Write %s (%s bytes) to %s (%s)\n' "$image" "$image_size" "$target" "$label"
 [[ "$dry_run" == yes ]] && exit 0
-dd "if=$image" "of=$target" bs=4M conv=notrunc,fsync status=progress
-cmp -n "$image_size" "$image" "$target" || fail "Readback verification failed"
+dd "if=$staged" "of=$target" bs=4M conv=notrunc,fsync status=progress
+cmp -n "$image_size" -- "$staged" "$target" || fail "Readback verification failed"
 printf 'U-Boot write and readback verification complete.\n'
