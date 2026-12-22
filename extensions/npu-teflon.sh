@@ -25,7 +25,9 @@ function pre_customize_image__500_npu_teflon() {
 	# hook functions, so top-level variables from this file are not available.
 	local mesa_repo="${NPU_MESA_REPO:-https://github.com/tcmichals/mesa-cubie.git}"
 	local mesa_branch="${NPU_MESA_BRANCH:-cubie-npu-26.1}"
-	local mesa_commit="${NPU_MESA_COMMIT:-71c0f9dcb1bb683fbcd8f47ac2df9b7d5f9236e6}"
+	# Use the `-` form: an explicit NPU_MESA_COMMIT= (empty) selects the
+	# branch head, as the pin error message says. Unset keeps the pin.
+	local mesa_commit="${NPU_MESA_COMMIT-71c0f9dcb1bb683fbcd8f47ac2df9b7d5f9236e6}"
 	local pip_packages="${NPU_TEFLON_PIP_PACKAGES:-tensorflow ai-edge-litert}"
 	local ninja_jobs="${NPU_TEFLON_NINJA_JOBS:-2}"
 	local mesa_cache="${NPU_MESA_CACHE:-${SRC}/cache/sources/npu-mesa}"
