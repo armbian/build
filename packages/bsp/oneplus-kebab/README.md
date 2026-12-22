@@ -57,3 +57,4 @@ sudo kebab-install-uboot --dry-run
 Run `sudo kebab-install-uboot` to write and verify the current Android boot slot.
 The installer combines the installed loader with the recovery snapshot if present.
 It also accepts an explicit image path. GRUB passes the current slot as `slot_suffix`, which the installer and `qbootctl` use.
+Before writing, it checks the Android v2 header, payload checksum, section lengths and Kebab device tree.

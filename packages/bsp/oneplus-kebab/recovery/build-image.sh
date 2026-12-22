@@ -30,7 +30,7 @@ function kebab_build_recovery_image() {
 		--output="${recovery_work}/recovery.efi"
 	)
 	run_host_command_logged ukify "${ukify_args[*]@Q}"
-	run_host_command_logged python3 "${recovery_src}/bundle-uboot.py" \
+	run_host_command_logged python3 "${recovery_src}/bundle-uboot.py" --uki \
 		"${MOUNT}${recovery_lib}/u-boot-oneplus-kebab.img" "${recovery_work}/recovery.efi" \
 		"${DESTIMG}/${version}.u-boot.img"
 
