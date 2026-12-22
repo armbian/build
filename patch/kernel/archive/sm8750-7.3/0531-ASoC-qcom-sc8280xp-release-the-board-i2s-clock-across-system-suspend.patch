@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Noahcdls <noahcdls@gmail.com>
+Date: Tue, 13 Oct 2026 15:57:55 +0000
+Subject: ASoC: qcom: sc8280xp: release the board I2S clock across system suspend
+
+The optional "i2s_clk" board clock is enabled from the first MI2S
+startup to the last shutdown. System suspend only suspends an open PCM,
+it does not shut it down, so a stream that is still open when the device
+goes to sleep keeps the clock. It is a q6prm clock: the ADSP keeps LPASS
+powered for it and its RPMh DRV ("AUDIO" in the AOP CXPC violator log)
+holds CX up for the whole sleep.
+
+On the AYN Odin 3 the power key plays a UI sound, so a power-key
+suspend always has a PCM open.
+
+Release the clock in the card's suspend_post, once the streams and the
+components are suspended, and take it back in resume_pre. Track whether
+the clock is actually enabled separately from mi2s_clk_count so a failed
+resume re-enable cannot cause an unbalanced disable on shutdown and
+subsequent startups retry cleanly.
+
+Source: https://github.com/armada-os/armada/commit/b81df79031
+Signed-off-by: Chris Riccomini <criccomini@users.noreply.github.com>
+---
+ sound/soc/qcom/sc8280xp.c | 51 +++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 47 insertions(+), 4 deletions(-)
+
+diff --git a/sound/soc/qcom/sc8280xp.c b/sound/soc/qcom/sc8280xp.c
+index 111111111111..222222222222 100644
+--- a/sound/soc/qcom/sc8280xp.c
++++ b/sound/soc/qcom/sc8280xp.c
+@@ -84,6 +84,8 @@ struct sc8280xp_snd_data {
+ 	bool jack_setup;
+ 	struct clk *i2s_clk;
+ 	int mi2s_clk_count;
++	bool mi2s_clk_enabled;
++	bool mi2s_clk_suspended;
+ };
+ 
+ static inline int sc8280xp_get_mclk_freq(struct snd_pcm_hw_params *params)
+@@ -387,12 +389,14 @@ static int sc8280xp_snd_startup(struct snd_pcm_substream *substream)
+ 		 * the BE streams but no BCLK ever leaves the SoC and
+ 		 * BCLK-slaved speaker amps cannot lock their PLL.
+ 		 */
+-		if (++data->mi2s_clk_count == 1) {
++		data->mi2s_clk_count++;
++		if (!data->mi2s_clk_suspended && !data->mi2s_clk_enabled) {
+ 			ret = clk_prepare_enable(data->i2s_clk);
+ 			if (ret) {
+ 				data->mi2s_clk_count--;
+ 				return ret;
+ 			}
++			data->mi2s_clk_enabled = true;
+ 		}
+ 		break;
+ 	default:
+@@ -411,8 +415,10 @@ static void sc8280xp_snd_shutdown(struct snd_pcm_substream *substream)
+ 	switch (cpu_dai->id) {
+ 	case PRIMARY_MI2S_RX...QUATERNARY_MI2S_TX:
+ 	case QUINARY_MI2S_RX...QUINARY_MI2S_TX:
+-		if (--data->mi2s_clk_count == 0)
++		if (--data->mi2s_clk_count == 0 && data->mi2s_clk_enabled) {
+ 			clk_disable_unprepare(data->i2s_clk);
++			data->mi2s_clk_enabled = false;
++		}
+ 		break;
+ 	default:
+ 		break;
+@@ -446,6 +452,41 @@ static void sc8280xp_add_be_ops(struct snd_soc_card *card)
+ 	}
+ }
+ 
++/* A PCM open at suspend keeps this q6prm clock, which holds LPASS and CX up */
++static int sc8280xp_snd_suspend_post(struct snd_soc_card *card)
++{
++	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(card);
++
++	snd_soc_dpcm_mutex_lock(card);
++	if (data->mi2s_clk_enabled) {
++		clk_disable_unprepare(data->i2s_clk);
++		data->mi2s_clk_enabled = false;
++	}
++	data->mi2s_clk_suspended = true;
++	snd_soc_dpcm_mutex_unlock(card);
++
++	return 0;
++}
++
++static int sc8280xp_snd_resume_pre(struct snd_soc_card *card)
++{
++	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(card);
++	int ret = 0;
++
++	snd_soc_dpcm_mutex_lock(card);
++	data->mi2s_clk_suspended = false;
++	if (data->mi2s_clk_count && !data->mi2s_clk_enabled) {
++		ret = clk_prepare_enable(data->i2s_clk);
++		if (!ret)
++			data->mi2s_clk_enabled = true;
++	}
++	snd_soc_dpcm_mutex_unlock(card);
++	if (ret)
++		dev_err(card->dev, "failed to re-enable the I2S clock: %d\n", ret);
++
++	return 0;
++}
++
+ static int sc8280xp_platform_probe(struct platform_device *pdev)
+ {
+ 	struct snd_soc_card *card;
+@@ -473,6 +514,8 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
+ 
+ 	card->owner = THIS_MODULE;
+ 	card->dev = dev;
++	card->suspend_post = sc8280xp_snd_suspend_post;
++	card->resume_pre = sc8280xp_snd_resume_pre;
+ 	dev_set_drvdata(dev, card);
+ 	snd_soc_card_set_drvdata(card, data);
+ 	card->dapm_widgets = data->priv->dapm_widgets;
+-- 
+Armbian
