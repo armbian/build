@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# @description Build and package U-Boot for Qualcomm devices that boot GRUB from UFS via Android ABL.
+# @description Build U-Boot, USB recovery and partition images for Qualcomm devices that boot GRUB from UFS via Android ABL.
 enable_extension "grub-ufs"
 
 # GRUB clears BOOTCONFIG and BOOTSOURCE. Configure the preceding ABL payload afterwards.
@@ -66,4 +66,21 @@ function post_family_tweaks_bsp__900_qcom_uefi_phone_grub_slot() {
 function qcom_uefi_phone_enable_services() {
 	chroot_sdcard systemctl enable qbootctl.service
 	chroot_sdcard systemctl enable usbgadget-rndis.service
+}
+
+function pre_umount_final_image__950_qcom_uefi_phone_recovery() {
+	# shellcheck source=packages/bsp/qcom-uefi-phone/recovery/build-image.sh
+	source "${SRC}/packages/bsp/qcom-uefi-phone/recovery/build-image.sh"
+	qcom_uefi_phone_build_recovery_image
+}
+
+function post_build_image__990_qcom_uefi_phone_publish_partition_images() {
+	# grub-ufs has extracted the ESP and rootfs from the temporary GPT image.
+	local image
+	for image in u-boot efi rootfs; do
+		[[ -s "${DESTIMG}/${version}.${image}.img" ]] ||
+			exit_with_error "Missing ${QCOM_UEFI_MODEL} partition image" "${version}.${image}.img"
+	done
+	rm -- "${FINAL_IMAGE_FILE}" ||
+		exit_with_error "Failed to remove temporary ${QCOM_UEFI_MODEL} GPT image" "${FINAL_IMAGE_FILE}"
 }
