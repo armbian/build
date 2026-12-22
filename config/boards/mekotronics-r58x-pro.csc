@@ -51,8 +51,6 @@ function post_family_config__meko_r58x_pro_use_mainline_uboot() {
 	function write_uboot_platform() {
 		dd "if=$1/u-boot-rockchip.bin" "of=$2" bs=32k seek=1 conv=notrunc status=none
 	}
-
-	declare -g PLYMOUTH="no" # Disable plymouth as that only causes more confusion
 }
 
 # "rockchip-common: boot NVMe, SATA, USB, then eMMC last before PXE"
