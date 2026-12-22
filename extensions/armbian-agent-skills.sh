@@ -1,4 +1,4 @@
-# @description Installs `armbian-agent-skills` from the Armbian APT repository: Armbian skills for AI agents (Claude Code, OpenCode). About 10 KB. An agent that the user installs later uses them at once.
+# @description Installs `armbian-agent-skills` from the Armbian APT repository: Armbian skills for AI agents (Claude Code, OpenCode). About 170 KB, 650 KB installed. An agent that the user installs later uses them at once.
 
 # The Armbian repository is enabled in this hook only, not at the image stage before it.
 function post_armbian_repo_customize_image__install_armbian_agent_skills() {
