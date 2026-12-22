@@ -20,6 +20,8 @@ MODULES="aic_load_fw_usb aic8800_fdrv_usb aic_btusb_usb"
 PACKAGE_LIST_BOARD="rfkill bluetooth bluez bluez-tools"
 AIC8800_TYPE="usb"
 enable_extension "radxa-aic8800"
+# Mesa Teflon delegate (NPU) + TensorFlow/tflite_runtime in the image.
+enable_extension "npu-teflon"
 
 # The kernel's parallel dtbs_install target can race while creating the
 # vendor subdirectory. Pre-create it to keep the install step deterministic.
