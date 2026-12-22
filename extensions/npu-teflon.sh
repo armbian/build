@@ -86,7 +86,7 @@ function pre_customize_image__500_npu_teflon() {
 			if run_host_command_logged git -C "${mesa_cache}" fetch --depth 1 origin "${mesa_commit}"; then
 				run_host_command_logged git -C "${mesa_cache}" checkout -f FETCH_HEAD
 			else
-				display_alert "NPU Teflon" "cannot fetch pinned commit ${mesa_commit}; using branch head ${current_commit}" "wrn"
+				exit_with_error "NPU Teflon: cannot fetch pinned Mesa commit ${mesa_commit} (branch head ${current_commit}). Set NPU_MESA_COMMIT= to build the branch head."
 			fi
 		fi
 	fi
