@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FeralAI <13342258+FeralAI@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 07:28:12 +0000
+Subject: soundwire: qcom: wait for the link to stop before gating the clock
+
+On a runtime suspend with clock stop, the controller broadcasts
+ClockStopNow and the driver gates its clock straight away, while the
+link can still be running. Devices that lose the clock before the link
+has stopped lose sync when it comes back: they drop to device number 0
+and are enumerated again, with bus clashes and parity errors on the
+way, and that enumeration now and then fails or hangs, leaving the
+headphones silent until a later resume.
+
+Keep the clock on until the controller reports the link stopped, as the
+vendor driver does (100 us, then poll every 500 us, for up to about 50
+ms), and warn if it does not stop. Skip the wait when no device
+acknowledged the clock stop, and on controllers up to v1.5.1, which do
+not report the link state.
+
+Source: https://github.com/armada-os/armada/commit/100113a11b
+Signed-off-by: Chris Riccomini <criccomini@users.noreply.github.com>
+---
+ drivers/soundwire/qcom.c | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index 111111111111..222222222222 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -859,6 +859,33 @@ static int qcom_swrm_init(struct qcom_swrm_ctrl *ctrl)
+ 	return ret;
+ }
+ 
++/*
++ * The link can keep running briefly after ClockStopNow; gating the clock
++ * then makes the devices lose sync on resume. v1.5.1 and older do not
++ * report the link state.
++ */
++static void swrm_wait_for_clock_stop(struct qcom_swrm_ctrl *ctrl)
++{
++	int retry = SWRM_LINK_STATUS_RETRY_CNT;
++	u32 comp_sts = 0;
++
++	if (ctrl->version <= SWRM_VERSION_1_5_1)
++		return;
++
++	usleep_range(100, 105);
++
++	do {
++		ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_FRAME_GEN_ENABLED],
++			       &comp_sts);
++		if (!(comp_sts & SWRM_FRM_GEN_ENABLED))
++			return;
++
++		usleep_range(500, 510);
++	} while (retry--);
++
++	dev_warn_ratelimited(ctrl->dev, "link still up after the clock stop\n");
++}
++
+ static bool swrm_wait_for_frame_gen_enabled(struct qcom_swrm_ctrl *ctrl)
+ {
+ 	int retry = SWRM_LINK_STATUS_RETRY_CNT;
+@@ -1841,6 +1868,9 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+ 			dev_err(dev, "bus clock stop failed %d", ret);
+ 			return ret;
+ 		}
++
++		if (ret != -ENODATA)
++			swrm_wait_for_clock_stop(ctrl);
+ 	}
+ 
+ 	disable_irq(ctrl->irq);
+-- 
+Armbian
