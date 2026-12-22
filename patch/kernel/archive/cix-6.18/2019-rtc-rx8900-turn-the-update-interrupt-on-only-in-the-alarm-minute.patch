@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:00:00 +0000
+Subject: rtc: rx8900: turn the update interrupt on only in the alarm minute
+
+The RX8900 alarm registers hold minute, hour and day, so the chip
+raises its alarm flag when the alarm minute starts. The RTC core
+expires the alarm timer only once it reads a time at or after the
+alarm second, so the driver turns the 1 Hz update interrupt on with
+every alarm to make the core look each second. It does that for the
+whole wait: with a wake alarm set hours ahead, the board takes about
+two RTC interrupts a second, and each tick ends in the core's irqwork
+writing the same alarm back over I2C.
+
+Only the alarm minute needs the ticks. Until it starts, the alarm
+interrupt alone runs the irqwork when the minute begins; the core then
+sets the same alarm again from inside the minute, and the driver turns
+the update interrupt on for the seconds that are left. An alarm on a
+whole minute is expired by the alarm interrupt itself and needs no
+ticks at all. Keep a two-second margin so a minute that starts while
+the alarm is being written still gets its ticks, and keep the ticks on
+when the time can't be read. A user of the update timer (RTC_UIE_ON)
+is not affected.
+
+Tested on my Orange Pi 6 (7.3.8): with a wake alarm 330 s ahead the
+RTC took 10 interrupts (about 660 before) and the alarm fired on
+time; a whole-minute alarm fired 0 s late after 2 interrupts; the
+hwclock update tick still works; 40 of 40 rtcwake deep suspends
+slept and woke on the alarm with no failures or resume errors.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+
+---
+  drivers/rtc/rtc-rx8900.c | 30 ++++++++++++++++++++++++++++--
+  1 file changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/rtc/rtc-rx8900.c b/drivers/rtc/rtc-rx8900.c
+index b8a8542..4c22dd8 100755
+--- a/drivers/rtc/rtc-rx8900.c
++++ b/drivers/rtc/rtc-rx8900.c
+@@ -541,6 +541,26 @@ static int rx8900_get_alarm(struct device *dev, struct rtc_wkalrm *t)
+ 	return err;
+ }
+ 
++/*
++ * The alarm registers hold minute, hour and day only, so the chip raises
++ * AF when the alarm minute starts, and the RTC core expires the timer only
++ * once it reads a time at or after the alarm second. The update interrupt
++ * (UIE) makes the core look every second, but only the alarm minute needs
++ * that: before it, AF alone runs the core's irqwork, which sets the same
++ * alarm again from inside the minute and turns UIE on here. Leaving UIE on
++ * for the whole wait gives an interrupt and an alarm rewrite every second,
++ * for hours with a far wake alarm. Keep a short margin so a minute that
++ * starts while the alarm is being written still gets its ticks.
++ */
++#define RX8900_UIE_MARGIN_SECS			2
++
++static bool rx8900_alarm_needs_uie(struct rtc_time *alarm, time64_t now)
++{
++	time64_t minute_start = rtc_tm_to_time64(alarm) - alarm->tm_sec;
++
++	return minute_start <= now + RX8900_UIE_MARGIN_SECS;
++}
++
+ //----------------------------------------------------------------------
+ // rx8900_set_alarm()
+ // sets Alarm
+@@ -628,7 +648,8 @@ static int rx8900_set_alarm(struct device *dev, struct rtc_wkalrm *t)
+ 		//set alarm interrupt enable
+ 		if ( rx8900->rtc->aie_timer.enabled ) {
+ 			rx8900->ctrlreg |= RX8900_BTC_CTRL_AIE;
+-			if (!rx8900->suspending)
++			if (!rx8900->suspending &&
++			    rx8900_alarm_needs_uie(&t->time, old_secs))
+ 				rx8900->ctrlreg |= RX8900_BTC_CTRL_UIE;
+ 		}
+ 
+@@ -649,6 +670,7 @@ static int rx8900_alarm_irq_enable(struct device *dev, unsigned int enabled)
+ {
+ 	struct i2c_client *client = to_i2c_client(dev);
+ 	struct rx8900_data *rx8900 = dev_get_drvdata(dev);
++	struct rtc_time tm;
+ 	u8 flagreg;
+ 	u8 ctrl;
+ 	int err;
+@@ -667,7 +689,11 @@ static int rx8900_alarm_irq_enable(struct device *dev, unsigned int enabled)
+ 		// set alarm interrupt enable
+ 		if ( rx8900->rtc->aie_timer.enabled ) {
+ 			ctrl |= RX8900_BTC_CTRL_AIE;
+-			if (!rx8900->suspending)
++			/* If the time can't be read, keep the ticks on */
++			if (!rx8900->suspending &&
++			    (rx8900_get_time(dev, &tm) < 0 ||
++			     rx8900_alarm_needs_uie(&rx8900->last_alarm_time,
++						    rtc_tm_to_time64(&tm))))
+ 				ctrl |= RX8900_BTC_CTRL_UIE;
+ 		}
+ 	}
+-- 
+2.43.0
