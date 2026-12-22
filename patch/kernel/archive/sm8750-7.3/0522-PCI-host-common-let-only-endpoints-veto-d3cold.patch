@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: virtudude <virtudude@protonmail.com>
+Date: Fri, 25 Sep 2026 03:40:30 +0000
+Subject: PCI: host-common: let only endpoints veto D3cold
+
+The root port is still in D0 when the host controller suspends, so
+pci_host_common_d3cold_possible() refuses D3cold and the controller, PHY
+and clocks stay on through s2idle even though the endpoint reached D3hot.
+Without D3cold teardown, dw_pcie_resume_noirq() also skips retraining
+the link on resume, causing ath12k resume failures ("Unable to change
+power state from D3hot to D0, device inaccessible") once CX shuts down.
+
+Skip non-endpoint devices in the walk. pci_host_common.endpoint_d3cold=0
+restores the previous behaviour.
+
+Source: https://github.com/armada-os/armada/commit/431bf573af
+Signed-off-by: Chris Riccomini <criccomini@users.noreply.github.com>
+---
+ drivers/pci/controller/pci-host-common.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/drivers/pci/controller/pci-host-common.c b/drivers/pci/controller/pci-host-common.c
+index 111111111111..222222222222 100644
+--- a/drivers/pci/controller/pci-host-common.c
++++ b/drivers/pci/controller/pci-host-common.c
+@@ -266,6 +266,11 @@ void pci_host_common_remove(struct platform_device *pdev)
+ }
+ EXPORT_SYMBOL_GPL(pci_host_common_remove);
+ 
++/* The root port is still in D0 at noirq suspend and would veto D3cold for its endpoints */
++static bool endpoint_d3cold = true;
++module_param(endpoint_d3cold, bool, 0644);
++MODULE_PARM_DESC(endpoint_d3cold, "Only PCIe endpoints may veto D3cold at system suspend");
++
+ static int __pci_host_common_d3cold_possible(struct pci_dev *pdev,
+ 					     void *userdata)
+ {
+@@ -274,6 +279,17 @@ static int __pci_host_common_d3cold_possible(struct pci_dev *pdev,
+ 	if (!pdev->dev.driver && !pci_is_enabled(pdev))
+ 		return 0;
+ 
++	if (endpoint_d3cold) {
++		switch (pci_pcie_type(pdev)) {
++		case PCI_EXP_TYPE_ENDPOINT:
++		case PCI_EXP_TYPE_LEG_END:
++		case PCI_EXP_TYPE_RC_END:
++			break;
++		default:
++			return 0;
++		}
++	}
++
+ 	if (pdev->current_state != PCI_D3hot)
+ 		goto exit;
+ 
+-- 
+Armbian
