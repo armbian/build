@@ -42,6 +42,15 @@ function pre_customize_image__500_npu_teflon() {
 		gcc g++ make git ca-certificates python3-pip
 	chroot_sdcard_apt_get_install libdrm2 libexpat1 zlib1g
 
+	# Mesa requires Meson >= 1.4.0. Ubuntu noble ships 1.3.2, so install a
+	# newer Meson with pip when the distribution package is too old.
+	local meson_version
+	meson_version="$(chroot_sdcard_with_stdout meson --version | tail -n1 | tr -d '[:space:]')"
+	if [[ -n "${meson_version}" ]] && [[ "$(printf '%s\n' "${meson_version}" 1.4.0 | sort -V | head -n1)" != "1.4.0" ]]; then
+		display_alert "NPU Teflon" "Meson ${meson_version} is too old; installing >= 1.4.0 with pip" "info"
+		chroot_sdcard "pip3 install --break-system-packages 'meson>=1.4.0'"
+	fi
+
 	# The image can ship newer runtime libraries than the ones the trixie
 	# -dev packages depend on (the A733 GPU stack does), and apt refuses the
 	# implied downgrade. Then extract headers, pkg-config files and linker
