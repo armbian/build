@@ -50,6 +50,9 @@ esac
 # Drivers that boards of the family need for what their device trees describe.
 function custom_kernel_config__rockchip64_board_drivers() {
 	[[ "${LINUXFAMILY}" == "rockchip64" ]] || return 0
+	# The gamepad of the GameForce Ace. Kernels without the driver patch drop
+	# the option.
+	opts_m+=(CONFIG_JOYSTICK_GAMEFORCE_ACE)
 	# ROCK 5 ITX gives its USB hub a reset GPIO and a supply, Orange Pi 5 Pro
 	# gives its USB-A connector a VBUS supply. Only onboard_usb_dev drives them.
 	opts_y+=(CONFIG_USB_ONBOARD_DEV)
