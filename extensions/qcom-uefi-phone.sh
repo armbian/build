@@ -15,6 +15,7 @@ function extension_prepare_config__900_qcom_uefi_phone_uboot() {
 	# The U-Boot artifact hashes packaging hooks, but not their inputs or the embedded postinst.
 	local bsp="${SRC}/packages/bsp/${BOARD}" file hash_files hash_functions
 	local -a inputs=("${bsp}/${QCOM_UEFI_DEVICE}-install-uboot" "${bsp}/recovery/bundle-uboot.py")
+	inputs+=("${SRC}/packages/bsp/qcom-uefi-phone/write-boot-slot.sh")
 	for file in "${QCOM_UEFI_UBOOT_HASH_FILES[@]}"; do
 		inputs+=("${bsp}/${file}")
 	done
@@ -35,6 +36,7 @@ function pre_package_uboot_image__qcom_uefi_phone() {
 	local bsp="${SRC}/packages/bsp/${BOARD}"
 	install -Dm755 "${bsp}/${QCOM_UEFI_DEVICE}-install-uboot" "${destination}/usr/sbin/${QCOM_UEFI_DEVICE}-install-uboot"
 	install -Dm755 "${bsp}/recovery/bundle-uboot.py" "${destination}/usr/lib/u-boot/${QCOM_UEFI_DEVICE}-bundle-uboot.py"
+	install -Dm644 "${SRC}/packages/bsp/qcom-uefi-phone/write-boot-slot.sh" "${destination}/usr/lib/u-boot/qcom-write-boot-slot.sh"
 	uboot_package_depends=python3
 	postinst_functions+=(qcom_uefi_phone_uboot_postinst)
 }
