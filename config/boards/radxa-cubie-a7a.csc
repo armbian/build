@@ -8,7 +8,7 @@ INTRODUCED="2026"
 KERNEL_TARGET="vendor,edge"
 KERNEL_TEST_TARGET="vendor"
 IMAGE_PARTITION_TABLE="msdos"
-HAS_VIDEO_OUTPUT="no" # no desktop image; HDMI console/DRM still comes up
+HAS_VIDEO_OUTPUT="yes"
 
 BOOTCONFIG_EDGE="radxa_cubie_a7a_defconfig"
 BOOT_FDT_FILE="allwinner/sun60i-a733-cubie-a7a.dtb"
@@ -28,6 +28,8 @@ AIC8800_TYPE="usb"
 # Pin the release so builds do not depend on the unauthenticated GitHub API.
 AIC8800_VERSION="5.0+git20260123.5f7be68d-11"
 enable_extension "radxa-aic8800"
+# Mesa Teflon delegate (NPU) + TensorFlow/tflite_runtime in the image.
+enable_extension "npu-teflon"
 
 # Set A7A_AC101=yes to apply the AC101-codec overlay by default (AC101
 # board revisions). AC101B units must leave it unset. The overlay is only

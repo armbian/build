@@ -160,6 +160,31 @@ function post_family_tweaks_bsp__meko_r58x_pro_lcd_clock_add_systemd_service() {
 	return 0
 }
 
+# udev marks every platform sound card SOUND_FORM_FACTOR=internal, so PipeWire/PulseAudio show all of them as "Built-in Audio".
+# Name the mainline (edge/bleedingedge) cards after their ports instead; ID_PATH comes from the DT node names.
+function post_family_tweaks_bsp__meko_r58x_pro_sound_card_names() {
+	[[ "${BRANCH}" == *edge ]] || return 0
+	display_alert "${BOARD}" "adding sound card names udev rule to BSP" "info"
+	: "${destination:?destination is not set}"
+
+	mkdir -p "${destination}"/etc/udev/rules.d
+	cat <<- 'SOUND_CARD_NAMES_UDEV_RULES' > "${destination}"/etc/udev/rules.d/90-mekotronics-r58x-pro-sound-names.rules
+		# Mekotronics R58X-Pro: name the sound cards after their ports.
+		# udev marks every platform sound card SOUND_FORM_FACTOR=internal, so
+		# PipeWire/PulseAudio show all of them as "Built-in Audio".
+		SUBSYSTEM!="sound", GOTO="r58x_pro_sound_end"
+		KERNEL!="card*", GOTO="r58x_pro_sound_end"
+		ENV{ID_PATH}=="platform-hdmi0-sound", ENV{SOUND_FORM_FACTOR}="tv", ENV{ID_MODEL_FROM_DATABASE}="HDMI Out"
+		ENV{ID_PATH}=="platform-dp1-sound", ENV{SOUND_FORM_FACTOR}="tv", ENV{ID_MODEL_FROM_DATABASE}="DisplayPort Out"
+		ENV{ID_PATH}=="platform-dp0-sound", ENV{SOUND_FORM_FACTOR}="tv", ENV{ID_MODEL_FROM_DATABASE}="USB-C DisplayPort Out"
+		ENV{ID_PATH}=="platform-hdmi-receiver-sound", ENV{SOUND_FORM_FACTOR}="", ENV{ID_MODEL_FROM_DATABASE}="HDMI In"
+		ENV{ID_PATH}=="platform-analog-sound", ENV{SOUND_FORM_FACTOR}="headset", ENV{ID_MODEL_FROM_DATABASE}="Headphones / Mic"
+		LABEL="r58x_pro_sound_end"
+	SOUND_CARD_NAMES_UDEV_RULES
+
+	return 0
+}
+
 # Enable the service created in the BSP above.
 function post_family_tweaks__meko_r58x_pro_lcd_clock_service_in_image() {
 	display_alert "Extension: ${EXTENSION}: ${BOARD}" "LCD clock timer in the image" "info"

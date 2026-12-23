@@ -1,0 +1,620 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "D.R.racer" <drracer@seznam.cz>
+Date: Mon, 21 Dec 2026 15:36:02 +0100
+Subject: [PATCH] media: cedrus: h264 enc: add the A10/A20 variant
+
+The A10/A20 VE has an H.264 encoder. Its registers differ from the
+other variants in these points (from the Allwinner CedarX library for
+the A20 and from hardware tests):
+
+- VE_MODE is 0x0003000b for an encode job.
+- VE_RESET has no sync-idle bits, so do not poll them.
+- A put-bits command sets STATUS to non-zero when it is done. Wait for
+  that instead of the PUT_BITS_READY bit.
+- Do not write an empty command to STARTTRIG, the length and statistics
+  registers, the scaler size, the cyclic intra refresh or register
+  0x9c. Clear the pending STATUS bits before the trigger.
+- PARA1 has two QP fields and the chroma QP offset. PARA2 is 0. ME_PARA
+  enables deblocking write-back and fine motion search level 2, and
+  disables motion estimation for intra pictures. ME_INFO is 0x2800.
+- The MB info, deblocking, sub-pixel and reconstruction buffers must be
+  larger.
+- The QP controls have the range 2 to 47. The loop filter controls
+  allow only the enabled filter with the default offsets, because the
+  deblocking bits of PARA0 are not known.
+- Width is 64 to 1920, height 16 to 1088, and the input stride is at
+  most 255 macroblocks.
+- A put-bits command that times out fails the job, because the header
+  is then broken. The remaining put-bits commands of the job are
+  skipped.
+- After an error, only a VE reset recovers the encoder. A decode job
+  after an encode job times out unless the VE is reset between them, so
+  reset the VE when the job type changes, and before the first job after
+  probe or resume.
+
+Rate control is not supported. The encoder uses a fixed QP, and the
+bitrate controls have no effect.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/staging/media/sunxi/cedrus/cedrus.c   |   8 +-
+ drivers/staging/media/sunxi/cedrus/cedrus.h   |  15 ++
+ .../staging/media/sunxi/cedrus/cedrus_dec.c   |  12 +
+ .../media/sunxi/cedrus/cedrus_enc_h264.c      | 215 ++++++++++++++++--
+ .../staging/media/sunxi/cedrus/cedrus_hw.c    |   5 +
+ .../staging/media/sunxi/cedrus/cedrus_regs.h  |   6 +
+ 6 files changed, 234 insertions(+), 27 deletions(-)
+
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.c b/drivers/staging/media/sunxi/cedrus/cedrus.c
+index 2bd3b98..bf912ff 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.c
+@@ -711,11 +711,13 @@ static const struct cedrus_variant sun4i_a10_cedrus_variant = {
+ 	.capabilities	= CEDRUS_CAPABILITY_MPEG2_DEC |
+ 			  CEDRUS_CAPABILITY_JPEG_DEC |
+ 			  CEDRUS_CAPABILITY_H264_DEC |
+-			  CEDRUS_CAPABILITY_VP8_DEC,
++			  CEDRUS_CAPABILITY_VP8_DEC |
++			  CEDRUS_CAPABILITY_H264_ENC,
+ 	.mod_rate	= 320000000,
+ 	.mod_rate_at_resume = true,
+ 	.dma_window	= SZ_256M,
+ 	.jpeg_420_only	= true,
++	.enc_a20	= true,
+ };
+ 
+ static const struct cedrus_variant sun5i_a13_cedrus_variant = {
+@@ -729,11 +731,13 @@ static const struct cedrus_variant sun7i_a20_cedrus_variant = {
+ 	.capabilities	= CEDRUS_CAPABILITY_MPEG2_DEC |
+ 			  CEDRUS_CAPABILITY_JPEG_DEC |
+ 			  CEDRUS_CAPABILITY_H264_DEC |
+-			  CEDRUS_CAPABILITY_VP8_DEC,
++			  CEDRUS_CAPABILITY_VP8_DEC |
++			  CEDRUS_CAPABILITY_H264_ENC,
+ 	.mod_rate	= 320000000,
+ 	.mod_rate_at_resume = true,
+ 	.dma_window	= SZ_256M,
+ 	.jpeg_420_only	= true,
++	.enc_a20	= true,
+ };
+ 
+ static const struct cedrus_variant sun8i_a33_cedrus_variant = {
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.h b/drivers/staging/media/sunxi/cedrus/cedrus.h
+index b9b6706..552e691 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
+@@ -203,6 +203,8 @@ struct cedrus_variant {
+ 	bool		quirk_no_sram;
+ 	u8		enc_addr_shift;
+ 	bool		enc_size_8px;
++	/* A10/A20 encoder: mode 0xb, blob register layouts, no VE_RESET. */
++	bool		enc_a20;
+ 	/*
+ 	 * The A10/A20 VE ignores VE_DEC_MPEG_CTRL_JPEG_FORCE_420 and writes 4:2:2
+ 	 * and 4:4:4 JPEGs as tiled 4:2:2, twice the chroma that NV12_32L32 has
+@@ -254,6 +256,11 @@ struct cedrus_dev {
+ 	unsigned int		capabilities;
+ 	u8			enc_addr_shift;
+ 	bool			enc_size_8px;
++	bool			enc_a20;
++	/* A10/A20: role of the last job (-1 none, 0 decoder, 1 encoder). */
++	int			last_job_role;
++	/* A10/A20: a put-bits command of the current job timed out. */
++	bool			enc_put_bits_timeout;
+ 	unsigned int		resume_mod_rate;
+ 	u64			dma_window;
+ 	bool			jpeg_420_only;
+@@ -291,6 +298,14 @@ static inline int cedrus_poll(struct cedrus_dev *dev, u32 reg, u32 bits)
+ 					 (value & bits) == bits, 10, 1000);
+ }
+ 
++static inline int cedrus_poll_nonzero(struct cedrus_dev *dev, u32 reg)
++{
++	u32 value;
++
++	return readl_poll_timeout_atomic(dev->base + reg, value, value,
++					 10, 1000);
++}
++
+ static inline u32 cedrus_wait_for(struct cedrus_dev *dev, u32 reg, u32 flag)
+ {
+ 	u32 value;
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_dec.c b/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
+index 2611cf0..d6c6775 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
+@@ -13,6 +13,8 @@
+  * Marek Szyprowski, <m.szyprowski@samsung.com>
+  */
+ 
++#include <linux/reset.h>
++
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-ioctl.h>
+ #include <media/v4l2-event.h>
+@@ -76,6 +78,16 @@ void cedrus_device_run(void *priv)
+ {
+ 	struct cedrus_ctx *ctx = priv;
+ 
++	/*
++	 * A10/A20: decode jobs time out when they follow encode jobs
++	 * (interleaved sessions), so reset the VE whenever the role changes,
++	 * and before the first job, which may find the VE in any state.
++	 */
++	if (ctx->dev->enc_a20 && ctx->dev->last_job_role != ctx->is_encoder) {
++		reset_control_reset(ctx->dev->rstc);
++		ctx->dev->last_job_role = ctx->is_encoder;
++	}
++
+ 	if (ctx->is_encoder) {
+ 		cedrus_enc_device_run(ctx);
+ 		return;
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+index 80234bb..b5545c2 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+@@ -14,6 +14,7 @@
+ #include <linux/gcd.h>
+ #include <linux/interrupt.h>
+ #include <linux/pm_runtime.h>
++#include <linux/reset.h>
+ #include <linux/sizes.h>
+ #include <linux/types.h>
+ #include <linux/version.h>
+@@ -241,6 +242,23 @@ static u8 cedrus_enc_h264_disable_deblocking_filter_idc(int value)
+ static void cedrus_enc_h264_coded_append(struct cedrus_dev *dev,
+ 					 unsigned int value, unsigned int count)
+ {
++	if (dev->enc_a20) {
++		/* The job fails anyway: do not wait for a stalled VE again. */
++		if (dev->enc_put_bits_timeout)
++			return;
++
++		/* The A20 blob busy-waits for a non-zero status after each put. */
++		cedrus_write(dev, VE_ENC_AVC_PUTBITSDATA_REG, value);
++		cedrus_write(dev, VE_ENC_AVC_STARTTRIG_REG,
++			     VE_ENC_AVC_STARTTRIG_NUM_BITS(count) |
++			     VE_ENC_AVC_STARTTRIG_TYPE_PUT_BITS);
++		if (cedrus_poll_nonzero(dev, VE_ENC_AVC_STATUS_REG)) {
++			dev_warn_ratelimited(dev->dev, "put-bits timeout\n");
++			dev->enc_put_bits_timeout = true;
++		}
++		return;
++	}
++
+ 	cedrus_poll(dev, VE_ENC_AVC_STATUS_REG,
+ 		    VE_ENC_AVC_STATUS_PUT_BITS_READY);
+ 
+@@ -532,6 +550,15 @@ static int cedrus_enc_h264_buffer_setup(struct cedrus_ctx *cedrus_ctx,
+ 
+ 	h264_buffer->subpix_size = subpix_size_width * subpix_size_height;
+ 
++	/*
++	 * A10/A20 blob: the sub-pixel buffer is a quarter-size luma plane of
++	 * the 64x64-aligned picture, several times the size above.
++	 */
++	if (cedrus_ctx->dev->enc_a20)
++		h264_buffer->subpix_size = max(h264_buffer->subpix_size,
++					       ALIGN(width_mbs * 16, 64) *
++					       ALIGN(height_mbs * 16, 64) / 4);
++
+ 	h264_buffer->subpix = cedrus_dma_alloc(cedrus_ctx->dev,
+ 					       h264_buffer->subpix_size,
+ 					       &h264_buffer->subpix_dma,
+@@ -548,6 +575,16 @@ static int cedrus_enc_h264_buffer_setup(struct cedrus_ctx *cedrus_ctx,
+ 				       ALIGN(DIV_ROUND_UP(height_mbs, 2), 4) *
+ 				       16;
+ 
++	/* A10/A20 blob: luma align32(W)*align32(H), chroma align32(W)*align64(H)/2. */
++	if (cedrus_ctx->dev->enc_a20) {
++		h264_buffer->rec_luma_size = max(h264_buffer->rec_luma_size,
++						 ALIGN(width_mbs * 16, 32) *
++						 ALIGN(height_mbs * 16, 32));
++		h264_buffer->rec_chroma_size = max(h264_buffer->rec_chroma_size,
++						   ALIGN(width_mbs * 16, 32) *
++						   ALIGN(height_mbs * 16, 64) / 2);
++	}
++
+ 	h264_buffer->rec_size = ALIGN(h264_buffer->rec_luma_size +
+ 				      h264_buffer->rec_chroma_size, SZ_4K);
+ 
+@@ -604,6 +641,10 @@ static int cedrus_enc_h264_setup(struct cedrus_ctx *cedrus_ctx)
+ 	/* Macroblock Information Buffer */
+ 
+ 	h264_ctx->mb_info_size = DIV_ROUND_UP(h264_ctx->width_mbs, 32) * SZ_4K;
++	/* A10/A20 blob: 12 bytes per pixel column. */
++	if (cedrus_ctx->dev->enc_a20)
++		h264_ctx->mb_info_size = max(h264_ctx->mb_info_size,
++					     PAGE_ALIGN(h264_ctx->width_mbs * 16 * 12));
+ 	h264_ctx->mb_info = cedrus_dma_alloc(cedrus_ctx->dev,
+ 					     h264_ctx->mb_info_size,
+ 					     &h264_ctx->mb_info_dma, GFP_KERNEL,
+@@ -623,6 +664,10 @@ static int cedrus_enc_h264_setup(struct cedrus_ctx *cedrus_ctx)
+ 	}
+ 
+ 	h264_ctx->deblk_size = ALIGN(max_t(unsigned int, SZ_64K, h264_ctx->width_mbs * 256), SZ_4K);
++	/* A10/A20 blob: 24 bytes per pixel column. */
++	if (cedrus_ctx->dev->enc_a20)
++		h264_ctx->deblk_size = max(h264_ctx->deblk_size,
++					   PAGE_ALIGN(h264_ctx->width_mbs * 16 * 24));
+ 	h264_ctx->deblk = cedrus_dma_alloc(cedrus_ctx->dev,
+ 					   h264_ctx->deblk_size,
+ 					   &h264_ctx->deblk_dma, GFP_KERNEL,
+@@ -1203,10 +1248,11 @@ static void cedrus_enc_h264_job_configure_headers(struct cedrus_ctx *ctx)
+ 	/* Enable emulation-prevention 0x3 byte. */
+ 	cedrus_enc_h264_coded_eptb(dev, 1);
+ 
+-	/* Wait for sync idle. */
+-	cedrus_poll(dev, VE_RESET_REG,
+-		    VE_RESET_CACHE_SYNC_IDLE |
+-		    VE_RESET_SYNC_IDLE);
++	/* Wait for sync idle (the A10/A20 have no such bits in VE_RESET). */
++	if (!dev->enc_a20)
++		cedrus_poll(dev, VE_RESET_REG,
++			    VE_RESET_CACHE_SYNC_IDLE |
++			    VE_RESET_SYNC_IDLE);
+ }
+ 
+ static int cedrus_enc_h264_job_configure(struct cedrus_ctx *cedrus_ctx)
+@@ -1223,7 +1269,9 @@ static int cedrus_enc_h264_job_configure(struct cedrus_ctx *cedrus_ctx)
+ 	dma_addr_t addr;
+ 	u32 value;
+ 
+-	cedrus_write(dev, VE_ENC_AVC_STARTTRIG_REG, 0);
++	/* Neither the A20 blob nor other A20 encoders issue an empty command. */
++	if (!dev->enc_a20)
++		cedrus_write(dev, VE_ENC_AVC_STARTTRIG_REG, 0);
+ 
+ 	/* Configure coded buffer. */
+ 
+@@ -1236,14 +1284,22 @@ static int cedrus_enc_h264_job_configure(struct cedrus_ctx *cedrus_ctx)
+ 
+ 	cedrus_write(dev, VE_ENC_AVC_STM_BIT_MAX_REG, size * 8);
+ 
+-	cedrus_write(dev, VE_ENC_AVC_STM_BIT_LEN_REG, 0);
+-	cedrus_write(dev, VE_ENC_AVC_HEADER_BITS_REG, 0);
+-	cedrus_write(dev, VE_ENC_AVC_RESIDUAL_BITS_REG, 0);
++	/* The A20 only reads these (bit length follows the bit offset). */
++	if (!dev->enc_a20) {
++		cedrus_write(dev, VE_ENC_AVC_STM_BIT_LEN_REG, 0);
++		cedrus_write(dev, VE_ENC_AVC_HEADER_BITS_REG, 0);
++		cedrus_write(dev, VE_ENC_AVC_RESIDUAL_BITS_REG, 0);
++	}
+ 
+ 	/* Produce H.264 headers. */
+ 
++	dev->enc_put_bits_timeout = false;
+ 	cedrus_enc_h264_job_configure_headers(cedrus_ctx);
+ 
++	/* A10/A20: a header with a lost put-bits command is broken. */
++	if (dev->enc_put_bits_timeout)
++		return -EIO;
++
+ 	/* Configure macroblock info buffer. */
+ 
+ 	cedrus_write(dev, VE_ENC_AVC_MB_INFO_ADDR_REG, h264_ctx->mb_info_dma >> dev->enc_addr_shift);
+@@ -1293,11 +1349,13 @@ static int cedrus_enc_h264_job_configure(struct cedrus_ctx *cedrus_ctx)
+ 	/* Configure deblocking filter buffer. */
+ 
+ 	cedrus_write(dev, VE_ENC_AVC_DEBLK_ADDR_REG, h264_ctx->deblk_dma >> dev->enc_addr_shift);
+-	cedrus_write(dev, VE_ENGINE_ENC_H264_BASE + 0x9c, h264_ctx->aux_b9c_dma >> dev->enc_addr_shift);
++	if (!dev->enc_a20)
++		cedrus_write(dev, VE_ENGINE_ENC_H264_BASE + 0x9c, h264_ctx->aux_b9c_dma >> dev->enc_addr_shift);
+ 
+-	/* Configure cyclic intra refresh. */
++	/* Configure cyclic intra refresh (not on the A10/A20). */
+ 
+-	cedrus_write(dev, VE_ENC_AVC_CYCLIC_INTRA_REFRESH_REG, 0);
++	if (!dev->enc_a20)
++		cedrus_write(dev, VE_ENC_AVC_CYCLIC_INTRA_REFRESH_REG, 0);
+ 
+ 	/* Configure encode parameters. */
+ 
+@@ -1329,6 +1387,32 @@ static int cedrus_enc_h264_job_configure(struct cedrus_ctx *cedrus_ctx)
+ 
+ 	cedrus_write(dev, VE_ENC_AVC_PARA0_REG, value);
+ 
++	if (dev->enc_a20) {
++		/* Values and layout of the A20 blob. */
++		cedrus_write(dev, VE_ENC_AVC_PARA1_REG,
++			     VE_ENC_AVC_PARA1_A20_QP_CHROMA_OFFSET(job->chroma_qp_index_offset) |
++			     VE_ENC_AVC_PARA1_A20_QP_HI(job->qp) |
++			     VE_ENC_AVC_PARA1_A20_QP(job->qp));
++
++		cedrus_write(dev, VE_ENC_AVC_PARA2_REG, 0);
++
++		/*
++		 * MV write-back stays enabled (the MV buffer is programmed);
++		 * motion estimation is only disabled for intra frames.
++		 */
++		value = VE_ENC_AVC_ME_PARA_DEBLK_TO_DRAM |
++			VE_ENC_AVC_ME_PARA_FME_SEARCH_LEVEL(2);
++		if (job->frame_type != CEDRUS_ENC_H264_FRAME_TYPE_P)
++			value |= VE_ENC_AVC_ME_PARA_ME_DIS;
++		cedrus_write(dev, VE_ENC_AVC_ME_PARA_REG, value);
++
++		cedrus_write(dev, VE_ENC_AVC_OVERTIME_MB_REG, 0);
++		cedrus_write(dev, VE_ENC_AVC_ME_INFO_REG,
++			     VE_ENC_AVC_ME_INFO_A20_VALUE);
++
++		return 0;
++	}
++
+ 	stride_mbs_div_48 = DIV_ROUND_UP(pix_format->bytesperline / 16, 48);
+ 
+ 	cedrus_write(dev, VE_ENC_AVC_PARA1_REG,
+@@ -1371,6 +1455,14 @@ static void cedrus_enc_h264_job_trigger(struct cedrus_ctx *ctx)
+ {
+ 	struct cedrus_dev *dev = ctx->dev;
+ 
++	/* The A20 blob clears pending status bits right before starting. */
++	if (dev->enc_a20)
++		cedrus_write(dev, VE_ENC_AVC_STATUS_REG,
++			     cedrus_read(dev, VE_ENC_AVC_STATUS_REG) |
++			     VE_ENC_AVC_STATUS_OVERTIME_MB |
++			     VE_ENC_AVC_STATUS_STALL |
++			     VE_ENC_AVC_STATUS_FINISH);
++
+ 	/* Enable interrupt. */
+ 
+ 	cedrus_write(dev, VE_ENC_AVC_INT_EN_REG,
+@@ -1661,6 +1753,27 @@ static const struct v4l2_frmsize_stepwise cedrus_enc_h264_frmsize = {
+ 	.step_height	= 16,
+ };
+ 
++/*
++ * A10/A20: up to 1080p (the ISP stride field ends at 4080 bytes); pictures
++ * less than 4 macroblocks wide never finish.
++ */
++static const struct v4l2_frmsize_stepwise cedrus_enc_h264_frmsize_a20 = {
++	.min_width	= 64,
++	.max_width	= 1920,
++	.step_width	= 16,
++
++	.min_height	= 16,
++	.max_height	= 1088,
++	.step_height	= 16,
++};
++
++static const struct v4l2_frmsize_stepwise *
++cedrus_enc_frmsize(struct cedrus_dev *dev)
++{
++	return dev->enc_a20 ? &cedrus_enc_h264_frmsize_a20 :
++			      &cedrus_enc_h264_frmsize;
++}
++
+ 
+ /* Controls */
+ 
+@@ -1689,6 +1802,13 @@ static void cedrus_enc_mode_configure(struct cedrus_dev *dev)
+ {
+ 	u32 value;
+ 
++	/* A10/A20: the blob writes 0x0003000b before every frame. */
++	if (dev->enc_a20) {
++		cedrus_write(dev, VE_MODE,
++			     VE_MODE_DDR_MODE_BW_128 | VE_MODE_ENC_A20);
++		return;
++	}
++
+ 	/* Disable encoder. */
+ 	value = cedrus_read(dev, VE_MODE);
+ 	value &= ~(VE_MODE_ENC_ENABLE | VE_MODE_ENC_ISP_ENABLE);
+@@ -1732,9 +1852,10 @@ static int cedrus_enc_picture_configure(struct cedrus_ctx *ctx)
+ 		     VE_ISP_PIC_INFO_WIDTH_MBS(w_units) |
+ 		     VE_ISP_PIC_INFO_HEIGHT_MBS(h_units));
+ 
+-	cedrus_write(dev, VE_ISP_SCALER_SIZE_REG,
+-		     VE_ISP_SCALER_SIZE_HEIGHT_MBS(h_units) |
+-		     VE_ISP_SCALER_SIZE_WIDTH_MBS(w_units));
++	if (!dev->enc_a20)
++		cedrus_write(dev, VE_ISP_SCALER_SIZE_REG,
++			     VE_ISP_SCALER_SIZE_HEIGHT_MBS(h_units) |
++			     VE_ISP_SCALER_SIZE_WIDTH_MBS(w_units));
+ 
+ 	if (dev->enc_size_8px)
+ 		cedrus_write(dev, VE_ENGINE_ENC_H264_BASE + 0x0,
+@@ -1887,6 +2008,10 @@ void cedrus_enc_device_run(struct cedrus_ctx *ctx)
+ 	return;
+ 
+ err:
++	/* A10/A20: reset the VE before the next job. */
++	if (dev->enc_a20)
++		dev->last_job_role = -1;
++
+ 	cedrus_enc_job_done(ctx, VB2_BUF_STATE_ERROR);
+ }
+ 
+@@ -1905,6 +2030,10 @@ irqreturn_t cedrus_enc_irq(struct cedrus_ctx *ctx)
+ 	state = (status == CEDRUS_IRQ_ERROR) ?
+ 		VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE;
+ 
++	/* A10/A20: a stalled VE is only recovered by a reset. */
++	if (status == CEDRUS_IRQ_ERROR && ctx->dev->enc_a20)
++		reset_control_reset(ctx->dev->rstc);
++
+ 	cedrus_enc_h264_job_finish(ctx, state);
+ 	cedrus_enc_job_done(ctx, state);
+ 
+@@ -1913,16 +2042,21 @@ irqreturn_t cedrus_enc_irq(struct cedrus_ctx *ctx)
+ 
+ /* Format helpers */
+ 
+-static void cedrus_enc_prepare_src_fmt(struct v4l2_pix_format *pix)
++static void cedrus_enc_prepare_src_fmt(struct cedrus_dev *dev,
++				       struct v4l2_pix_format *pix)
+ {
+ 	unsigned int width = pix->width;
+ 	unsigned int height = pix->height;
+ 	unsigned int bytesperline = pix->bytesperline;
++	unsigned int max_bpl;
+ 
+ 	v4l2_apply_frmsize_constraints(&width, &height,
+-				       &cedrus_enc_h264_frmsize);
++				       cedrus_enc_frmsize(dev));
++
++	/* A10/A20: the ISP input stride field ends at 255 macroblocks. */
++	max_bpl = dev->enc_a20 ? 255 * 16 : 32 * width;
+ 
+-	if (bytesperline < width || bytesperline > (32 * width))
++	if (bytesperline < width || bytesperline > max_bpl)
+ 		bytesperline = width;
+ 
+ 	bytesperline = ALIGN(bytesperline, 16);
+@@ -2026,7 +2160,7 @@ static int cedrus_enc_g_fmt_cap(struct file *file, void *priv,
+ static int cedrus_enc_try_fmt_out(struct file *file, void *priv,
+ 				  struct v4l2_format *f)
+ {
+-	cedrus_enc_prepare_src_fmt(&f->fmt.pix);
++	cedrus_enc_prepare_src_fmt(video_drvdata(file), &f->fmt.pix);
+ 	return 0;
+ }
+ 
+@@ -2048,7 +2182,7 @@ static int cedrus_enc_s_fmt_out(struct file *file, void *priv,
+ 	if (vb2_is_busy(vq))
+ 		return -EBUSY;
+ 
+-	cedrus_enc_prepare_src_fmt(&f->fmt.pix);
++	cedrus_enc_prepare_src_fmt(ctx->dev, &f->fmt.pix);
+ 	ctx->src_fmt = f->fmt.pix;
+ 	cedrus_enc_reset_selection(ctx);
+ 
+@@ -2091,7 +2225,7 @@ static int cedrus_enc_enum_framesizes(struct file *file, void *priv,
+ 		return -EINVAL;
+ 
+ 	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+-	fsize->stepwise = cedrus_enc_h264_frmsize;
++	fsize->stepwise = *cedrus_enc_frmsize(video_drvdata(file));
+ 
+ 	return 0;
+ }
+@@ -2099,6 +2233,9 @@ static int cedrus_enc_enum_framesizes(struct file *file, void *priv,
+ static int cedrus_enc_enum_frameintervals(struct file *file, void *priv,
+ 					  struct v4l2_frmivalenum *fival)
+ {
++	const struct v4l2_frmsize_stepwise *frmsize =
++		cedrus_enc_frmsize(video_drvdata(file));
++
+ 	if (fival->index > 0)
+ 		return -EINVAL;
+ 
+@@ -2106,10 +2243,10 @@ static int cedrus_enc_enum_frameintervals(struct file *file, void *priv,
+ 	    fival->pixel_format != V4L2_PIX_FMT_H264)
+ 		return -EINVAL;
+ 
+-	if (fival->width < cedrus_enc_h264_frmsize.min_width ||
+-	    fival->width > cedrus_enc_h264_frmsize.max_width ||
+-	    fival->height < cedrus_enc_h264_frmsize.min_height ||
+-	    fival->height > cedrus_enc_h264_frmsize.max_height)
++	if (fival->width < frmsize->min_width ||
++	    fival->width > frmsize->max_width ||
++	    fival->height < frmsize->min_height ||
++	    fival->height > frmsize->max_height)
+ 		return -EINVAL;
+ 
+ 	fival->type = V4L2_FRMIVAL_TYPE_CONTINUOUS;
+@@ -2627,6 +2764,32 @@ static int cedrus_enc_queue_init(void *priv, struct vb2_queue *src_vq,
+ 
+ /* File operations */
+ 
++/*
++ * A10/A20: the deblocking bits of PARA0 are unknown, so the filter stays
++ * enabled with the default offsets. The QP range is the range of the blob
++ * and of cedrus264 (2..47).
++ */
++static void cedrus_enc_h264_ctrl_config_a20(struct v4l2_ctrl_config *cfg)
++{
++	switch (cfg->id) {
++	case V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_MODE:
++		cfg->max = V4L2_MPEG_VIDEO_H264_LOOP_FILTER_MODE_ENABLED;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_ALPHA:
++	case V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_BETA:
++		cfg->min = 0;
++		cfg->max = 0;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_MIN_QP:
++	case V4L2_CID_MPEG_VIDEO_H264_MAX_QP:
++	case V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP:
++	case V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP:
++		cfg->min = 2;
++		cfg->max = 47;
++		break;
++	}
++}
++
+ static int cedrus_enc_init_ctrls(struct cedrus_ctx *ctx)
+ {
+ 	struct v4l2_ctrl_handler *hdl = &ctx->hdl;
+@@ -2650,6 +2813,8 @@ static int cedrus_enc_init_ctrls(struct cedrus_ctx *ctx)
+ 		struct v4l2_ctrl_config cfg = cedrus_enc_h264_ctrl_configs[i];
+ 
+ 		cfg.ops = &cedrus_enc_ctrl_ops;
++		if (ctx->dev->enc_a20)
++			cedrus_enc_h264_ctrl_config_a20(&cfg);
+ 		ctx->enc->ctrls[i] = v4l2_ctrl_new_custom(hdl, &cfg, ctx);
+ 		if (hdl->error) {
+ 			ret = hdl->error;
+@@ -2703,7 +2868,7 @@ static int cedrus_enc_open(struct file *file)
+ 
+ 	ctx->src_fmt.width = 1280;
+ 	ctx->src_fmt.height = 720;
+-	cedrus_enc_prepare_src_fmt(&ctx->src_fmt);
++	cedrus_enc_prepare_src_fmt(dev, &ctx->src_fmt);
+ 	cedrus_enc_reset_selection(ctx);
+ 	cedrus_enc_prepare_dst_fmt(ctx, &ctx->dst_fmt);
+ 
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+index fcfea48..315bbe3 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+@@ -250,6 +250,9 @@ int cedrus_hw_suspend(struct device *device)
+ 
+ 	reset_control_assert(dev->rstc);
+ 
++	/* A10/A20: reset the VE again before the first job after resume. */
++	dev->last_job_role = -1;
++
+ 	return 0;
+ }
+ 
+@@ -375,6 +378,8 @@ int cedrus_hw_probe(struct cedrus_dev *dev)
+ 	dev->capabilities = variant->capabilities;
+ 	dev->enc_addr_shift = variant->enc_addr_shift;
+ 	dev->enc_size_8px = variant->enc_size_8px;
++	dev->enc_a20 = variant->enc_a20;
++	dev->last_job_role = -1;
+ 	if (variant->mod_rate_at_resume)
+ 		dev->resume_mod_rate = variant->mod_rate;
+ 	dev->dma_window = variant->dma_window;
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_regs.h b/drivers/staging/media/sunxi/cedrus/cedrus_regs.h
+index f33c5e0..81e3c61 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_regs.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_regs.h
+@@ -48,6 +48,7 @@
+ #define VE_MODE_COMPRESS_MODE_LOSSLESS		(0x00 << 4)
+ #define VE_MODE_COMPRESS_MODE_AFBC		(0x01 << 4)
+ #define VE_MODE_DISABLED			(0x07 << 0)
++#define VE_MODE_ENC_A20				(0x0b << 0)
+ #define VE_MODE_DEC_H265			(0x04 << 0)
+ #define VE_MODE_DEC_H264			(0x01 << 0)
+ #define VE_MODE_DEC_MPEG			(0x00 << 0)
+@@ -832,6 +833,10 @@
+ #define VE_ENC_AVC_PARA1_DYNAMIC_ME_EN		BIT(8)
+ #define VE_ENC_AVC_PARA1_RC_MODE_FIXED		(0 << 6)
+ #define VE_ENC_AVC_PARA1_FIXED_QP(v)		SHIFT_AND_MASK_BITS(v, 5, 0)
++/* A10/A20 layout (blob): two QP fields, no stride or RC mode. */
++#define VE_ENC_AVC_PARA1_A20_QP_CHROMA_OFFSET(v)	SHIFT_AND_MASK_BITS(v, 18, 16)
++#define VE_ENC_AVC_PARA1_A20_QP_HI(v)		SHIFT_AND_MASK_BITS(v, 13, 8)
++#define VE_ENC_AVC_PARA1_A20_QP(v)		SHIFT_AND_MASK_BITS(v, 5, 0)
+ 
+ #define VE_ENC_AVC_PARA2_REG			(VE_ENGINE_ENC_H264_BASE + 0xc)
+ 
+@@ -933,6 +938,7 @@
+ #define VE_ENC_AVC_HEADER_BITS_REG		(VE_ENGINE_ENC_H264_BASE + 0x58)
+ 
+ #define VE_ENC_AVC_ME_INFO_REG			(VE_ENGINE_ENC_H264_BASE + 0x5c)
++#define VE_ENC_AVC_ME_INFO_A20_VALUE		0x2800	/* written by the A20 blob */
+ #define VE_ENC_AVC_MV_BUF_ADDR_REG		(VE_ENGINE_ENC_H264_BASE + 0x60)
+ 
+ #define VE_ENC_AVC_STM_START_ADDR_REG		(VE_ENGINE_ENC_H264_BASE + 0x80)

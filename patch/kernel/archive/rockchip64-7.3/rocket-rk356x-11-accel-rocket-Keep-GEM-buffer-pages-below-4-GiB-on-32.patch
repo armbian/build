@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Midgy BALON <midgy971@gmail.com>
+Date: Thu, 17 Dec 2026 01:17:33 +0100
+Subject: accel: rocket: Keep GEM buffer pages below 4 GiB on 32-bit NPU SoCs
+
+On RK3568 the NPU AXI master is 32-bit: physical addresses above 4 GiB
+are truncated when the NPU fetches a buffer through the IOMMU, which
+surfaces as DMA read errors and a wedged CNA on boards with more than
+4 GiB of RAM. Constrain the shmem page allocation to low memory when
+the SoC's dma_bits is 32.
+
+Read dma_bits from the soc_data cached in the DRM device rather than
+through the cores array.  The cores array is now drmm-allocated, so it
+stays valid for as long as the DRM device (i.e. while any fd is open),
+which also makes the reset-pending check in create_bo and the
+postclose detach loop safe against unbind.
+
+Without CONFIG_ZONE_DMA32, GFP_DMA32 maps to ZONE_NORMAL and pages can
+land above 4 GiB, which drm_gem_get_pages() BUG_ONs on when faulting
+them in; fall back to GFP_DMA when only ZONE_DMA exists, and fail with
+-ENOMEM when the kernel has no low-memory zone at all.
+
+Signed-off-by: Midgy BALON <midgy971@gmail.com>
+[backport to 7.3 + rk3576-npu-v18 + rk3588-npu-dvfs-v2: the cores array keeps the devicetree core count]
+---
+ drivers/accel/rocket/rocket_device.c |  3 +-
+ drivers/accel/rocket/rocket_gem.c    | 32 ++++++++++
+ 2 files changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/accel/rocket/rocket_device.c b/drivers/accel/rocket/rocket_device.c
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_device.c
++++ b/drivers/accel/rocket/rocket_device.c
+@@ -2,6 +2,7 @@
+ /* Copyright 2024-2025 Tomeu Vizoso <tomeu@tomeuvizoso.net> */
+ 
+ #include <drm/drm_drv.h>
++#include <drm/drm_managed.h>
+ #include <linux/array_size.h>
+ #include <linux/clk.h>
+ #include <linux/dma-mapping.h>
+@@ -30,7 +31,7 @@ struct rocket_device *rocket_device_init(struct platform_device *pdev,
+ 	rdev->hw_version = soc_data->hw_version;
+ 	rdev->max_cores = num_cores;
+ 
+-	rdev->cores = devm_kcalloc(dev, num_cores, sizeof(*rdev->cores), GFP_KERNEL);
++	rdev->cores = drmm_kzalloc(ddev, array_size(num_cores, sizeof(*rdev->cores)), GFP_KERNEL);
+ 	if (!rdev->cores)
+ 		return ERR_PTR(-ENOMEM);
+ 
+diff --git a/drivers/accel/rocket/rocket_gem.c b/drivers/accel/rocket/rocket_gem.c
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_gem.c
++++ b/drivers/accel/rocket/rocket_gem.c
+@@ -6,7 +6,9 @@
+ #include <drm/drm_timeout.h>
+ #include <drm/rocket_accel.h>
+ #include <linux/dma-mapping.h>
++#include <linux/fs.h>
+ #include <linux/iommu.h>
++#include <linux/pagemap.h>
+ 
+ #include "rocket_drv.h"
+ #include "rocket_gem.h"
+@@ -78,6 +80,36 @@ int rocket_ioctl_create_bo(struct drm_device *dev, void *data, struct drm_file *
+ 	if (IS_ERR(shmem_obj))
+ 		return PTR_ERR(shmem_obj);
+ 
++	/*
++	 * On SoCs whose NPU AXI master is 32-bit (dma_bits <= 32), the
++	 * physical pages backing a GEM buffer must stay below 4 GiB:
++	 * the NPU fetches them through the IOMMU and truncates addresses
++	 * above 4 GiB.  Constrain the shmem allocation before the pages
++	 * are faulted in by drm_gem_shmem_get_pages_sgt() below.  Use the
++	 * soc_data cached in the DRM device (refcounted, alive while any
++	 * fd is open).  The cores array is drmm-allocated for the same reason,
++	 * so the reset-pending check below is also safe against unbind.
++	 * Without CONFIG_ZONE_DMA32, GFP_DMA32 maps to ZONE_NORMAL and pages
++	 * can land above 4 GiB, which drm_gem_get_pages() BUG_ONs on when
++	 * faulting them in; fall back to GFP_DMA when only ZONE_DMA exists,
++	 * and fail with -ENOMEM when there is no low-memory zone at all.
++	 */
++	if (to_rocket_device(dev)->soc_data->dma_bits <= 32) {
++		struct address_space *mapping = shmem_obj->base.filp->f_mapping;
++		gfp_t mask = mapping_gfp_mask(mapping);
++
++		if (IS_ENABLED(CONFIG_ZONE_DMA32))
++			mask = (mask & ~(__GFP_DMA | __GFP_DMA32 | __GFP_HIGHMEM)) | GFP_DMA32;
++		else if (IS_ENABLED(CONFIG_ZONE_DMA))
++			mask = (mask & ~(__GFP_DMA | __GFP_DMA32 | __GFP_HIGHMEM)) | GFP_DMA;
++		else {
++			drm_gem_shmem_object_free(&shmem_obj->base);
++			return -ENOMEM;
++		}
++
++		mapping_set_gfp_mask(mapping, mask);
++	}
++
+ 	gem_obj = &shmem_obj->base;
+ 	rkt_obj = to_rocket_bo(gem_obj);
+ 
+-- 
+Armbian
+

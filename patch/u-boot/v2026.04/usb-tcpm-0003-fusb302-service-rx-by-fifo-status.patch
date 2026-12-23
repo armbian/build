@@ -1,0 +1,88 @@
+From 4afee292957ee238431110941424c7e71940fcde Mon Sep 17 00:00:00 2001
+From: Andres Cera <Andres.cera@hotmail.com>
+Date: Wed, 16 Dec 2026 20:45:21 -0500
+Subject: [PATCH 3/5] usb: tcpm: fusb302: Service RX by FIFO status
+
+TX_SUCCESS and GCRCSENT are latched bits, not packet counts. A
+GoodCRC, Accept and Source_Capabilities can arrive before one poll.
+Reading twice strands the offer. Conversely, a late interrupt can
+cause a read from an empty FIFO.
+
+Check RX_EMPTY on each poll while reception is enabled. Process one
+frame at a time so a synchronous transmit can return on GoodCRC
+before TCPM processes the response. Recheck on subsequent polls
+even without a new interrupt, and do not read after a received Hard
+Reset. As a nonempty FIFO alone does not imply a complete frame,
+defer while CC is active.
+
+Link: https://lore.kernel.org/u-boot/BL0PR07MB4132E9E10BEF2EB797AE968AFB5D2@BL0PR07MB4132.namprd07.prod.outlook.com/
+Signed-off-by: Andres Cera <Andres.cera@hotmail.com>
+---
+ drivers/usb/tcpm/fusb302.c | 38 +++++++++++++++++++++-----------------
+ 1 file changed, 21 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/usb/tcpm/fusb302.c b/drivers/usb/tcpm/fusb302.c
+index c0f143f8..6632895a 100644
+--- a/drivers/usb/tcpm/fusb302.c
++++ b/drivers/usb/tcpm/fusb302.c
+@@ -1166,6 +1166,7 @@ static void fusb302_interrupt_handle(struct udevice *dev)
+ 	u8 interrupta;
+ 	u8 interruptb;
+ 	u8 status0;
++	u8 status1;
+ 	bool vbus_present;
+ 	bool comp_result;
+ 	bool intr_togdone;
+@@ -1256,15 +1257,6 @@ static void fusb302_interrupt_handle(struct udevice *dev)
+ 		tcpm_pd_transmit_complete(dev, TCPC_TX_SUCCESS);
+ 	}
+ 
+-	if (interrupta & FUSB_REG_INTERRUPTA_TX_SUCCESS) {
+-		dev_dbg(dev, "IRQ: PD tx success\n");
+-		ret = fusb302_pd_read_message(dev, &pd_msg);
+-		if (ret) {
+-			dev_err(dev, "cannot read in PD message, ret=%d\n", ret);
+-			return;
+-		}
+-	}
+-
+ 	if (interrupta & FUSB_REG_INTERRUPTA_HARDRESET) {
+ 		dev_dbg(dev, "IRQ: PD received hardreset\n");
+ 		ret = fusb302_pd_reset(dev);
+@@ -1273,16 +1265,28 @@ static void fusb302_interrupt_handle(struct udevice *dev)
+ 			return;
+ 		}
+ 		tcpm_pd_hard_reset(dev);
++		return;
+ 	}
+ 
+-	if (interruptb & FUSB_REG_INTERRUPTB_GCRCSENT) {
+-		dev_dbg(dev, "IRQ: PD sent good CRC\n");
+-		ret = fusb302_pd_read_message(dev, &pd_msg);
+-		if (ret) {
+-			dev_err(dev, "cannot read in PD message, ret=%d\n", ret);
+-			return;
+-		}
+-	}
++	if (!chip->pd_rx_enabled || (interrupta & FUSB_REG_INTERRUPTA_HARDSENT))
++		return;
++
++	/*
++	 * TX_SUCCESS and GCRCSENT can coalesce. Check the FIFO on every
++	 * poll, then check for activity in case a frame is still arriving.
++	 * Consume one frame per poll: TCPM can poll recursively while
++	 * transmitting and must see GoodCRC before handling the response.
++	 */
++	ret = fusb302_i2c_read(dev, FUSB_REG_STATUS1, &status1);
++	if (ret || (status1 & FUSB_REG_STATUS1_RX_EMPTY))
++		return;
++	ret = fusb302_i2c_read(dev, FUSB_REG_STATUS0, &status0);
++	if (ret || (status0 & FUSB_REG_STATUS0_ACTIVITY))
++		return;
++
++	ret = fusb302_pd_read_message(dev, &pd_msg);
++	if (ret)
++		dev_err(dev, "cannot read in PD message, ret=%d\n", ret);
+ }
+ 
+ static void fusb302_poll_event(struct udevice *dev)

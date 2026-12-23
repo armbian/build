@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ricardo Pardini <ricardo@pardini.net>
+Date: Fri, 11 Dec 2026 14:31:41 +0100
+Subject: [PATCH] net: dwc_eth_qos_rockchip: Deassert resets of integrated PHY
+
+The integrated FEPHY on RK3538/RK3539 is held in reset (SRST_MACPHY)
+after power-on, so it does not answer on MDIO and phy_connect() fails:
+
+  => mii info
+  PHY 0x00: OUI = 0x0000, Model = 0x00, Rev = 0x00,  10baseT, HDX
+  [...]
+  PHY 0x1F: OUI = 0x0000, Model = 0x00, Rev = 0x00,  10baseT, HDX
+
+  => dhcp
+  Could not get PHY for ethernet@fdb50000: addr 2
+  phy_connect() failed
+  FAILED: -19
+
+VOCRU SOFTRST_CON1 reads 0x00000400 (SRST_MACPHY asserted) at the
+U-Boot prompt, while it reads 0x00000000 in Linux, where the MDIO core
+deasserts the resets of the PHY node when it probes the PHY. Clearing
+the bit by hand makes the PHY show up:
+
+  => mw.l 0xfd060a04 0x06000000
+  => mii info
+  PHY 0x02: OUI = 0x1A020, Model = 0x10, Rev = 0x01, 1000baseX, FDX
+
+The registers written by rk3538_set_clock_selection() (VO_GRF MAC_CON
+and RKMACPHY_CON0-2) match what Linux has on the same board, so the
+reset is the only missing piece.
+
+Deassert the reset controls of the PHY node, at probe time, when the
+PHY is integrated (phy-is-integrated), so that mdio/mii commands also
+work before the network is started. The RV1106 and RV1103B integrated
+PHY nodes reference SRST_MACPHY in the same way.
+
+Tested on a Mekotronics R35 (RK3539), booted over USB (MaskROM):
+
+  => dhcp
+  BOOTP broadcast 1
+  DHCP client bound to address 192.168.66.227 (6 ms)
+  => ping 192.168.66.1
+  Using ethernet@fdb50000 device
+  host 192.168.66.1 is alive
+---
+ drivers/net/dwc_eth_qos_rockchip.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/drivers/net/dwc_eth_qos_rockchip.c b/drivers/net/dwc_eth_qos_rockchip.c
+index 981e1959c61..8471f95e509 100644
+--- a/drivers/net/dwc_eth_qos_rockchip.c
++++ b/drivers/net/dwc_eth_qos_rockchip.c
+@@ -1379,6 +1379,20 @@ static int eqos_probe_resources_rk(struct udevice *dev)
+ 		data->integrated_phy = ofnode_read_bool(args.node,
+ 							"phy-is-integrated");
+ 
++	/*
++	 * An integrated PHY may be held in reset after power-on, and does not
++	 * answer on MDIO until its reset controls are deasserted.
++	 */
++	if (data->integrated_phy) {
++		struct reset_ctl phy_reset;
++
++		for (int i = 0; !reset_get_by_index_nodev(args.node, i,
++							  &phy_reset); i++) {
++			reset_deassert(&phy_reset);
++			reset_free(&phy_reset);
++		}
++	}
++
+ 	/* snps,reset props are deprecated, do bare minimum to support them */
+ 	if (dev_read_bool(dev, "snps,reset-active-low"))
+ 		reset_flags |= GPIOD_ACTIVE_LOW;

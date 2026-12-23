@@ -1,0 +1,99 @@
+#!/bin/bash
+#
+# Copyright (c) Authors: https://www.armbian.com/authors
+#
+# This file is licensed under the terms of the GNU General Public
+# License version 2. This program is licensed "as is" without any
+# warranty of any kind, whether express or implied.
+
+# Run a command. Install its package first when the command is missing.
+# /usr/local/bin/<command> links here, so it works in every shell.
+#
+# armbian-install-on-use --link            create the links, remove old ones
+# armbian-install-on-use --manages <cmd>   true if <cmd> installs on first use
+# armbian-install-on-use --available <cmd> true if <cmd> runs or apt can install it
+
+# command => package
+declare -A PACKAGES=(
+	[fastfetch]=fastfetch
+	[htop]=htop
+	[opencode]=opencode
+)
+
+SELF=/usr/lib/armbian/armbian-install-on-use
+LINKS=/usr/local/bin
+
+# The command on PATH that is not a link to this script
+real_command() {
+	local dir dirs
+	IFS=: read -ra dirs <<< "${PATH}"
+	for dir in "${dirs[@]}"; do
+		[[ -n "${dir}" && -x "${dir}/$1" && ! -d "${dir}/$1" ]] || continue
+		[[ "$(readlink -f "${dir}/$1")" == "${SELF}" ]] && continue
+		echo "${dir}/$1"
+		return 0
+	done
+	return 1
+}
+
+candidate() {
+	LC_ALL=C apt-cache policy "$1" 2> /dev/null | grep -q 'Candidate: [^(]'
+}
+
+install_package() {
+	local sudo=()
+	[[ "$(id -u)" -eq 0 ]] || sudo=(sudo)
+	"${sudo[@]}" apt-get install -y "$1" && return 0
+	# The package lists can be old
+	"${sudo[@]}" apt-get update && "${sudo[@]}" apt-get install -y "$1"
+}
+
+if [[ "${0##*/}" == "${SELF##*/}" ]]; then
+	case "$1" in
+		--link)
+			for link in "${LINKS}"/*; do
+				[[ -L "${link}" && "$(readlink "${link}")" == "${SELF}" ]] || continue
+				[[ -n "${PACKAGES[${link##*/}]}" ]] || rm -f "${link}"
+			done
+			mkdir -p "${LINKS}"
+			for command in "${!PACKAGES[@]}"; do
+				# Keep a local file of the same name
+				[[ -e "${LINKS}/${command}" || -L "${LINKS}/${command}" ]] || ln -s "${SELF}" "${LINKS}/${command}"
+			done
+			;;
+		--manages)
+			[[ -n "$2" && -n "${PACKAGES[$2]}" ]]
+			;;
+		--available)
+			[[ -n "$2" && -n "${PACKAGES[$2]}" ]] || exit 1
+			real_command "$2" > /dev/null || candidate "${PACKAGES[$2]}"
+			;;
+		*)
+			sed -n 's/^# \?//; 9,14p' "$0"
+			exit 1
+			;;
+	esac
+	exit
+fi
+
+command="${0##*/}"
+package="${PACKAGES[${command}]}"
+if real=$(real_command "${command}"); then
+	exec "${real}" "$@"
+fi
+if [[ -z "${package}" ]]; then
+	echo "${command}: command not found" >&2
+	exit 127
+fi
+
+echo "${command} is not installed. Installing package ${package}."
+if ! install_package "${package}"; then
+	echo "Cannot install ${package}." >&2
+	exit 127
+fi
+hash -r
+if real=$(real_command "${command}"); then
+	exec "${real}" "$@"
+fi
+echo "${package} is installed, but ${command} is missing." >&2
+exit 127

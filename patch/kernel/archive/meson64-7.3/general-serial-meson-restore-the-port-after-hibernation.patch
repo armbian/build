@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Igor Velkov <iav@iav.lv>
+Date: Sun, 13 Dec 2026 19:51:19 +0000
+Subject: serial: meson: Restore the port after hibernation
+
+meson_uart has no system sleep callbacks, so after resume from
+hibernation the UART registers stay as the kernel that loaded the
+image left them. On ODROID-HC4 that kernel does not open ttyAML0:
+AML_UART_CONTROL has RX_INT_EN and TX_INT_EN cleared, and
+AML_UART_MISC keeps an RX interrupt threshold of 15 bytes, which the
+driver never sets. The console prints, but input, SysRq included, is
+lost.
+
+Suspend and resume the ports with uart_suspend_port() and
+uart_resume_port(). With no_console_suspend the serial core resumes
+the console with set_termios() and start_rx() only, so add a
+start_rx(). For an open port it writes AML_UART_MISC with the values
+startup() uses, resets the RX FIFO and clears the error bits, as
+meson_uart_reset() does, to drop what was left from before the sleep,
+and enables the receiver and its interrupt. A closed port has no
+interrupt handler and is left alone. With no_console_suspend and
+start_rx() in place, the serial core also stops the console receiver
+on suspend.
+
+Tested on the ODROID-HC4 console: input works after 5 of 5
+hibernation cycles with no_console_suspend and 3 of 3 without it,
+0 of 4 before. s2idle and deep pass, 3 of 3 each. Other ports were
+not tested.
+
+Link: https://lore.kernel.org/r/20261218-b4-meson-uart-pm-v2-1-9ce0b456dc23@iav.lv
+Signed-off-by: Igor Velkov <iav@iav.lv>
+---
+ drivers/tty/serial/meson_uart.c | 40 ++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/drivers/tty/serial/meson_uart.c b/drivers/tty/serial/meson_uart.c
+index 111111111111..222222222222 100644
+--- a/drivers/tty/serial/meson_uart.c
++++ b/drivers/tty/serial/meson_uart.c
+@@ -122,6 +122,27 @@ static void meson_uart_stop_rx(struct uart_port *port)
+ 	writel(val, port->membase + AML_UART_CONTROL);
+ }
+ 
++static void meson_uart_start_rx(struct uart_port *port)
++{
++	u32 val;
++
++	/* A closed port has no handler for the RX interrupt */
++	if (!tty_port_initialized(&port->state->port))
++		return;
++
++	/* A hibernation restore leaves the IRQ thresholds of the boot stages */
++	writel(AML_UART_RECV_IRQ(1) | AML_UART_XMIT_IRQ(port->fifosize / 2),
++	       port->membase + AML_UART_MISC);
++
++	/* Drop the bytes and errors left from before the sleep */
++	val = readl(port->membase + AML_UART_CONTROL);
++	val &= ~(AML_UART_RX_RST | AML_UART_CLEAR_ERR);
++	writel(val | AML_UART_RX_RST | AML_UART_CLEAR_ERR,
++	       port->membase + AML_UART_CONTROL);
++	val |= AML_UART_RX_EN | AML_UART_RX_INT_EN;
++	writel(val, port->membase + AML_UART_CONTROL);
++}
++
+ static void meson_uart_shutdown(struct uart_port *port)
+ {
+ 	unsigned long flags;
+@@ -516,6 +537,7 @@ static const struct uart_ops meson_uart_ops = {
+ 	.start_tx	= meson_uart_start_tx,
+ 	.stop_tx	= meson_uart_stop_tx,
+ 	.stop_rx	= meson_uart_stop_rx,
++	.start_rx	= meson_uart_start_rx,
+ 	.startup	= meson_uart_startup,
+ 	.shutdown	= meson_uart_shutdown,
+ 	.set_termios	= meson_uart_set_termios,
+@@ -805,6 +827,23 @@ static void meson_uart_remove(struct platform_device *pdev)
+ 	uart_unregister_driver(uart_driver);
+ }
+ 
++static int meson_uart_suspend(struct device *dev)
++{
++	struct uart_port *port = dev_get_drvdata(dev);
++
++	return uart_suspend_port(meson_uart_current(port->private_data), port);
++}
++
++static int meson_uart_resume(struct device *dev)
++{
++	struct uart_port *port = dev_get_drvdata(dev);
++
++	return uart_resume_port(meson_uart_current(port->private_data), port);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(meson_uart_pm_ops, meson_uart_suspend,
++				meson_uart_resume);
++
+ static struct meson_uart_data meson_g12a_uart_data = {
+ 	.has_xtal_div2 = true,
+ };
+@@ -846,6 +885,7 @@ static  struct platform_driver meson_uart_platform_driver = {
+ 	.driver		= {
+ 		.name		= "meson_uart",
+ 		.of_match_table	= meson_uart_dt_match,
++		.pm		= pm_sleep_ptr(&meson_uart_pm_ops),
+ 	},
+ };
+ 
+-- 
+Armbian
+

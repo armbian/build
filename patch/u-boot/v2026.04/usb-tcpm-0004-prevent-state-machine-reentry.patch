@@ -1,0 +1,56 @@
+From b69985e1bee367ab84d9f818ef1d15bb7270fbfa Mon Sep 17 00:00:00 2001
+From: Andres Cera <Andres.cera@hotmail.com>
+Date: Wed, 16 Dec 2026 16:36:36 -0500
+Subject: [PATCH 4/5] usb: tcpm: Do not run the state machine from within
+ itself
+
+tcpm_queue_message() runs the state machine at once, and the transmit
+wait runs delayed work after every poll. Both can happen while the
+state machine is already running a state that waits for its own
+message to be sent. The nested pass then starts a second transmission
+before the first one completes, both waits share tx_complete, the
+current state is entered again, and the nested pass clears
+state_machine_running under the outer one.
+
+Leave a queued message to the running pass, which sends it once the
+current state returns, and run delayed work only from the polling
+loop.
+
+Link: https://lore.kernel.org/u-boot/BL0PR07MB4132220836596BB504741A32FB5D2@BL0PR07MB4132.namprd07.prod.outlook.com/
+Signed-off-by: Andres Cera <Andres.cera@hotmail.com>
+---
+ drivers/usb/tcpm/tcpm.c | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/usb/tcpm/tcpm.c b/drivers/usb/tcpm/tcpm.c
+index c8679615..a59337e2 100644
+--- a/drivers/usb/tcpm/tcpm.c
++++ b/drivers/usb/tcpm/tcpm.c
+@@ -165,8 +165,6 @@ static enum typec_cc_status tcpm_rp_cc(struct tcpm_port *port)
+ 	return TYPEC_CC_RP_DEF;
+ }
+ 
+-static void tcpm_check_and_run_delayed_work(struct udevice *dev);
+-
+ static bool tcpm_transmit_helper(struct udevice *dev)
+ {
+ 	const struct dm_tcpm_ops *drvops = dev_get_driver_ops(dev);
+@@ -174,7 +172,6 @@ static bool tcpm_transmit_helper(struct udevice *dev)
+ 
+ 	drvops->poll_event(dev);
+ 	udelay(500);
+-	tcpm_check_and_run_delayed_work(dev);
+ 	return port->tx_complete;
+ }
+ 
+@@ -483,7 +480,9 @@ static void tcpm_queue_message(struct udevice *dev,
+ 	struct tcpm_port *port = dev_get_uclass_plat(dev);
+ 
+ 	port->queued_message = message;
+-	mod_tcpm_delayed_work(dev, 0);
++	/* A running state machine sends it when the current state returns. */
++	if (!port->state_machine_running)
++		mod_tcpm_delayed_work(dev, 0);
+ }
+ 
+ enum pdo_err {
