@@ -230,9 +230,10 @@ run in parallel. When the server fails the backend probe, the build
 uses the disk alone. The probe writes to the store and does not wait for
 a level set read-only by `SCCACHE_<BACKEND>_RW_MODE=READ_ONLY`
 (`SCCACHE_LOCAL_RW_MODE` for the disk; GCS is read-only by default). A
-store set read-only in `SCCACHE_CONF` fails it:
-set `COMPILE_CACHE_SKIP_PROBE=yes` for one. See sccache's
-`docs/MultiLevel.md` for the other levels and write policies.
+read-only server without a chain fails the probe, and so does a store
+set read-only in `SCCACHE_CONF`: set `COMPILE_CACHE_SKIP_PROBE=yes` for
+one. See sccache's `docs/MultiLevel.md` for the other levels and write
+policies.
 
 ## DNS-SD discovery
 
@@ -271,6 +272,31 @@ avahi-publish-service sccache-redis  _sccache._tcp 6666 type=redis password=<pas
   `redis://`. Of several servers of one type, one is taken.
 - An S3 announcement without `bucket=` and a WebDAV `path=` without a
   leading `/` are ignored with a warning.
+
+## Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SCCACHE_DIR`, else `COMPILE_CACHE_DIR` | `${SRC}/cache/sccache` | Directory of the local disk cache, an absolute path. One build at a time uses it, a second one waits. |
+| `SCCACHE_CACHE_SIZE`, else `COMPILE_CACHE_SIZE` | `5G` | Size limit of the local disk cache. |
+| `COMPILE_CACHE_SKIP_PROBE` or `SCCACHE_SKIP_PROBE` | | `yes`: no test compile before the build, and no fallback to the local disk when it is down. |
+| `SCCACHE_DISCOVERY` | | `yes`: look for a server on the local network, see above. |
+| `SHOW_COMPILE_CACHE` | | `yes`: statistics in the build log, see below. |
+| `SCCACHE_VERSION` | set in `sccache.sh` | sccache release to download, without the `v`. |
+| `SCCACHE_IDLE_TIMEOUT` | `0` | Seconds without a compile until the sccache server exits, `0` for never. |
+| `SCCACHE_ERROR_LOG` | | Log file of the sccache server. For a build in Docker give an absolute path, not a symlink; the file is written on the host. |
+
+Everything that starts with `SCCACHE_`, `AWS_`, `GOOGLE_`, `ACTIONS_`,
+`AZURE_`, `ALIBABA_CLOUD_` or `TENCENTCLOUD_` is passed on to sccache, in
+Docker too. `COMPILE_CACHE_*` and `SHOW_COMPILE_CACHE` do not reach a
+build in Docker from the environment: give them as `compile.sh`
+arguments or in a config file.
+
+- In Docker, `localhost` in a server address set by a variable becomes
+  `host.docker.internal`, the build host. Addresses in the `SCCACHE_CONF`
+  file are not changed: use one that the container can reach.
+- `SCCACHE_SERVER_UDS` is always replaced: each build runs its own
+  sccache server.
 
 ## Verifying the cache is actually used
 
