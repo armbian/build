@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gahingwoo <gahing@gahingwoo.com>
+Date: Thu, 24 Dec 2026 00:00:00 +1300
+Subject: usb: typec: fusb302: Don't stop toggling at a lone Ra
+
+A powered cable or adapter with nothing at its far end shows Ra on one CC
+pin and nothing on the other. While the FUSB302 toggles as a source it
+stops at Ra as well as at Rd. fusb302_handle_togdone_src() finds no Rd and
+restarts toggling, the chip stops at the same Ra, and so on for as long as
+the cable is plugged in: a constant stream of interrupts and I2C
+transfers.
+
+The chip can do this by itself. With TOG_RD_ONLY in CONTROL2, "only Rd
+values will cause the TOGGLE state machine to stop toggling and trigger
+the I_TOGGLE interrupt". Set it while toggling as a source or dual role.
+A cable with Rd on the other pin is found as before, and the driver still
+measures both pins, so it still sees Ra and Vconn is still turned on.
+
+This needs "usb: typec: fusb302: Toggle with the default Rp current". The
+datasheet wants the default current while toggling: with a higher one the
+voltage at Ra gets into the range of Rd at the default current, and the
+chip still stops there.
+
+Measured on a TaishanPi 4M (RK3588, source PDO 5 V 2 A, so Rp 1.5 A) with
+an empty powered cable plugged in, registers changed by hand, driver
+running, interrupts per second, mean over 6 s, two rounds:
+
+                             FUSB302    I2C controller
+  neither                    71, 72     3992, 4009
+  TOG_RD_ONLY only           68, 68     3824, 3789
+  default Rp current only    68, 68     3776, 3821
+  both                        0,  0        0,    0
+
+Fixes: c034a43e72dd ("staging: typec: Fairchild FUSB302 Type-c chip driver")
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+ drivers/usb/typec/tcpm/fusb302.c     | 28 +++++++++++++++++++---------
+ drivers/usb/typec/tcpm/fusb302_reg.h |  1 +
+ 2 files changed, 20 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/usb/typec/tcpm/fusb302.c b/drivers/usb/typec/tcpm/fusb302.c
+index 67f2993..bf4d8fb 100644
+--- a/drivers/usb/typec/tcpm/fusb302.c
++++ b/drivers/usb/typec/tcpm/fusb302.c
+@@ -520,7 +520,11 @@ static int fusb302_set_toggling(struct fusb302_chip *chip,
+ 		return ret;
+ 	chip->intr_bc_lvl = false;
+ 	chip->intr_comp_chng = false;
+-	/* configure toggling mode: none/snk/src/drp */
++	/*
++	 * Configure toggling mode: none/snk/src/drp. As a source only stop at
++	 * Rd: a powered cable with nothing at its far end shows a lone Ra,
++	 * which is not a connection.
++	 */
+ 	switch (mode) {
+ 	case TOGGLING_MODE_OFF:
+ 		ret = fusb302_i2c_mask_write(chip, FUSB_REG_CONTROL2,
+@@ -531,22 +535,27 @@ static int fusb302_set_toggling(struct fusb302_chip *chip,
+ 		break;
+ 	case TOGGLING_MODE_SNK:
+ 		ret = fusb302_i2c_mask_write(chip, FUSB_REG_CONTROL2,
+-					     FUSB_REG_CONTROL2_MODE_MASK,
++					     FUSB_REG_CONTROL2_MODE_MASK |
++					     FUSB_REG_CONTROL2_TOG_RD_ONLY,
+ 					     FUSB_REG_CONTROL2_MODE_UFP);
+ 		if (ret < 0)
+ 			return ret;
+ 		break;
+ 	case TOGGLING_MODE_SRC:
+ 		ret = fusb302_i2c_mask_write(chip, FUSB_REG_CONTROL2,
+-					     FUSB_REG_CONTROL2_MODE_MASK,
+-					     FUSB_REG_CONTROL2_MODE_DFP);
++					     FUSB_REG_CONTROL2_MODE_MASK |
++					     FUSB_REG_CONTROL2_TOG_RD_ONLY,
++					     FUSB_REG_CONTROL2_MODE_DFP |
++					     FUSB_REG_CONTROL2_TOG_RD_ONLY);
+ 		if (ret < 0)
+ 			return ret;
+ 		break;
+ 	case TOGGLING_MODE_DRP:
+ 		ret = fusb302_i2c_mask_write(chip, FUSB_REG_CONTROL2,
+-					     FUSB_REG_CONTROL2_MODE_MASK,
+-					     FUSB_REG_CONTROL2_MODE_DRP);
++					     FUSB_REG_CONTROL2_MODE_MASK |
++					     FUSB_REG_CONTROL2_TOG_RD_ONLY,
++					     FUSB_REG_CONTROL2_MODE_DRP |
++					     FUSB_REG_CONTROL2_TOG_RD_ONLY);
+ 		if (ret < 0)
+ 			return ret;
+ 		break;
+@@ -1390,9 +1399,10 @@ static int fusb302_handle_togdone_src(struct fusb302_chip *chip,
+ 	enum typec_cc_status cc1, cc2;
+ 
+ 	/*
+-	 * The toggle-engine will stop in a src state if it sees either Ra or
+-	 * Rd. Determine the status for both CC pins, starting with the one
+-	 * where toggling stopped, as that is where the switches point now.
++	 * The toggle-engine stops in a src state if it sees Rd. Determine the
++	 * status for both CC pins, as the other one may have Ra. Start with
++	 * the one where toggling stopped, as that is where the switches point
++	 * now.
+ 	 */
+ 	if (togdone_result == FUSB_REG_STATUS1A_TOGSS_SRC1)
+ 		ret = fusb302_get_src_cc_status(chip, TYPEC_POLARITY_CC1, &cc1);
+diff --git a/drivers/usb/typec/tcpm/fusb302_reg.h b/drivers/usb/typec/tcpm/fusb302_reg.h
+index edc0e4b..e3b2630 100644
+--- a/drivers/usb/typec/tcpm/fusb302_reg.h
++++ b/drivers/usb/typec/tcpm/fusb302_reg.h
+@@ -51,6 +51,7 @@
+ #define FUSB_REG_CONTROL1_ENSOP2		BIT(1)
+ #define FUSB_REG_CONTROL1_ENSOP1		BIT(0)
+ #define FUSB_REG_CONTROL2			0x08
++#define FUSB_REG_CONTROL2_TOG_RD_ONLY		BIT(5)
+ #define FUSB_REG_CONTROL2_MODE			BIT(1)
+ #define FUSB_REG_CONTROL2_MODE_MASK		(0x6)
+ #define FUSB_REG_CONTROL2_MODE_DFP		(0x6)
+-- 
+Armbian
+
