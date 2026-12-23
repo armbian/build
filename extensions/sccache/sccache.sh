@@ -76,8 +76,7 @@ function extension_prepare_config__sccache() {
 # Download + verify the pinned sccache binary into cache/tools/sccache/,
 # and overlay it with a thin shim — both named "sccache". The real binary
 # stays in the versioned ${bin_dir}; the shim lives in ${bin_dir}/shim (added
-# to PATH) and references it by absolute path. Idempotent: fast path skips
-# when both files are in place.
+# to PATH) and references it by absolute path.
 #
 # Naming: the shim's filename MUST be "sccache" (not "sccache-wrap" or
 # similar). The u-boot top-level Makefile parses CROSS_COMPILE with a
@@ -288,6 +287,8 @@ function compile_prepare_vars__sccache() {
 	__ext_sccache_run_dir="$(mktemp -d /tmp/armbian-sccache.XXXXXX)"
 	add_cleanup_handler _ext_sccache_stop_server
 	export SCCACHE_SERVER_UDS="${__ext_sccache_run_dir}/socket"
+	# No idle exit: a pause between compiles must not lose the statistics. Any sccache call can start the server.
+	export SCCACHE_IDLE_TIMEOUT="${SCCACHE_IDLE_TIMEOUT:-0}"
 	_ext_sccache_write_env_file
 
 	if _ext_sccache_disk_used; then
@@ -297,8 +298,7 @@ function compile_prepare_vars__sccache() {
 	if _ext_sccache_disk_only; then
 		disk_only=yes
 	fi
-	# No idle exit, so it lasts until the kernel build; stopped at build exit.
-	SCCACHE_IDLE_TIMEOUT="${SCCACHE_IDLE_TIMEOUT:-0}" sccache --start-server > /dev/null 2>&1 || true
+	sccache --start-server > /dev/null 2>&1 || true
 
 	# Without the probe there is no fallback to the local disk: if the server is down, a single
 	# backend fails every compile, and a chain goes on without that level.
