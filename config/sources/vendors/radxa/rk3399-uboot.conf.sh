@@ -18,7 +18,7 @@ function post_family_config__radxa_rk3399_uboot() {
 	# Ship the binman SPI image instead, when the board boots from SPI.
 	declare -g UBOOT_TARGET_MAP="BL31=bl31.elf ROCKCHIP_TPL=${RKBIN_DIR}/${DDR_BLOB};;u-boot-rockchip.bin${BOOT_SUPPORT_SPI:+ u-boot-rockchip-spi.bin}"
 	unset uboot_custom_postprocess
-	declare -g ATFSOURCE="https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
+	declare -g ATFSOURCE="https://github.com/ARM-software/arm-trusted-firmware"
 	declare -g ATFBRANCH="tag:lts-v2.14.11"
 	declare -g ATFPATCHDIR="atf-rockchip64/v2.14"
 	# RK3399Pro (ROCK Pi N10) runs the RK3399 TF-A platform; TF-A has no rk3399pro.

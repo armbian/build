@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SuperKali <hello@superkali.me>
+Date: Thu, 10 Dec 2026 19:06:15 +0100
+Subject: drm/panel: chipone-icna35xx: add a 60 Hz mode for the ICNA3520
+
+The ICNA3520 panel of the AYN Odin 3 and Thor only offers 120 Hz, so 60 fps
+content is shown with uneven frame pacing. Add a 60 Hz mode with a longer
+vertical front porch and program the matching frame length when the panel
+is prepared. 120 Hz stays the preferred mode.
+
+Brightness writes while the panel is off or coming up can wedge the DSI
+command engine, so skip them until the panel is enabled, write the stored
+level in the init sequence and report the cached level instead of reading
+it over DSI. Report the physical size and bpc of the panel as well.
+
+The 60 Hz sequence and the brightness handling come from the ROCKNIX
+ICNA35XX driver by Teguh Sobirin, with frame lengths tuned by Jacob Cook.
+
+Signed-off-by: SuperKali <hello@superkali.me>
+---
+ drivers/gpu/drm/panel/panel-chipone-icna35xx.c | 113 ++++++++--
+ 1 file changed, 96 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-chipone-icna35xx.c b/drivers/gpu/drm/panel/panel-chipone-icna35xx.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/panel/panel-chipone-icna35xx.c
++++ b/drivers/gpu/drm/panel/panel-chipone-icna35xx.c
+@@ -34,6 +34,7 @@ struct panel_info {
+ 
+ 	struct gpio_desc *reset_gpio;
+ 	struct regulator_bulk_data *supplies;
++	bool enabled;
+ };
+ 
+ struct panel_desc {
+@@ -65,6 +66,34 @@ static inline struct panel_info *to_panel_info(struct drm_panel *panel)
+ 	return container_of(panel, struct panel_info, panel);
+ }
+ 
++/* The mode being enabled, the first (preferred) one before any modeset. */
++static const struct drm_display_mode *icna35xx_current_mode(struct panel_info *pinfo)
++{
++	struct drm_connector *connector = pinfo->connector;
++	struct drm_crtc_state *crtc_state;
++	unsigned int i;
++
++	if (!connector || !connector->state || !connector->state->crtc)
++		return &pinfo->desc->modes[0];
++
++	crtc_state = connector->state->crtc->state;
++	for (i = 0; i < pinfo->desc->num_modes; i++)
++		if (drm_mode_match(&crtc_state->mode, &pinfo->desc->modes[i],
++				   DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_CLOCK))
++			return &pinfo->desc->modes[i];
++
++	return &pinfo->desc->modes[0];
++}
++
++static void icna35xx_restore_brightness(struct mipi_dsi_multi_context *dsi_ctx,
++					struct panel_info *pinfo)
++{
++	u16 brightness = pinfo->panel.backlight ? pinfo->panel.backlight->props.brightness : 0;
++	u8 payload[] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, brightness >> 8, brightness & 0xff };
++
++	mipi_dsi_dcs_write_buffer_multi(dsi_ctx, payload, sizeof(payload));
++}
++
+ static int icna3512_init_sequence(struct panel_info *pinfo)
+ {
+ 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = pinfo->dsi };
+@@ -121,11 +150,18 @@ static int icna3520_init_sequence(struct panel_info *pinfo)
+ 
+ 	mipi_dsi_dcs_set_tear_on_multi(&dsi_ctx, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
+ 
+-	/* 120 hz */
+-	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x48, 0x00);
+-	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x9F, 0x00);
+-	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xB3,
+-		0x00, 0xD8, 0x00, 0x1C, 0x00, 0x4C);
++	if (drm_mode_vrefresh(icna35xx_current_mode(pinfo)) == 120) {
++		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x48, 0x00);
++		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x9F, 0x00);
++		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xB3,
++			0x00, 0xD8, 0x00, 0x1C, 0x00, 0x4C);
++	} else {
++		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x48, 0x10);
++		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x9F, 0x00);
++		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xB3,
++			0x00, 0xDB, 0x00, 0x1C, 0x00, 0x1C, 0x00,
++			0x00, 0xDB, 0x00, 0x1C, 0x07, 0xD6, 0x00);
++	}
+ 
+ 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x9F, 0x01);
+ 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xB2, 0x00);
+@@ -141,6 +177,8 @@ static int icna3520_init_sequence(struct panel_info *pinfo)
+ 
+ 	mipi_dsi_msleep(&dsi_ctx, 20);
+ 
++	icna35xx_restore_brightness(&dsi_ctx, pinfo);
++
+ 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
+ 
+ 	return dsi_ctx.accum_err;
+@@ -173,6 +211,18 @@ static const struct drm_display_mode thor_top_modes[] = {
+ 		.vsync_start = 1920 + 28,
+ 		.vsync_end = 1920 + 28 + 1,
+ 		.vtotal = 1920 + 28 + 1 + 28,
++	},
++	{
++		/* 60Hz, the same timings with a longer vertical front porch */
++		.clock = (1080 + 24 + 1 + 24) * (1920 + 2006 + 1 + 28) * 60 / 1000,
++		.hdisplay = 1080,
++		.hsync_start = 1080 + 24,
++		.hsync_end = 1080 + 24 + 1,
++		.htotal = 1080 + 24 + 1 + 24,
++		.vdisplay = 1920,
++		.vsync_start = 1920 + 2006,
++		.vsync_end = 1920 + 2006 + 1,
++		.vtotal = 1920 + 2006 + 1 + 28,
+ 	}
+ };
+ 
+@@ -260,6 +310,8 @@ static int icna35xx_disable(struct drm_panel *panel)
+ 	struct panel_info *pinfo = to_panel_info(panel);
+ 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = pinfo->dsi };
+ 
++	WRITE_ONCE(pinfo->enabled, false);
++
+ 	pinfo->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+ 
+ 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+@@ -280,12 +332,38 @@ static int icna35xx_unprepare(struct drm_panel *panel)
+ 	return 0;
+ }
+ 
++static int icna35xx_enable(struct drm_panel *panel)
++{
++	WRITE_ONCE(to_panel_info(panel)->enabled, true);
++
++	return 0;
++}
++
+ static int icna35xx_get_modes(struct drm_panel *panel,
+ 			       struct drm_connector *connector)
+ {
+ 	struct panel_info *pinfo = to_panel_info(panel);
++	struct drm_display_mode *mode;
++	unsigned int i;
++
++	for (i = 0; i < pinfo->desc->num_modes; i++) {
++		mode = drm_mode_duplicate(connector->dev, &pinfo->desc->modes[i]);
++		if (!mode)
++			return -ENOMEM;
++
++		mode->type = DRM_MODE_TYPE_DRIVER;
++		if (i == 0)
++			mode->type |= DRM_MODE_TYPE_PREFERRED;
++		drm_mode_set_name(mode);
++		drm_mode_probed_add(connector, mode);
++	}
++
++	connector->display_info.width_mm = pinfo->desc->width_mm;
++	connector->display_info.height_mm = pinfo->desc->height_mm;
++	connector->display_info.bpc = pinfo->desc->bpc;
++	pinfo->connector = connector;
+ 
+-	return drm_connector_helper_get_modes_fixed(connector, pinfo->desc->modes);
++	return pinfo->desc->num_modes;
+ }
+ 
+ static enum drm_panel_orientation icna35xx_get_orientation(struct drm_panel *panel)
+@@ -298,6 +376,7 @@ static enum drm_panel_orientation icna35xx_get_orientation(struct drm_panel *pan
+ static const struct drm_panel_funcs icna35xx_panel_funcs = {
+ 	.disable = icna35xx_disable,
+ 	.prepare = icna35xx_prepare,
++	.enable = icna35xx_enable,
+ 	.unprepare = icna35xx_unprepare,
+ 	.get_modes = icna35xx_get_modes,
+ 	.get_orientation = icna35xx_get_orientation,
+@@ -306,9 +385,18 @@ static const struct drm_panel_funcs icna35xx_panel_funcs = {
+ static int icna35xx_bl_update_status(struct backlight_device *bl)
+ {
+ 	struct mipi_dsi_device *dsi = bl_get_data(bl);
++	struct panel_info *pinfo = mipi_dsi_get_drvdata(dsi);
+ 	u16 brightness = backlight_get_brightness(bl);
+ 	int ret;
+ 
++	/*
++	 * A brightness write that races panel bring-up or the first frame after
++	 * a modeset wedges the DSI command engine. The level is kept by the
++	 * backlight core and written again by the init sequence.
++	 */
++	if (!READ_ONCE(pinfo->enabled))
++		return 0;
++
+ 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+ 
+ 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
+@@ -320,17 +408,8 @@ static int icna35xx_bl_update_status(struct backlight_device *bl)
+ 
+ static int icna35xx_bl_get_brightness(struct backlight_device *bl)
+ {
+-	struct mipi_dsi_device *dsi = bl_get_data(bl);
+-	u16 brightness;
+-	int ret;
+-
+-	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+-
+-	ret = mipi_dsi_dcs_get_display_brightness_large(dsi, &brightness);
+-
+-	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+-
+-	return ret < 0 ? ret : brightness;
++	/* No DSI read, the link may be off or busy with a modeset. */
++	return backlight_get_brightness(bl);
+ }
+ 
+ static const struct backlight_ops icna35xx_bl_ops = {
+-- 
+Armbian
+

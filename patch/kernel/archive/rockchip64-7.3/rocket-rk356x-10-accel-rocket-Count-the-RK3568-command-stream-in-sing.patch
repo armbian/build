@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Midgy BALON <midgy971@gmail.com>
+Date: Thu, 17 Dec 2026 01:17:32 +0100
+Subject: accel: rocket: Count the RK3568 command stream in single entries
+
+PC_REGISTER_AMOUNTS tells the PC how much of the command stream to
+fetch. On RK3588 and RK3576 it counts in pairs of 64-bit register
+commands, hence the (n + 1) / 2 - 1. The RK3568 counts single entries:
+the vendor driver has pc_data_amount_scale = 1 for rk356x and 2 for
+every other SoC.
+
+With the pair count the PC on RK3568 fetches only the first half of a
+task. A convolution then never reaches its CMAC, DPU and RDMA setup or
+the final op_en, so the CNA never fetches weights and the job times
+out.
+
+Make the scale part of the per-SoC data, 1 on RK3568 and 2 on RK3588,
+which keeps the existing SoCs unchanged, and use it for the regcmd_count
+sanity check as well: the PC_DATA_AMOUNT field holds
+(regcmd_count + scale - 1) / scale - 1, so on RK3568 (scale 1) the
+count is limited to 16 bits rather than 17.
+
+Tested on a Radxa ROCK 3B (RK3568) and a TaishanPi 1M (RK3566): with
+the single-entry count a convolution completes with output matching
+the CPU reference within 1 LSB (MobileNetV1 int8, 99.2% exact);
+with the pair count it times out with no weight read.
+
+Co-developed-by: Jiaxing Hu <gahing@gahingwoo.com>
+Signed-off-by: Jiaxing Hu <gahing@gahingwoo.com>
+Signed-off-by: Midgy BALON <midgy971@gmail.com>
+[backport to 7.3 + rk3576-npu-v18: 7.3 has no regcmd_count limit check (mainline 725953d4da85c), so the hunk that scales this limit is dropped. RK3576 gets scale 2]
+---
+ drivers/accel/rocket/rocket_core.h | 3 +++
+ drivers/accel/rocket/rocket_drv.c  | 3 +++
+ drivers/accel/rocket/rocket_job.c  | 6 ++++--
+ 3 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/accel/rocket/rocket_core.h b/drivers/accel/rocket/rocket_core.h
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_core.h
++++ b/drivers/accel/rocket/rocket_core.h
+@@ -20,11 +20,14 @@ struct rocket_vm;
+  * @hw_version: enum drm_rocket_hw_version value reported to userspace.
+  * @num_cores: Number of NPU cores in this SoC.
+  * @dma_bits: Physical address width reachable by the NPU's AXI master.
++ * @pc_data_amount_scale: Number of 64-bit register commands per PC_DATA_AMOUNT
++ *                       unit: 2 on RK3588/RK3576, 1 on RK3568.
+  */
+ struct rocket_soc_data {
+ 	u32 hw_version;
+ 	unsigned int num_cores;
+ 	unsigned int dma_bits;
++	unsigned int pc_data_amount_scale;
+ };
+ 
+ #define rocket_pc_readl(core, reg) \
+diff --git a/drivers/accel/rocket/rocket_drv.c b/drivers/accel/rocket/rocket_drv.c
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_drv.c
++++ b/drivers/accel/rocket/rocket_drv.c
+@@ -386,18 +386,21 @@ static const struct rocket_soc_data rk3568_soc_data = {
+ 	.hw_version = DRM_ROCKET_HW_RK3588,
+ 	.num_cores = 1,
+ 	.dma_bits = 32,
++	.pc_data_amount_scale = 1,
+ };
+ 
+ static const struct rocket_soc_data rk3576_soc_data = {
+ 	.hw_version = DRM_ROCKET_HW_RK3576,
+ 	.num_cores = 2,
+ 	.dma_bits = 40,
++	.pc_data_amount_scale = 2,
+ };
+ 
+ static const struct rocket_soc_data rk3588_soc_data = {
+ 	.hw_version = DRM_ROCKET_HW_RK3588,
+ 	.num_cores = 3,
+ 	.dma_bits = 40,
++	.pc_data_amount_scale = 2,
+ };
+ 
+ static const struct of_device_id dt_match[] = {
+diff --git a/drivers/accel/rocket/rocket_job.c b/drivers/accel/rocket/rocket_job.c
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_job.c
++++ b/drivers/accel/rocket/rocket_job.c
+@@ -112,7 +112,7 @@ rocket_copy_tasks(struct drm_device *dev,
+ static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *job)
+ {
+ 	struct rocket_task *task;
+-	unsigned int extra_bit;
++	unsigned int extra_bit, scale;
+ 
+ 	/* Don't queue the job if a reset is in progress */
+ 	if (atomic_read(&core->reset.pending))
+@@ -138,8 +138,10 @@ static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *jo
+ 					    extra_bit);
+ 
+ 	rocket_pc_writel(core, BASE_ADDRESS, task->regcmd);
++	scale = core->soc_data->pc_data_amount_scale;
+ 	rocket_pc_writel(core, REGISTER_AMOUNTS,
+-			 PC_REGISTER_AMOUNTS_PC_DATA_AMOUNT((task->regcmd_count + 1) / 2 - 1));
++			 PC_REGISTER_AMOUNTS_PC_DATA_AMOUNT((task->regcmd_count + scale - 1) /
++							    scale - 1));
+ 
+ 	rocket_pc_writel(core, INTERRUPT_MASK, PC_INTERRUPT_MASK_DPU_0 | PC_INTERRUPT_MASK_DPU_1);
+ 	rocket_pc_writel(core, INTERRUPT_CLEAR, PC_INTERRUPT_CLEAR_DPU_0 | PC_INTERRUPT_CLEAR_DPU_1);
+-- 
+Armbian
+

@@ -1,0 +1,75 @@
+#!/bin/bash
+#
+# Copyright (c) Authors: https://www.armbian.com/authors
+#
+# armbian-kernel-switch - install the kernel of another branch at the first
+# start of a system installed from a live ISO (armbian-kernel-switch.service).
+#
+# The install wizard writes /etc/armbian/kernel/switch (KERNEL=<branch>). The
+# kernel installs, then the system restarts with it. A failed switch keeps the
+# installed kernel and runs again at the next start, 3 times at most. After the
+# last failure, the login message (motd) shows the command to switch by hand.
+
+REQUEST=/etc/armbian/kernel/switch
+FAILED=/etc/armbian/kernel/failed
+
+# A message on the boot screen. Without one, on the console.
+say() {
+	echo "$1"
+	if plymouth --ping 2> /dev/null; then
+		plymouth display-message --text="$1" 2> /dev/null
+	elif [[ -w /dev/console ]]; then
+		echo "$1" > /dev/console
+	fi
+}
+
+# A value of the request. Only a plain word: the file is not sourced.
+value() {
+	sed -nE "s/^$1='?([a-z0-9]+)'?\$/\1/p" "$REQUEST" | tail -1
+}
+
+# Write the failure record for the login message.
+record_failure() {
+	printf 'KERNEL=%s\n' "$KERNEL" > "$FAILED" && sync "$FAILED" 2> /dev/null
+}
+
+KERNEL=$(value KERNEL)
+ATTEMPT=$(value ATTEMPT)
+ATTEMPT=${ATTEMPT:-0}
+
+if [[ -z "$KERNEL" ]]; then
+	rm -f "$REQUEST"
+	exit 0
+fi
+# The last attempt did not end: a power loss or a timeout. Record the failure.
+# Keep the request when the record cannot be written: the next start tries again.
+if ((ATTEMPT >= 3)); then
+	record_failure && rm -f "$REQUEST"
+	exit 0
+fi
+
+# Count the attempt before the switch: a power loss during it counts too.
+# Through a new file: a failed write must not leave an empty request.
+# Sync the file before the rename and the directory after it: power loss safe.
+if ! printf 'KERNEL=%s\nATTEMPT=%s\n' "$KERNEL" "$((ATTEMPT + 1))" > "${REQUEST}.new" ||
+	! sync "${REQUEST}.new" ||
+	! mv -f "${REQUEST}.new" "$REQUEST" ||
+	! sync "${REQUEST%/*}"; then
+	say "The kernel switch cannot save its state. The installed kernel stays."
+	exit 0
+fi
+
+say "Switching the kernel to ${KERNEL}. This takes a few minutes."
+# No terminal on stdin: the install does not ask for a reboot.
+if ! armbian-config --api module_armbian_firmware install "$KERNEL" < /dev/null; then
+	if ((ATTEMPT + 1 >= 3)); then
+		say "The kernel switch failed 3 times. The installed kernel stays."
+		record_failure && rm -f "$REQUEST"
+	else
+		say "The kernel switch failed. It runs again at the next start."
+	fi
+	exit 0
+fi
+rm -f "$REQUEST"
+say "Restarting with the new kernel ..."
+systemctl --no-block reboot

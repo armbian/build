@@ -647,6 +647,25 @@ function armbian_kernel_config__enable_docker_support() {
 	opts_m+=("XFRM_USER") # Enables user space XFRM framework support
 }
 
+# Makes AppArmor the active major LSM on all kernels, as in Debian and Ubuntu.
+#
+# Only one exclusive LSM runs: the first one in CONFIG_LSM that is built in.
+# SELinux, Smack and TOMOYO stay built in. Select one at boot with security=<name>.
+# LSMs in the list that the kernel does not build are ignored.
+# tomoyo is left out: it is not exclusive, so listing it also activates it.
+# loadpin is left out: some configs set LOADPIN_ENFORCE, which blocks module loading.
+function armbian_kernel_config__enable_apparmor() {
+	opts_y+=("SECURITY")          # LSM framework, AppArmor depends on it
+	opts_y+=("SECURITY_APPARMOR") # AppArmor
+	# A string option: opts_val loses the quotes. Without .config, only hash it.
+	declare lsm="landlock,lockdown,yama,safesetid,integrity,apparmor,selinux,smack,ipe,bpf"
+	if [[ -f .config ]]; then
+		kernel_config_set_string "LSM" "${lsm}"
+	else
+		kernel_config_modifying_hashes+=("LSM=\"${lsm}\"")
+	fi
+}
+
 # Enables live system access to the kernel configuration via /proc/config.gz.
 #
 # This is useful for debugging and for tools that need to query the running

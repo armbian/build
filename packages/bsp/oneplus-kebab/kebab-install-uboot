@@ -1,0 +1,80 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+set -euo pipefail
+
+fail() {
+	printf 'kebab-install-uboot: %s\n' "$*" >&2
+	exit 1
+}
+
+dry_run=no
+case "${1:-}" in
+	--help | -h)
+		printf 'Usage: kebab-install-uboot [--dry-run] [--] [u-boot-oneplus-kebab.img]\n'
+		exit 0
+		;;
+	--dry-run) dry_run=yes; shift ;;
+esac
+if [[ ${1:-} == -- ]]; then
+	shift
+fi
+[[ $# -le 1 ]] || fail "Expected at most one image path"
+image="${1-/usr/lib/linux-u-boot-edge-oneplus-kebab/u-boot-oneplus-kebab.img}"
+[[ $(id -u) == 0 ]] || fail "Run as root"
+tr '\0' '\n' < /proc/device-tree/compatible | grep -Fx oneplus,kebab > /dev/null ||
+	fail "This device is not OnePlus 8T"
+[[ -f "$image" && -s "$image" ]] || fail "Image is missing or empty: $image"
+
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+staged="$work/u-boot.img"
+image_tool=/usr/lib/u-boot/kebab-bundle-uboot.py
+if [[ $# == 0 ]]; then
+	if [[ -s "${image%/*}/recovery.efi" ]]; then
+		python3 "$image_tool" --uki "$image" "${image%/*}/recovery.efi" "$staged"
+	else
+		fail "Installed recovery payload is missing. Specify a bare OnePlus 8T image to install it without recovery."
+	fi
+else
+	cp -- "$image" "$staged"
+fi
+python3 "$image_tool" --verify -- "$staged"
+
+slot=""
+read -r -a cmdline < /proc/cmdline
+for argument in "${cmdline[@]}"; do
+	case "$argument" in
+		slot_suffix=*)
+			[[ -z "$slot" ]] || fail "Duplicate slot_suffix in /proc/cmdline"
+			slot="${argument#slot_suffix=}"
+			[[ "$slot" == _a || "$slot" == _b ]] || fail "Invalid slot_suffix in /proc/cmdline"
+			;;
+	esac
+done
+[[ -n "$slot" ]] || fail "Missing slot_suffix in /proc/cmdline"
+
+label="boot${slot}"
+target=$(blkid -c /dev/null -t "PARTLABEL=$label" -o device) || fail "Cannot find $label"
+[[ -n "$target" && "$target" != *$'\n'* ]] || fail "Expected one $label partition"
+target=$(readlink -f "$target") || fail "Cannot resolve $label"
+[[ -b "$target" && $(blkid -c /dev/null -s PARTLABEL -o value "$target") == "$label" ]] ||
+	fail "Partition label mismatch"
+
+device_path=$(readlink -f "/sys/class/block/${target##*/}") || fail "Cannot inspect target device"
+ufs=no
+while [[ "$device_path" == /sys/* ]]; do
+	driver=$(readlink "$device_path/driver" || true)
+	case "${driver##*/}" in ufshcd*) ufs=yes; break ;; esac
+	device_path="${device_path%/*}"
+done
+[[ "$ufs" == yes ]] || fail "Target is not on UFS"
+image_size=$(stat -c %s -- "$staged")
+partition_size=$(blockdev --getsize64 "$target")
+[[ "$image_size" -ge 4096 && "$image_size" -le "$partition_size" ]] ||
+	fail "Image does not fit the boot partition"
+
+printf 'Write %s (%s bytes) to %s (%s)\n' "$image" "$image_size" "$target" "$label"
+[[ "$dry_run" == yes ]] && exit 0
+dd "if=$staged" "of=$target" bs=4M conv=notrunc,fsync status=progress
+cmp -n "$image_size" -- "$staged" "$target" || fail "Readback verification failed"
+printf 'U-Boot write and readback verification complete.\n'

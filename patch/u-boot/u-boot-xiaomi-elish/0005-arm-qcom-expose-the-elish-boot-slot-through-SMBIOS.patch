@@ -1,0 +1,214 @@
+From d16716fd011974c4c384f0fbf126059226826ec6 Mon Sep 17 00:00:00 2001
+From: Jianfeng Liu <liujianfeng1994@gmail.com>
+Date: Sat, 21 Nov 2026 22:35:34 +0800
+Subject: [PATCH] arm: qcom: expose the elish boot slot through SMBIOS
+
+Read the current slot from ABL bootargs before relocation. Publish a tagged OEM record for GRUB and report unknown slots without guessing.
+---
+ arch/arm/mach-snapdragon/Makefile       |  1 +
+ arch/arm/mach-snapdragon/board.c        |  8 ++-
+ arch/arm/mach-snapdragon/elish.c        | 68 +++++++++++++++++++++++++
+ arch/arm/mach-snapdragon/elish.h        | 10 ++++
+ arch/arm/mach-snapdragon/elish_smbios.c | 40 +++++++++++++++
+ 5 files changed, 126 insertions(+), 1 deletion(-)
+ create mode 100644 arch/arm/mach-snapdragon/elish_smbios.c
+
+diff --git a/arch/arm/mach-snapdragon/Makefile b/arch/arm/mach-snapdragon/Makefile
+index 92e0bc16916..a5c4e5475b2 100644
+--- a/arch/arm/mach-snapdragon/Makefile
++++ b/arch/arm/mach-snapdragon/Makefile
+@@ -6,3 +6,4 @@ obj-y += board.o
+ obj-y += elish.o
+ obj-$(CONFIG_EFI_HAVE_CAPSULE_SUPPORT) += capsule_update.o
+ obj-$(CONFIG_OF_LIVE) += of_fixup.o
++obj-$(CONFIG_GENERATE_SMBIOS_TABLE) += elish_smbios.o
+diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
+index 8af2bfbb4ba..692a8832eb5 100644
+--- a/arch/arm/mach-snapdragon/board.c
++++ b/arch/arm/mach-snapdragon/board.c
+@@ -41,6 +41,7 @@ enum qcom_boot_source qcom_boot_source __section(".data") = 0;
+ 
+ /* Preserve ABL's detection across BSS clearing and relocation. */
+ enum qcom_elish_panel qcom_elish_panel __section(".data") = QCOM_ELISH_PANEL_UNKNOWN;
++enum qcom_elish_slot qcom_elish_slot __section(".data") = QCOM_ELISH_SLOT_UNKNOWN;
+ 
+ static struct mm_region rbx_mem_map[CONFIG_NR_DRAM_BANKS + 2] = { { 0 } };
+ 
+@@ -261,8 +262,10 @@ int board_fdt_blob_setup(void **fdtp)
+ 		ret = 0;
+ 	}
+ 
+-	if (!fdt_node_check_compatible(*fdtp, 0, "xiaomi,elish"))
++	if (!fdt_node_check_compatible(*fdtp, 0, "xiaomi,elish")) {
+ 		qcom_elish_panel = qcom_elish_detect_panel(external_valid ? external_fdt : NULL);
++		qcom_elish_slot = qcom_elish_detect_slot(external_valid ? external_fdt : NULL);
++	}
+ 
+ 	qcom_psci_fixup(*fdtp);
+ 
+@@ -580,6 +583,7 @@ int board_late_init(void)
+ 	configure_env();
+ 	if (!fdt_node_check_compatible(gd->fdt_blob, 0, "xiaomi,elish")) {
+ 		const char *panel = "unknown";
++		const char *slot = qcom_elish_get_slot_suffix(qcom_elish_slot);
+ 
+ 		if (qcom_elish_panel != QCOM_ELISH_PANEL_UNKNOWN) {
+ 			panel = qcom_elish_panel == QCOM_ELISH_PANEL_BOE ? "BOE" : "CSOT";
+@@ -587,6 +591,8 @@ int board_late_init(void)
+ 				"qcom/sm8250-xiaomi-elish-boe.dtb" :
+ 				"qcom/sm8250-xiaomi-elish-csot.dtb");
+ 		}
++		printf("ELISH slot: source=ABL-bootargs; detected=%s\n",
++		       slot ? slot : "unknown");
+ 		printf("ELISH panel: source=ABL-bootargs; detected=%s%s\n", panel,
+ 		       qcom_elish_panel == QCOM_ELISH_PANEL_UNKNOWN ? "; keeping image DT" : "");
+ 	}
+diff --git a/arch/arm/mach-snapdragon/elish.c b/arch/arm/mach-snapdragon/elish.c
+index ba64d8ea856..3f311192dd3 100644
+--- a/arch/arm/mach-snapdragon/elish.c
++++ b/arch/arm/mach-snapdragon/elish.c
+@@ -4,6 +4,74 @@
+ 
+ #include "elish.h"
+ 
++enum qcom_elish_slot qcom_elish_detect_slot(const void *abl_fdt)
++{
++	static const char * const keys[] = {
++		"androidboot.slot_suffix=", "androidboot.slot=", "slot_suffix=",
++	};
++	enum qcom_elish_slot slots[3] = { QCOM_ELISH_SLOT_UNKNOWN };
++	bool seen[3] = { false };
++	const char *arg, *value;
++	int chosen, size, i;
++	size_t len, value_len;
++
++	if (!abl_fdt || fdt_check_header(abl_fdt))
++		return QCOM_ELISH_SLOT_UNKNOWN;
++	chosen = fdt_path_offset(abl_fdt, "/chosen");
++	if (chosen < 0)
++		return QCOM_ELISH_SLOT_UNKNOWN;
++	arg = fdt_getprop(abl_fdt, chosen, "bootargs", &size);
++	if (!arg || size <= 0 || arg[size - 1] || strlen(arg) != (size_t)size - 1)
++		return QCOM_ELISH_SLOT_UNKNOWN;
++
++	while (*arg) {
++		arg += strspn(arg, " \t\r\n");
++		len = strcspn(arg, " \t\r\n");
++		for (i = 0; i < 3; i++) {
++			size_t key_len = strlen(keys[i]);
++
++			if (len < key_len || strncmp(arg, keys[i], key_len))
++				continue;
++			if (seen[i])
++				return QCOM_ELISH_SLOT_UNKNOWN;
++			seen[i] = true;
++			value = arg + key_len;
++			value_len = len - key_len;
++			if (i != 1) {
++				if (value_len != 2 || value[0] != '_')
++					return QCOM_ELISH_SLOT_UNKNOWN;
++				value++;
++				value_len--;
++			}
++			if (value_len == 1 && *value == 'a')
++				slots[i] = QCOM_ELISH_SLOT_A;
++			else if (value_len == 1 && *value == 'b')
++				slots[i] = QCOM_ELISH_SLOT_B;
++			if (!slots[i])
++				return QCOM_ELISH_SLOT_UNKNOWN;
++		}
++		arg += len;
++	}
++
++	if (seen[0] && seen[1] && slots[0] != slots[1])
++		return QCOM_ELISH_SLOT_UNKNOWN;
++	if (seen[0] || seen[1])
++		return seen[0] ? slots[0] : slots[1];
++	return slots[2];
++}
++
++const char *qcom_elish_get_slot_suffix(enum qcom_elish_slot slot)
++{
++	switch (slot) {
++	case QCOM_ELISH_SLOT_A:
++		return "_a";
++	case QCOM_ELISH_SLOT_B:
++		return "_b";
++	default:
++		return NULL;
++	}
++}
++
+ enum qcom_elish_panel qcom_elish_detect_panel(const void *abl_fdt)
+ {
+ 	static const char key[] = "msm_drm.dsi_display0=";
+diff --git a/arch/arm/mach-snapdragon/elish.h b/arch/arm/mach-snapdragon/elish.h
+index 03163471619..f17c8cd15d9 100644
+--- a/arch/arm/mach-snapdragon/elish.h
++++ b/arch/arm/mach-snapdragon/elish.h
+@@ -8,6 +8,16 @@ enum qcom_elish_panel {
+ 	QCOM_ELISH_PANEL_CSOT,
+ };
+ 
++enum qcom_elish_slot {
++	QCOM_ELISH_SLOT_UNKNOWN,
++	QCOM_ELISH_SLOT_A,
++	QCOM_ELISH_SLOT_B,
++};
++
++extern enum qcom_elish_slot qcom_elish_slot;
++enum qcom_elish_slot qcom_elish_detect_slot(const void *abl_fdt);
++const char *qcom_elish_get_slot_suffix(enum qcom_elish_slot slot);
++
+ extern enum qcom_elish_panel qcom_elish_panel;
+ 
+ enum qcom_elish_panel qcom_elish_detect_panel(const void *abl_fdt);
+diff --git a/arch/arm/mach-snapdragon/elish_smbios.c b/arch/arm/mach-snapdragon/elish_smbios.c
+new file mode 100644
+index 00000000000..1b48d06ab55
+--- /dev/null
++++ b/arch/arm/mach-snapdragon/elish_smbios.c
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: GPL-2.0+
++
++#include <dm/ofnode.h>
++#include <mapmem.h>
++#include <smbios.h>
++#include <linux/string.h>
++
++#include "elish.h"
++
++/* OEM type 128: string indices at offsets 4 (protocol) and 5 (slot). */
++struct __packed elish_smbios_slot {
++	struct smbios_header hdr;
++	u8 protocol;
++	u8 suffix;
++	char strings[sizeof("U-Boot Android A/B v1") + sizeof("_a") + 1];
++};
++
++int smbios_write_oem(ulong *current, int *handle)
++{
++	static const char protocol[] = "U-Boot Android A/B v1";
++	const char *slot = qcom_elish_get_slot_suffix(qcom_elish_slot);
++	struct elish_smbios_slot *t;
++
++	if (!slot || !ofnode_device_is_compatible(ofnode_root(), "xiaomi,elish"))
++		return 0;
++
++	t = map_sysmem(*current, sizeof(*t));
++	memset(t, 0, sizeof(*t));
++	t->hdr.type = 128;
++	t->hdr.length = offsetof(struct elish_smbios_slot, strings);
++	t->hdr.handle = (*handle)++;
++	t->protocol = 1;
++	t->suffix = 2;
++	memcpy(t->strings, protocol, sizeof(protocol));
++	memcpy(t->strings + sizeof(protocol), slot, sizeof("_a"));
++	*current += sizeof(*t);
++	unmap_sysmem(t);
++
++	return sizeof(*t);
++}
+-- 
+2.47.3
+

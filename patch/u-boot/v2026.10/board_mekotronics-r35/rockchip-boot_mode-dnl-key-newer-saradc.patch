@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ricardo Pardini <ricardo@pardini.net>
+Date: Fri, 11 Dec 2026 14:31:41 +0100
+Subject: [PATCH] rockchip: boot_mode: Fix download key on newer SARADC
+
+rockchip_dnl_key_pressed() looks for an ADC device whose name starts
+with "saradc" and expects a 10-bit reading in the 0-30 range.
+
+The SARADC node is named "adc@..." in newer device trees (e.g. RK3399,
+RK3538), so no device is found and the download key is silently
+ignored. Newer SARADCs also have a 12- or 13-bit resolution, e.g. on a
+Mekotronics R35 (RK3539, 13-bit, vref 1.8V) the key on channel 1 reads:
+
+  => adc single adc@fdda0000 1     (released)
+  8190, 1799780 uV
+  => adc single adc@fdda0000 1     (pressed)
+  91, 19997 uV
+
+so even with the device found, a pressed key is above KEY_DOWN_MAX_VAL.
+
+Also match devices bound to the rockchip_saradc driver, and scale
+KEY_DOWN_MAX_VAL (written for a 10-bit SARADC, about 3% of full scale)
+to the resolution reported by adc_data_mask(). 10-bit SARADCs keep the
+existing 0-30 range; 12-bit ones get 0-120, and 13-bit ones 0-240.
+
+Print the reading and the pressed range on every boot, and the device
+and error code when the read fails, so a key that is not detected is
+easy to debug:
+
+  download key: adc@fec10000 channel 1 = 4085 (pressed if 0-120)
+
+Tested on a Mekotronics R35 (RK3539) by holding the key while booting
+over USB (MaskROM):
+
+  download key pressed, entering download mode...resetting ...
+
+and the board is back in MaskROM mode (2207:351b).
+---
+ arch/arm/mach-rockchip/boot_mode.c | 17 +++++++++++++----
+ 1 file changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm/mach-rockchip/boot_mode.c b/arch/arm/mach-rockchip/boot_mode.c
+index 55e9456668a..8f39fa2829b 100644
+--- a/arch/arm/mach-rockchip/boot_mode.c
++++ b/arch/arm/mach-rockchip/boot_mode.c
+@@ -40,7 +40,7 @@ void set_back_to_bootrom_dnl_flag(void)
+ __weak int rockchip_dnl_key_pressed(void)
+ {
+ #if CONFIG_IS_ENABLED(ADC)
+-	unsigned int val;
++	unsigned int val, mask, max = KEY_DOWN_MAX_VAL;
+ 	struct udevice *dev;
+ 	struct uclass *uc;
+ 	int ret;
+@@ -51,7 +51,8 @@ __weak int rockchip_dnl_key_pressed(void)
+ 
+ 	ret = -ENODEV;
+ 	uclass_foreach_dev(dev, uc) {
+-		if (!strncmp(dev->name, "saradc", 6)) {
++		if (!strncmp(dev->name, "saradc", 6) ||
++		    !strcmp(dev->driver->name, "rockchip_saradc")) {
+ 			ret = adc_channel_single_shot(dev->name, 1, &val);
+ 			break;
+ 		}
+@@ -61,11 +62,19 @@ __weak int rockchip_dnl_key_pressed(void)
+ 		pr_warn("%s: no saradc device found\n", __func__);
+ 		return false;
+ 	} else if (ret) {
+-		pr_err("%s: adc_channel_single_shot fail!\n", __func__);
++		pr_err("%s: adc_channel_single_shot(%s, 1) fail: %d\n",
++		       __func__, dev->name, ret);
+ 		return false;
+ 	}
+ 
+-	if ((val >= KEY_DOWN_MIN_VAL) && (val <= KEY_DOWN_MAX_VAL))
++	/* KEY_DOWN_MAX_VAL is for a 10-bit SARADC, scale it to the resolution */
++	if (!adc_data_mask(dev, &mask) && mask > 0x3ff)
++		max = KEY_DOWN_MAX_VAL * (mask + 1) / 1024;
++
++	printf("download key: %s channel 1 = %u (pressed if %u-%u)\n",
++	       dev->name, val, KEY_DOWN_MIN_VAL, max);
++
++	if (val >= KEY_DOWN_MIN_VAL && val <= max)
+ 		return true;
+ 	else
+ 		return false;

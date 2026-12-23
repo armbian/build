@@ -86,11 +86,32 @@ start_desktop_later() {
 	rm -f "${DESKTOP_START_FILE}"
 }
 
+# Units to start once the first login is complete: extensions list them in files here, one unit per line
+# (empty lines and lines starting with # are skipped). They are enabled, then started like the desktop
+# (after the wizard, see start_desktop). Eg. a media center that takes the screen.
+FIRSTLOGIN_START_UNITS_DIR=/etc/armbian/firstlogin/on-completed-start-units.d
+
+start_units_on_completed() {
+	local -a units=()
+	local units_file unit
+	for units_file in "${FIRSTLOGIN_START_UNITS_DIR}"/*; do
+		[[ -f "${units_file}" ]] || continue
+		while read -r unit _; do
+			[[ -z "${unit}" || "${unit}" == \#* ]] && continue
+			units+=("${unit}")
+		done < "${units_file}"
+	done
+	[[ ${#units[@]} -gt 0 ]] || return 0
+	systemctl -q enable "${units[@]}" 2> /dev/null
+	start_desktop "${units[@]}"
+}
+
 check_abort() {
 
 	echo -e "\nDisabling user account creation procedure\n"
 	FIRSTLOGIN_SUCCESS=1
 	release_rootfs_resize
+	start_units_on_completed
 	if [[ ${USER_SHELL} == zsh ]]; then
 		printf "\nYou selected \e[0;91mZSH\x1B[0m as your default shell. If you want to use it right away, please logout and login! \n\n"
 	fi
@@ -754,7 +775,12 @@ add_user() {
 
 	# Power-loss re-run: detect existing regular user, skip username prompt
 	local existing_user
-	existing_user=$(awk -F: '$3 >= 1000 && $1 != "nobody" {print $1; exit}' /etc/passwd)
+	# Only the normal user range of /etc/login.defs: packages add system users above it.
+	local uid_min uid_max
+	uid_min=$(awk '$1 == "UID_MIN" {print $2}' /etc/login.defs 2> /dev/null)
+	uid_max=$(awk '$1 == "UID_MAX" {print $2}' /etc/login.defs 2> /dev/null)
+	existing_user=$(awk -F: -v lo="${uid_min:-1000}" -v hi="${uid_max:-60000}" \
+		'$3 >= lo && $3 <= hi {print $1; exit}' /etc/passwd)
 	if [ -n "${existing_user}" ]; then
 		RealUserName="${existing_user}"
 		username="${existing_user}"
@@ -976,6 +1002,8 @@ ask_keyboard() {
 # device (on the account for signed commits), known_hosts lines for github.com, the
 # login name and the commit email. With the file "push", the key is on the account for
 # push too, and hosts.yml holds the gh login. Without it, the device only signs commits.
+# With id_ed25519_sk (a key on a FIDO2 security key), that key logs in for push in place
+# of the device key: a push needs a touch, then the connection stays open 60 minutes.
 # Git settings that already exist (from dotfiles) stay. A failure does not stop the setup.
 # Git identity of a looked-up account without a GitHub sign-in: PRESET_GIT_EMAIL (the
 # public email, or the noreply address) and the full name. No signing. Settings that
@@ -1035,16 +1063,34 @@ set_git_account() {
 			return 0
 		fi
 	fi
+	# The login key on the security key: its own name when another key has the default one.
+	local skkey="" login_key="$key" extra=""
+	if ((push)) && [[ -f $src/id_ed25519_sk ]]; then
+		skkey="$home/.ssh/id_ed25519_sk"
+		if [[ -e $skkey ]] && ! cmp -s "$skkey" "$src/id_ed25519_sk"; then
+			skkey="$home/.ssh/id_ed25519_sk_github"
+			if [[ -e $skkey ]] && ! cmp -s "$skkey" "$src/id_ed25519_sk"; then
+				echo "Warning: $skkey exists, the security key does not log in for push"
+				skkey=""
+			fi
+		fi
+	fi
+	if [[ -n $skkey ]]; then
+		login_key=$skkey
+		# One touch, then the connection stays open: the next pushes need no touch.
+		extra='\tIdentitiesOnly yes\n\tControlMaster auto\n\tControlPath ~/.ssh/cm-%%C\n\tControlPersist 60m\n'
+		_install 600 "$src/id_ed25519_sk" "$skkey" && _install 644 "$src/id_ed25519_sk.pub" "$skkey.pub" || ok=0 sshcfg=0
+	fi
 	# OpenSSH tries the identities in order: a key from the dotfiles for another account
-	# can log in first. The device key must be the first identity for a push (git@github.com).
+	# can log in first. The login key must be the first identity for a push (git@github.com).
 	local first
 	first=$(runuser -u "$user" -- env HOME="$home" ssh -G git@github.com 2> /dev/null | grep -m1 '^identityfile ')
 	first=${first#identityfile }
-	if ((push)) && [[ $first != "$key" && $first != "~/.ssh/${key##*/}" ]]; then
+	if ((push)) && [[ $first != "$login_key" && $first != "~/.ssh/${login_key##*/}" ]]; then
 		# The block goes first. "Host *" then gives the rest of the file its global scope again.
 		runuser -u "$user" -- bash -c 'old=$(cat "$1" 2> /dev/null) || old=
-			{ printf "Host github.com\n\tIdentityFile %s\n" "$2"; [[ -z $old ]] || printf "Host *\n%s\n" "$old"; } > "$1" &&
-			chmod 600 "$1"' _ "$home/.ssh/config" "$key" || ok=0 sshcfg=0
+			{ printf "Host github.com\n\tIdentityFile %s\n$3" "$2"; [[ -z $old ]] || printf "Host *\n%s\n" "$old"; } > "$1" &&
+			chmod 600 "$1"' _ "$home/.ssh/config" "$login_key" "$extra" || ok=0 sshcfg=0
 	fi
 	# Signing needs both halves of the key.
 	_install 600 "$src/id_ed25519" "$key" || ok=0 pub=0
@@ -1140,6 +1186,37 @@ set_user_icon() {
 	EOF
     chown root:root "$ICON_DST" "$META"
     chmod 0644 "$ICON_DST" "$META"
+}
+
+# The language and keyboard of user $1 for the desktop. GNOME (AccountsService)
+# reads them from here. Without them, the first session has the language of the
+# display manager, which started before this setup.
+set_user_language() {
+	local U="$1" lang layout meta
+	[[ -n "$U" ]] && id "$U" > /dev/null 2>&1 || return 0
+	lang=$(sed -n 's/^LANG=//p' "$(readlink -f /etc/default/locale)" 2> /dev/null | tr -d '"' | tail -n 1)
+	[[ -n "$lang" && "$lang" != C* && "$lang" != POSIX ]] || return 0
+	# The first layout of the list, with its variant: "si", "us+intl".
+	layout=$(
+		. /etc/default/keyboard 2> /dev/null
+		l=${XKBLAYOUT%%,*} v=${XKBVARIANT%%,*}
+		[[ -n "$l" ]] && echo "${l}${v:++${v}}"
+	)
+	meta="/var/lib/AccountsService/users/$U"
+	mkdir -p /var/lib/AccountsService/users || return 0
+	# Keep the other [User] keys, including the icon.
+	{
+		echo "[User]"
+		[[ -f "$meta" ]] && awk '/^\[/ { s = $0; next } s == "[User]" && NF && !/^(Language|Languages|FormatsLocale)=/' "$meta"
+		echo "Language=${lang}"
+		# AccountsService uses the first Languages entry as the session locale.
+		echo "Languages=${lang};"
+		echo "FormatsLocale=${lang}"
+		[[ -n "$layout" ]] && printf '\n[InputSource0]\nxkb=%s\n' "$layout"
+	} > "$meta.tmp" && atomic_write "$meta.tmp" "$meta" 644 || return 0
+	# A running daemon keeps the old values: read the file again.
+	systemctl try-restart accounts-daemon.service > /dev/null 2>&1
+	return 0
 }
 
 
@@ -1262,7 +1339,9 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 			esac
 			break
 		done
-		if [[ ${wizard_rc} == 0 && ! -f /root/.not_logged_in_yet ]]; then
+		# No marker: the setup is done, also when the wizard reports a later failure
+		# (for example /root/provisioning.sh). The wizard showed it.
+		if [[ ! -f /root/.not_logged_in_yet ]]; then
 			start_desktop_later
 			# A desktop started: a console login ends. Else the login shows the motd.
 			# The setup links display-manager.service and starts it with --no-block: the
@@ -1351,6 +1430,26 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 			[[ $unit == "serial-getty@${firstlogin_tty#/dev/}.service" ]] && continue || true
 			systemctl try-restart "$unit"
 		done
+
+	# The wizard chose another desktop. Switch before the display manager check below.
+	# The switch needs the space of the resized root filesystem.
+	if [[ -n "${PRESET_DESKTOP}" && -n "${PRESET_DESKTOP_TIER}" ]]; then
+		release_rootfs_resize
+		/usr/lib/armbian/armbian-desktop-switch "${PRESET_DESKTOP}" "${PRESET_DESKTOP_TIER}" "${PRESET_LOCALE}" ||
+			echo "Warning: the desktop switch failed; the installed desktop stays"
+	fi
+
+	# The wizard chose another kernel branch. It starts at the next restart.
+	# No terminal on stdin: the install does not ask for a reboot.
+	if [[ "${PRESET_KERNEL}" =~ ^[a-z0-9]+$ ]]; then
+		echo "Switching the kernel to ${PRESET_KERNEL}."
+		if ! armbian-config --api module_armbian_firmware install "${PRESET_KERNEL}" < /dev/null; then
+			echo "Warning: the kernel switch failed; the installed kernel stays"
+			# The login message (motd) shows the command to switch by hand.
+			mkdir -p /etc/armbian/kernel
+			printf 'KERNEL=%s\n' "${PRESET_KERNEL}" > /etc/armbian/kernel/failed
+		fi
+	fi
 
 	declare desktop_dm="none"
 	declare -i desktop_is_sddm=0 desktop_is_lightdm=0 desktop_is_gdm3=0
@@ -1581,6 +1680,7 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 	trap '' 2
 	set_timezone_and_locales || exit 1
 	[[ "${keyboard_done}" == 1 ]] || set_keyboard || exit 1
+	set_user_language "${RealUserName}"
 	trap - INT
 
 	if [[ ${USER_SHELL} == zsh ]]; then
@@ -1734,6 +1834,8 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 	# Settings that exist stay. A failure does not stop the first login.
 	set_git_account
 	set_git_identity
+
+	start_units_on_completed
 
 	# rpardini: hacks per-dm, very much legacy stuff that works by a miracle
 	if [[ "${desktop_dm}" == "lightdm" ]] && [ -n "$RealName" ]; then

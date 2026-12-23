@@ -28,8 +28,13 @@ OVERLAY_DIR="/boot/dtb/amlogic/overlay"
 # This is an extension method, put directly in meson64_common. A "built-in" extension if you will.
 # Bring in LibreELEC's amlogic-boot-fip repo, which is the authoritative source for FIP blobs.
 # To add FIP blobs for a new board, send a PR there, they're awesome.
+# Update the commit when LibreELEC/amlogic-boot-fip changes.
+# UBOOT_HASH_EXTRA makes a new commit rebuild U-Boot of the boards that use it.
+declare -g LIBREELEC_FIP_COMMIT="b7e6f0cf01caaafbdba32ff6143eda84919106c0"
+declare -g UBOOT_HASH_EXTRA="${UBOOT_HASH_EXTRA:-} libreelec-fip-${LIBREELEC_FIP_COMMIT}"
+
 function fetch_sources_tools__libreelec_amlogic_fip() {
-	fetch_from_repo "https://github.com/LibreELEC/amlogic-boot-fip" "amlogic-boot-fip" "branch:master"
+	fetch_from_repo "https://github.com/LibreELEC/amlogic-boot-fip" "amlogic-boot-fip" "commit:${LIBREELEC_FIP_COMMIT}"
 }
 
 # this family does not need it

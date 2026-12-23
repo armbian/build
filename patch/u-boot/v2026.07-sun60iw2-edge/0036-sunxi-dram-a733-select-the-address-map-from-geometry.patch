@@ -1,0 +1,1177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Juan Sanchez <juanesf91@gmail.com>
+Date: Tue, 15 Dec 2026 15:00:00 -0300
+Subject: [PATCH] sunxi: dram: a733: select the address map from geometry
+
+The A733 SPL table maps 24 Gb 3/4-density LPDDR5 devices as power-of-two
+devices. On 6 GiB and 12 GiB boards this aliases HIF address bit 32 into
+the first 4 GiB and corrupts memory under Linux.
+
+Start training with the boot0 power-of-two map. Other board capacities
+keep that map. If its training fails, try the 3/4-density map once.
+After training, select the final map from the detected geometry. A
+single-rank 3/4 device needs 0x00000016; a dual-rank 3/4 device needs
+0x00003f16. Other densities keep the power-of-two map. Apply the full
+ADDRMAP set to both channels after the boot0 channel table, which
+otherwise overwrites the registers. Restore the full map from cache.
+Retry the same map after a failed range test.
+
+Detect rank 2 from physical memory at +4 GiB and +8 GiB. Mode register
+reads addressed to rank 1 mirror rank 0 on single-rank boards, so they
+cannot identify rank count.
+
+Limit the boot to two full trainings: a third attempt fails even with a
+good map on the tested boards. Halt instead of booting with broken
+memory.
+
+Store the address map in the training cache header. Validate the map and
+geometry fields and include the header in the CRC on restore. A cached
+boot restores the map that trained it, not the first candidate. Bump the
+cache version to 8.
+
+Boards: Radxa Cubie A7A.
+
+Signed-off-by: Juan Sanchez <juanesf91@gmail.com>
+Assisted-by: OpenCode (Big Pickle) <noreply@opencode.ai>
+---
+--- a/arch/arm/mach-sunxi/dram_sun60i_a733.c
++++ b/arch/arm/mach-sunxi/dram_sun60i_a733.c
+@@ -34,7 +34,7 @@
+ #include "pmu/dwc_ddrphy_pmu_regs.h"
+ 
+ #define DRAM_CACHE_MAGIC       0x4452414d  /* "DRAM" */
+-#define DRAM_CACHE_VERSION     4
++#define DRAM_CACHE_VERSION     8
+ #define DRAM_CACHE_SPI_SECTOR  0x003f0000  /* 4032 KB offset in SPI NOR (sector 1008) */
+ #define DRAM_RETENTION_SRAM    0x0008f000  /* Free on-chip SRAM before stack */
+ #define DRAM_CACHE_MAX_REGS    600
+@@ -253,6 +253,88 @@ struct dram_trained_reg {
+ 	u16 val;
+ } __packed;
+ 
++/**
++ * struct a733_addr_map - DRAM address map
++ * @name: Short description printed during training
++ * @addrmap0: ADDRMAP0 value
++ * @addrmap6: ADDRMAP6 value
++ * @density: Density configuration value
++ */
++struct a733_addr_map {
++	const char *name;
++	u32 addrmap0;
++	u32 addrmap6;
++	u32 density;
++	/* Written after training: 0x0c, 0x10, 0x14, 0x18, 0x20, 0x24, 0x28, 0x2c. */
++	u32 extra[8];
++};
++
++enum a733_map_id {
++	A733_MAP_SINGLE_3_4,
++	A733_MAP_DUAL_3_4,
++	A733_MAP_POWER_OF_TWO,
++};
++
++/*
++ * Training succeeds at most twice per boot on the tested boards. A third
++ * attempt leaves the PHY in a state where even a good map fails.
++ * The power-of-two map comes from the boot0 register table.
++ */
++static const struct a733_addr_map a733_addr_maps[] = {
++	[A733_MAP_SINGLE_3_4] = {
++		"single-rank 3/4", 0x00000016, 0x1f1f0909, 0x00000003,
++		{ 0x003f0808, 0x00000901, 0x1f010101, 0x01010100,
++		  0x08080808, 0x08080808, 0x08080808, 0x00000808 }
++	},
++	[A733_MAP_DUAL_3_4] = {
++		"dual-rank 3/4", 0x00003f16, 0x1f1f0909, 0x00000003,
++		{ 0x003f0808, 0x00000901, 0x1f010101, 0x01010100,
++		  0x08080808, 0x08080808, 0x08080808, 0x00000808 }
++	},
++	[A733_MAP_POWER_OF_TWO] = {
++		"power-of-two", 0x00003f17, 0x1f1f1f08, 0x00000000,
++		{ 0x003f0909, 0x00000101, 0x1f020202, 0x02020200,
++		  0x08080808, 0x08080808, 0x08080808, 0x00000808 }
++	},
++};
++
++/**
++ * a733_find_map() - Find a known address map by register values
++ * @addrmap0: ADDRMAP0 value
++ * @addrmap6: ADDRMAP6 value
++ * @density: Density configuration value
++ *
++ * Return: Matching map, or NULL if the values are not a known map.
++ */
++static const struct a733_addr_map *
++a733_find_map(u32 addrmap0, u32 addrmap6, u32 density)
++{
++	for (size_t i = 0; i < ARRAY_SIZE(a733_addr_maps); i++) {
++		if (a733_addr_maps[i].addrmap0 == addrmap0 &&
++		    a733_addr_maps[i].addrmap6 == addrmap6 &&
++		    a733_addr_maps[i].density == density)
++			return &a733_addr_maps[i];
++	}
++
++	return NULL;
++}
++
++/**
++ * a733_required_map() - Select the address map for a detected geometry
++ * @density_3_4: True for 24 Gb 3/4-density devices
++ * @ranks: Number of ranks (1 or 2)
++ *
++ * Return: Address map required by the geometry.
++ */
++static const struct a733_addr_map *a733_required_map(bool density_3_4, u8 ranks)
++{
++	if (!density_3_4)
++		return &a733_addr_maps[A733_MAP_POWER_OF_TWO];
++
++	return ranks == 1 ? &a733_addr_maps[A733_MAP_SINGLE_3_4] :
++			    &a733_addr_maps[A733_MAP_DUAL_3_4];
++}
++
+ /**
+  * struct dram_cache_header - Non-volatile DRAM training cache header
+  * @magic: Cache identification magic (DRAM_CACHE_MAGIC)
+@@ -262,13 +344,16 @@ struct dram_trained_reg {
+  * @dram_type: DRAM memory type (e.g. 9 = LPDDR5)
+  * @reg_count: Number of trained register delta entries
+  * @data_size: Payload byte length (reg_count * sizeof(struct dram_trained_reg))
+- * @crc32: Standard CRC32 checksum over the payload
++ * @crc32: Standard CRC32 checksum over the header and payload
+  * @pmu_status: PMU completion status recorded at calibration (0x00000007)
+  * @boot_count: Total boot cycles using this cache entry
+  * @ranks: Probed number of ranks (1 or 2)
+  * @rows: Probed number of row address bits (15 or 16)
+  * @density_3_4: Probed 3/4 density indicator (1 for 6GB/12GB, 0 for 4GB/8GB/16GB)
+  * @reserved: Reserved padding for 32-bit alignment
++ * @addrmap0: ADDRMAP0 value used by this training
++ * @addrmap6: ADDRMAP6 value used by this training
++ * @density: Density configuration value used by this training
+  *
+  * Stored in Tier 1 retention SRAM and Tier 2 SPI NOR flash sector (0x003f0000).
+  */
+@@ -287,6 +372,9 @@ struct dram_cache_header {
+ 	u8  rows;           /* Probed number of row address bits (15 or 16) */
+ 	u8  density_3_4;    /* Probed 3/4 density indicator (1 for 6GB/12GB) */
+ 	u8  reserved;       /* Reserved padding for 32-bit alignment */
++	u32 addrmap0;       /* ADDRMAP0 value used by this training */
++	u32 addrmap6;       /* ADDRMAP6 value used by this training */
++	u32 density;        /* Density configuration value used */
+ };
+ 
+ /**
+@@ -565,6 +653,71 @@ static u32 calc_crc32(u32 crc, const void *buf, size_t len)
+ 	return ~crc;
+ }
+ 
++/**
++ * dram_cache_crc() - Compute the CRC32 of a cache header and payload
++ * @hdr: Cache header followed by its register payload
++ *
++ * The CRC covers the header and payload. The @crc32 field is treated as zero.
++ *
++ * Return: CRC32 value.
++ */
++static u32 dram_cache_crc(const struct dram_cache_header *hdr)
++{
++	struct dram_cache_header tmp = *hdr;
++	u32 crc;
++
++	tmp.crc32 = 0;
++	crc = calc_crc32(0, &tmp, sizeof(tmp));
++	return calc_crc32(crc, (const u8 *)(hdr + 1), hdr->data_size);
++}
++
++/**
++ * dram_cache_header_valid() - Validate a cache header, map, and payload CRC
++ * @hdr: Cache header followed by its register payload
++ * @dram_clk: Expected DRAM clock frequency in MHz
++ * @dram_type: Expected DRAM type identifier
++ *
++ * Return: true if the header fields, address map, and checksum are valid.
++ */
++static bool dram_cache_header_valid(const struct dram_cache_header *hdr,
++				    u32 dram_clk, u32 dram_type)
++{
++	const struct a733_addr_map *map;
++
++	if (hdr->magic != DRAM_CACHE_MAGIC ||
++	    hdr->version != DRAM_CACHE_VERSION ||
++	    hdr->dram_clk != dram_clk ||
++	    hdr->dram_type != dram_type ||
++	    hdr->pmu_status != PMU_STATUS_SUCCESS ||
++	    hdr->reg_count == 0 ||
++	    hdr->reg_count > DRAM_CACHE_MAX_REGS ||
++	    hdr->data_size != hdr->reg_count * sizeof(struct dram_trained_reg))
++		return false;
++
++	map = a733_find_map(hdr->addrmap0, hdr->addrmap6, hdr->density);
++	if (!map)
++		return false;
++
++	if (hdr->ranks < 1 || hdr->ranks > 2)
++		return false;
++
++	if (hdr->rows != 15 && hdr->rows != 16)
++		return false;
++
++	if (!!hdr->density_3_4 != !!map->density)
++		return false;
++
++	if (map == &a733_addr_maps[A733_MAP_SINGLE_3_4] &&
++	    (hdr->ranks != 1 || hdr->rows != 16))
++		return false;
++
++	if (map == &a733_addr_maps[A733_MAP_DUAL_3_4] &&
++	    (hdr->ranks != 2 || hdr->rows != 16))
++		return false;
++
++	return dram_cache_crc(hdr) == hdr->crc32;
++}
++
+ /**
+  * a733_quick_dram_verify() - Verify retained memory contents across both channels
+  *
+@@ -601,7 +754,7 @@ static bool a733_quick_dram_verify(void)
+  * @dram_type: Expected DRAM type identifier
+  *
+  * Inspects the cache header at DRAM_RETENTION_SRAM, checking magic, version,
+- * frequency, type, PMU status, and CRC32 payload integrity.
++ * frequency, type, PMU status, address map, and CRC32 integrity.
+  *
+  * Return: true if valid Tier 1 cache found, false otherwise.
+  */
+@@ -609,22 +762,10 @@ static bool dram_check_tier1_retention(u32 dram_clk, u32 dram_type)
+ {
+ 	struct dram_cache_header *hdr = (struct dram_cache_header *)DRAM_RETENTION_SRAM;
+ 
+-	/* Check if Retention SRAM holds valid cached register dump */
+-	if (hdr->magic == DRAM_CACHE_MAGIC &&
+-	    hdr->version == DRAM_CACHE_VERSION &&
+-	    hdr->dram_clk == dram_clk &&
+-	    hdr->dram_type == dram_type &&
+-	    hdr->pmu_status == PMU_STATUS_SUCCESS &&
+-	    hdr->reg_count > 0 &&
+-	    hdr->reg_count <= DRAM_CACHE_MAX_REGS &&
+-	    hdr->data_size == hdr->reg_count * sizeof(struct dram_trained_reg)) {
+-		u8 *payload = (u8 *)(DRAM_RETENTION_SRAM + sizeof(*hdr));
+-		u32 crc = calc_crc32(0, payload, hdr->data_size);
+-		if (crc == hdr->crc32) {
+-			printf("DRAM [Tier 1]: Valid Retention SRAM cache (boot_count=%u, %u regs, CRC=0x%08x)!\n",
+-			       hdr->boot_count, hdr->reg_count, crc);
+-			return true;
+-		}
++	if (dram_cache_header_valid(hdr, dram_clk, dram_type)) {
++		printf("DRAM [Tier 1]: Valid Retention SRAM cache (boot_count=%u, %u regs, CRC=0x%08x)!\n",
++		       hdr->boot_count, hdr->reg_count, hdr->crc32);
++		return true;
+ 	}
+ 
+ 	return false;
+@@ -636,7 +777,7 @@ static bool dram_check_tier1_retention(u32 dram_clk, u32 dram_type)
+  * @dram_type: Expected DRAM type identifier
+  *
+  * Reads 4KB from SPI NOR sector 0x003f0000 via SPI0 controller, validates
+- * magic, version, frequency, type, and payload CRC32.
++ * magic, version, frequency, type, address map, and CRC32 integrity.
+  *
+  * Return: true if valid Tier 2 cache found and loaded, false otherwise.
+  */
+@@ -652,26 +793,20 @@ static bool dram_load_tier2_spinor(u32 dram_clk, u32 dram_type)
+ 	if (hdr->magic != DRAM_CACHE_MAGIC ||
+ 	    hdr->version != DRAM_CACHE_VERSION ||
+ 	    hdr->dram_clk != dram_clk ||
+-	    hdr->dram_type != dram_type ||
+-	    hdr->pmu_status != PMU_STATUS_SUCCESS ||
+-	    hdr->reg_count == 0 ||
+-	    hdr->reg_count > DRAM_CACHE_MAX_REGS ||
+-	    hdr->data_size != hdr->reg_count * sizeof(struct dram_trained_reg)) {
++	    hdr->dram_type != dram_type) {
+ 		printf("DRAM [Tier 2]: SPI NOR cache not found (magic=0x%08x, v=%u, clk=%u)\n",
+ 		       hdr->magic, hdr->version, hdr->dram_clk);
+ 		return false;
+ 	}
+ 
+-	u8 *payload = buf + sizeof(*hdr);
+-	u32 crc = calc_crc32(0, payload, hdr->data_size);
+-	if (crc != hdr->crc32) {
+-		printf("DRAM [Tier 2]: SPI NOR cache CRC mismatch (exp 0x%08x, got 0x%08x)\n",
+-		       hdr->crc32, crc);
++	if (!dram_cache_header_valid(hdr, dram_clk, dram_type)) {
++		printf("DRAM [Tier 2]: SPI NOR cache invalid (map=%08x/%08x/%08x, CRC=0x%08x)\n",
++		       hdr->addrmap0, hdr->addrmap6, hdr->density, hdr->crc32);
+ 		return false;
+ 	}
+ 
+ 	printf("DRAM [Tier 2]: Valid SPI NOR training cache found (boot_count=%u, %u regs, CRC=0x%08x)!\n",
+-	       hdr->boot_count, hdr->reg_count, crc);
++	       hdr->boot_count, hdr->reg_count, hdr->crc32);
+ 	return true;
+ }
+ 
+@@ -770,15 +905,17 @@ static void dram_collect_trained_regs(void)
+  * @dram_clk: Operating DRAM clock frequency in MHz
+  * @dram_type: Operating DRAM type identifier
+  * @para: Pointer to DRAM parameter structure containing probed geometry
++ * @map: Address map used by this training
+  *
+- * Formats the cache header, computes payload CRC32, updates Tier 1 retention
+- * SRAM and RTC general purpose register, and writes the cache image to
+- * Tier 2 SPI NOR flash sector 0x003f0000.
++ * Formats the cache header, computes the header and payload CRC32, updates
++ * Tier 1 retention SRAM and RTC general purpose register, and writes the cache
++ * image to Tier 2 SPI NOR flash sector 0x003f0000.
+  */
+-static void dram_save_cache_both_tiers(u32 dram_clk, u32 dram_type, const struct dram_para *para)
++static void dram_save_cache_both_tiers(u32 dram_clk, u32 dram_type,
++				       const struct dram_para *para,
++				       const struct a733_addr_map *map)
+ {
+ 	struct dram_cache_header *hdr = (struct dram_cache_header *)DRAM_RETENTION_SRAM;
+-	struct dram_trained_reg *regs = (struct dram_trained_reg *)(DRAM_RETENTION_SRAM + sizeof(*hdr));
+ 
+ 	if (hdr->reg_count == 0 || hdr->reg_count > DRAM_CACHE_MAX_REGS) {
+ 		printf("DRAM: Cannot save cache, invalid reg_count=%u\n", hdr->reg_count);
+@@ -795,9 +932,13 @@ static void dram_save_cache_both_tiers(u32 dram_clk, u32 dram_type, const struct
+ 	hdr->rows = para->rows;
+ 	hdr->density_3_4 = para->density_3_4 ? 1 : 0;
+ 	hdr->reserved = 0;
++	hdr->addrmap0 = map->addrmap0;
++	hdr->addrmap6 = map->addrmap6;
++	hdr->density = map->density;
+ 	hdr->data_size = hdr->reg_count * sizeof(struct dram_trained_reg);
+-	hdr->crc32 = calc_crc32(0, regs, hdr->data_size);
+-	hdr->pmu_status = 7;
++	hdr->pmu_status = PMU_STATUS_SUCCESS;
++	hdr->crc32 = 0;
++	hdr->crc32 = dram_cache_crc(hdr);
+ 
+ 	/* Save Tier 1 RTC flag */
+ 	writel(DRAM_CACHE_MAGIC, IOMEM(DRAM_RTC_MAGIC_REG));
+@@ -814,7 +955,7 @@ static void dram_save_cache_both_tiers(u32 dram_clk, u32 dram_type, const struct
+ 			struct dram_cache_header vhdr;
+ 			spi0_read_data(&vhdr, DRAM_CACHE_SPI_SECTOR, sizeof(vhdr));
+ 			if (vhdr.magic == DRAM_CACHE_MAGIC && vhdr.crc32 == hdr->crc32)
+-				printf("DRAM [Tier 2]: Successfully persisted and verified training cache to SPI NOR flash!\n");
++				printf("DRAM [Tier 2]: Training cache saved (header magic and CRC checked)\n");
+ 			else
+ 				printf("DRAM [Tier 2]: SPI NOR write verification FAILED (read magic=0x%08x, CRC=0x%08x, exp 0x%08x, 0x%08x)\n",
+ 				       vhdr.magic, vhdr.crc32, DRAM_CACHE_MAGIC, hdr->crc32);
+@@ -995,11 +1136,34 @@ static void pmu_dump_diagnostics(void)
+ 	printf("========================================================================\n\n");
+ }
+ 
++/**
++ * mctl_apply_addr_map() - Program the address map before PHY training
++ * @map: Candidate map to apply
++ */
++static void mctl_apply_addr_map(const struct a733_addr_map *map)
++{
++	static const u32 offsets[] = {
++		0x0c, 0x10, 0x14, 0x18, 0x20, 0x24, 0x28, 0x2c
++	};
++
++	for (u32 ch = 0; ch < 2; ch++) {
++		uintptr_t base = 0x0a130000 + ch * SUNXI_UMCTL2_CH_STRIDE;
++		for (size_t i = 0; i < ARRAY_SIZE(offsets); i++)
++			writel(map->extra[i], IOMEM(base + offsets[i]));
++		writel(map->addrmap6, IOMEM(base + 0x1c));
++		writel(map->addrmap0, IOMEM(base + 0x04));
++		writel(map->density, IOMEM(base + 0x30));
++	}
++	printf("DRAM: address map %s (%08x/%08x/%08x)\n",
++	       map->name, map->addrmap0, map->addrmap6, map->density);
++}
++
+ /**
+  * mctl_phy_init() - Initialize DDR PHY and perform training or cached restore
+  * @dram_clk: Target DRAM clock frequency in MHz
+  * @dram_type: Target DRAM memory type (e.g. 9 = LPDDR5)
+  * @force_training: Force full PMU sweep regardless of cached state
++ * @map_out: In/out address map actually attempted by this call
+  * @trained_out: Output pointer set to true if fresh training occurred, false if cached
+  *
+  * Executes the full PHY bringing-up sequence: CCU/MBUS clocks, uMCTL2 channel
+@@ -1009,8 +1173,10 @@ static void pmu_dump_diagnostics(void)
+  *
+  * Return: 0 on success, or -1 on fatal training timeout/failure.
+  */
+-static int mctl_phy_init(u32 dram_clk, u32 dram_type, bool force_training, bool *trained_out)
++static int mctl_phy_init(u32 dram_clk, u32 dram_type, bool force_training,
++			 const struct a733_addr_map **map_out, bool *trained_out)
+ {
++	const struct a733_addr_map *map = *map_out;
+ 	u32 val = 0;
+ 	bool use_cache = false;
+ 
+@@ -1022,11 +1188,14 @@ static int mctl_phy_init(u32 dram_clk, u32 dram_type, bool force_training, bool
+ 	if (IS_ENABLED(CONFIG_SUNXI_PMU_TRAINING_CACHE) &&
+ 	    (stat0 & 3) == UMCTL2_STAT_NORMAL_MODE &&
+ 	    (stat1 & 3) == UMCTL2_STAT_NORMAL_MODE &&
+-	    rtc_magic == DRAM_CACHE_MAGIC) {
++	    rtc_magic == DRAM_CACHE_MAGIC &&
++	    dram_cache_header_valid((const struct dram_cache_header *)DRAM_RETENTION_SRAM,
++				    dram_clk, dram_type)) {
+ 		printf("DRAM [Tier 1]: uMCTL2 already in NORMAL MODE (STAT ch0=0x%x, ch1=0x%x)!\n", stat0, stat1);
+ 		if (a733_quick_dram_verify()) {
+ 			printf("DRAM [Tier 1]: Warm boot memory check PASS! Bypassing all training (<1ms)!\n");
+ 			*trained_out = false;
++			*map_out = map;
+ 			return 0;
+ 		}
+ 	}
+@@ -1039,6 +1208,27 @@ static int mctl_phy_init(u32 dram_clk, u32 dram_type, bool force_training, bool
+ 		}
+ 	}
+ 
++	/*
++	 * The cached timings belong to the address map that trained them.
++	 * Restore that map instead of the first candidate, or the controller
++	 * and the PHY end up with mismatched configuration.
++	 */
++	if (use_cache) {
++		struct dram_cache_header *hdr =
++			(struct dram_cache_header *)DRAM_RETENTION_SRAM;
++
++		const struct a733_addr_map *found =
++			a733_find_map(hdr->addrmap0, hdr->addrmap6, hdr->density);
++
++		map = found;
++		printf("DRAM: restoring cached address map %s (%08x/%08x/%08x)\n",
++		       map->name, map->addrmap0, map->addrmap6, map->density);
++	}
++	*map_out = map;
++
++	/* Tell the caller whether this call consumed a training attempt. */
++	*trained_out = !use_cache;
++
+ 	/* 1. Pre-IMEM PHY setup & DMC / uMCTL2 channel configuration (Boot0 writes 0..253) */
+ 	printf("Applying pre-IMEM CCU & MBUS registers (%u writes)...\n",
+ 	       (unsigned int)ARRAY_SIZE(dram_stage2_pre_imem_ccu_mbus));
+@@ -1071,6 +1261,12 @@ static int mctl_phy_init(u32 dram_clk, u32 dram_type, bool force_training, bool
+ 		mctl_channel_swctl_commit(ch);
+ 	}
+ 
++	/* The channel table contains boot0 power-of-two ADDRMAP values. Apply
++	 * the selected map after that table, or it overwrites our registers.
++	 */
++	if (map)
++		mctl_apply_addr_map(map);
++
+ 	printf("Applying pre-IMEM PHY setup (%u writes)...\n",
+ 	       (unsigned int)ARRAY_SIZE(dram_stage2_pre_imem_phy));
+ 	mctl_write_regs(dram_stage2_pre_imem_phy, ARRAY_SIZE(dram_stage2_pre_imem_phy));
+@@ -1176,7 +1372,7 @@ static int mctl_phy_init(u32 dram_clk, u32 dram_type, bool force_training, bool
+ 	writew(0x00ce, IOMEM(SUNXI_DRAM_PHY_DBYTE_BASE + 0x005e));
+ 
+ 	/* Snapshot PHY registers to identify exact PMU training outputs on fresh training */
+-	if (!use_cache) {
++	if (!use_cache && IS_ENABLED(CONFIG_SUNXI_PMU_TRAINING_CACHE)) {
+ 		u16 *snap = (u16 *)0x00080000;
+ 		for (size_t r = 0; r < ARRAY_SIZE(dram_trained_phy_ranges); r++) {
+ 			u32 base = dram_trained_phy_ranges[r].base;
+@@ -1270,7 +1466,8 @@ static int mctl_phy_init(u32 dram_clk, u32 dram_type, bool force_training, bool
+ 		*trained_out = false;
+ 	} else {
+ 		/* Collect trained PHY registers for Retention SRAM & SPI NOR caching */
+-		dram_collect_trained_regs();
++		if (IS_ENABLED(CONFIG_SUNXI_PMU_TRAINING_CACHE))
++			dram_collect_trained_regs();
+ 		*trained_out = true;
+ 	}
+ 
+@@ -2286,38 +2483,6 @@ static bool a733_check_mem_valid(uintptr_t addr)
+ 	return (readback == 0xedcba987);
+ }
+ 
+-/**
+- * a733_check_mem_match() - Check if two addresses alias to the same DRAM cells
+- * @addr1: First physical address
+- * @addr2: Second physical address
+- *
+- * Writes distinct patterns to both addresses and verifies if writing to
+- * addr2 modified the contents at addr1 (indicating address wraparound/aliasing).
+- * Restores original contents.
+- *
+- * Return: true if addresses alias to the same physical memory, false otherwise.
+- */
+-static bool a733_check_mem_match(uintptr_t addr1, uintptr_t addr2)
+-{
+-	u32 val1, val2;
+-	bool match;
+-
+-	val1 = readl(IOMEM(addr1));
+-	val2 = readl(IOMEM(addr2));
+-
+-	writel(0x55aa55aa, IOMEM(addr1));
+-	writel(0xaa55aa55, IOMEM(addr2));
+-	dsb();
+-
+-	match = (readl(IOMEM(addr1)) == 0xaa55aa55);
+-
+-	writel(val1, IOMEM(addr1));
+-	writel(val2, IOMEM(addr2));
+-	dsb();
+-
+-	return match;
+-}
+-
+ #define A733_STRESS_WINDOW	SZ_256K
+ 
+ /*
+@@ -2360,26 +2525,29 @@ static void a733_burst_write(ulong addr, u64 v0, u64 v1, u64 v2, u64 v3)
+ 
+ static bool a733_burst_verify(ulong addr, u64 v0, u64 v1, u64 v2, u64 v3)
+ {
+-	u64 r0, r1, r2, r3, r4, r5, r6, r7;
++	u64 got[8];
++	u64 want[8] = { v0, v1, v2, v3, v1, v0, v3, v2 };
++	bool ok = true;
+ 
+ 	asm volatile("ldp %0, %1, [%8, #0]\n\t"
+ 		     "ldp %2, %3, [%8, #16]\n\t"
+ 		     "ldp %4, %5, [%8, #32]\n\t"
+ 		     "ldp %6, %7, [%8, #48]\n\t"
+-		     : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
+-		       "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7)
++		     : "=&r"(got[0]), "=&r"(got[1]), "=&r"(got[2]), "=&r"(got[3]),
++		       "=&r"(got[4]), "=&r"(got[5]), "=&r"(got[6]), "=&r"(got[7])
+ 		     : "r"(addr)
+ 		     : "memory");
+ 
+-	if (r0 != v0 || r1 != v1 || r2 != v2 || r3 != v3 ||
+-	    r4 != v1 || r5 != v0 || r6 != v3 || r7 != v2) {
+-		printf("DRAM burst fail @0x%lx: xor0=0x%016llx xor1=0x%016llx\n",
+-		       (unsigned long)addr, (unsigned long long)(r0 ^ v0),
+-		       (unsigned long long)(r1 ^ v1));
+-		return false;
++	for (int i = 0; i < 8; i++) {
++		if (got[i] == want[i])
++			continue;
++		printf("DRAM burst fail @0x%lx word %d: xor=0x%016llx\n",
++		       (unsigned long)addr, i,
++		       (unsigned long long)(got[i] ^ want[i]));
++		ok = false;
+ 	}
+ 
+-	return true;
++	return ok;
+ }
+ 
+ /*
+@@ -2433,6 +2601,21 @@ static bool a733_test_aliasing(ulong base, ulong size)
+ 		return false;
+ 	}
+ 
++	/* Check whether upper addresses fold into the low 4 GiB window. */
++	/* Unique signature at every 64 MiB; any alias overwrites another. */
++	for (offset = 0; offset < size; offset += SZ_64M)
++		writel(a733_alias_sig(offset), IOMEM(base + offset));
++	dsb();
++	for (offset = 0; offset < size; offset += SZ_64M) {
++		got = readl(IOMEM(base + offset));
++		want = a733_alias_sig(offset);
++		if (got != want) {
++			printf("DRAM alias 0x%lx: want 0x%08x got 0x%08x\n",
++			       base + offset, want, got);
++			return false;
++		}
++	}
++
+ 	return true;
+ }
+ 
+@@ -2546,6 +2729,13 @@ static bool a733_mem_stress_test(ulong base, ulong size)
+ 			return false;
+ 	}
+ 
++	/* Sweep the upper region in 256 MiB steps with a running region index. */
++	for (ulong off = SZ_4G; off < size - SZ_256K; off += SZ_256M) {
++		if (!a733_test_region(base + off, i))
++			return false;
++		i++;
++	}
++
+ 	return true;
+ }
+ 
+@@ -2558,9 +2748,12 @@ static bool a733_mem_stress_test(ulong base, ulong size)
+  * Issues a hardware Mode Register Read command through uMCTL2 MRCTRL0/1
+  * and retrieves the byte returned by the DRAM chip from the DRAMC common block.
+  *
+- * Return: Byte value read from DRAM Mode Register, or 0xff on timeout.
++ * @val: Output byte value read from the mode register
++ *
++ * Return: true when the read completed, false on timeout. A successful read
++ * may legitimately return 0xff.
+  */
+-static u8 a733_read_mr(u32 ch, u32 rank, u32 mr_addr)
++static bool a733_read_mr(u32 ch, u32 rank, u32 mr_addr, u8 *val)
+ {
+ 	uintptr_t ch_offset = (uintptr_t)ch * 0x400000UL;
+ 	void __iomem *mrstat = IOMEM(0x0a110090 + ch_offset);
+@@ -2572,29 +2765,84 @@ static u8 a733_read_mr(u32 ch, u32 rank, u32 mr_addr)
+ 	/* Clear readback data register before triggering read */
+ 	writel(0, data_reg);
+ 
+-	while ((readl(mrstat) & 0x80000000) && --timeout)
++	while ((readl(mrstat) & UMCTL2_MRSTAT_BUSY) && --timeout)
+ 		udelay(1);
+ 	if (!timeout)
+-		return 0xff;
++		return false;
+ 
+ 	reg = (1 << (rank + 4)) | 1;
+ 	writel(reg, mrctrl0);
+ 	writel(mr_addr << 8, mrctrl1);
+-	writel(reg | 0x80000000, mrctrl0);
++	writel(reg | UMCTL2_MRCTRL0_TRIGGER, mrctrl0);
+ 
+ 	timeout = 100000;
+-	while ((readl(mrctrl0) & 0x80000000) && --timeout)
++	while ((readl(mrctrl0) & UMCTL2_MRCTRL0_TRIGGER) && --timeout)
+ 		udelay(1);
+ 	if (!timeout)
+-		return 0xff;
++		return false;
++
++	timeout = 100000;
++	while ((readl(mrstat) & UMCTL2_MRSTAT_BUSY) && --timeout)
++		udelay(1);
++	if (!timeout)
++		return false;
++
++	*val = (readl(data_reg) >> 8) & 0xff;
++	return true;
++}
++
++/**
++ * a733_mem_region_present() - Check if an offset holds independent DRAM cells
++ * @base: Base DRAM address
++ * @offset: Byte offset from @base to probe
++ * @test_off: Byte offset of the 16-word test window
++ *
++ * Writes distinct patterns at the base window and at the probe address.
++ * Both patterns must remain in place. A mismatch means the probe aliases
++ * to base or is not populated. Restores the original words.
++ *
++ * Return: true if the probe address holds independent memory.
++ */
++static bool a733_mem_region_present(uintptr_t base, u64 offset,
++				    uintptr_t test_off)
++{
++	u32 saved_src[16], saved_dst[16];
++	uintptr_t src = base + test_off;
++	uintptr_t dst = base + (uintptr_t)offset + test_off;
++	bool present = true;
++
++	for (int i = 0; i < 16; i++) {
++		saved_src[i] = readl(IOMEM(src + i * 4));
++		saved_dst[i] = readl(IOMEM(dst + i * 4));
++		writel(0x5aa55aa5u + i, IOMEM(src + i * 4));
++		writel(0xa55aa55au ^ i, IOMEM(dst + i * 4));
++	}
++	dsb();
++
++	for (int i = 0; i < 16; i++) {
++		if (readl(IOMEM(src + i * 4)) != 0x5aa55aa5u + i ||
++		    readl(IOMEM(dst + i * 4)) != (0xa55aa55au ^ i)) {
++			present = false;
++			break;
++		}
++	}
+ 
+-	return (readl(data_reg) >> 8) & 0xff;
++	/* Restore the destination first so an alias cannot retain stale data. */
++	for (int i = 15; i >= 0; i--) {
++		writel(saved_dst[i], IOMEM(dst + i * 4));
++		writel(saved_src[i], IOMEM(src + i * 4));
++	}
++	dsb();
++
++	return present;
+ }
+ 
+ /**
+  * sun60i_a733_auto_detect_geometry() - Dynamically probe physical DRAM capacity and geometry
+  * @para: Pointer to DRAM parameter structure to update with probed geometry
+  *
++ * Return: true when the probe succeeds, false when base memory is not usable.
++ *
+  * Probes the installed LPDDR5 memory configuration across all Orange Pi 4 Pro
+  * board variants (4GB, 6GB, 8GB, 12GB, 16GB) using JEDEC Mode Register interrogation
+  * and physical memory verification after uMCTL2 controller initialization:
+@@ -2602,8 +2850,8 @@ static u8 a733_read_mr(u32 ch, u32 rank, u32 mr_addr)
+  *    (Samsung, SK Hynix, CXMT, Micron).
+  * 2. Interrogates JEDEC Mode Register 8 (MR8) to decode physical silicon die
+  *    density (16Gb, 24Gb non-power-of-two 3/4 density, or 32Gb).
+- * 3. Probes Rank 2 presence at +8GiB offset to distinguish single-rank (4/6/8GB)
+- *    from dual-rank (12/16GB).
++ * 3. Probes memory at +4GiB and +8GiB. MR reads on rank 1 mirror rank 0 on
++ *    single-rank boards, so only physical memory can identify rank count.
+  * 4. Verifies physical retention at base memory before committing parameters.
+  */
+ static bool sun60i_a733_auto_detect_geometry(struct dram_para *para)
+@@ -2614,8 +2862,20 @@ static bool sun60i_a733_auto_detect_geometry(struct dram_para *para)
+ 
+ 	printf("DRAM: Probing installed memory geometry...\n");
+ 
+-	u8 mr5 = a733_read_mr(0, 0, 5);
+-	u8 mr8 = a733_read_mr(0, 0, 8);
++	u8 mr5 = 0, mr8 = 0;
++	bool mr_ok = false;
++
++	for (int attempt = 0; attempt < 3; attempt++) {
++		if (a733_read_mr(0, 0, 5, &mr5) &&
++		    a733_read_mr(0, 0, 8, &mr8)) {
++			mr_ok = true;
++			break;
++		}
++	}
++	if (!mr_ok) {
++		printf("DRAM: mode register read timeout\n");
++		return false;
++	}
+ 
+ 	/* Verify base memory at 0x40001000 is functional */
+ 	if (!a733_check_mem_valid(base + test_off)) {
+@@ -2728,12 +2988,12 @@ static bool a733_invalidate_training_cache(void)
+ 	struct dram_cache_header vhdr;
+ 	int ret = 0;
+ 
+-	hdr->magic = 0;
+-	writel(0, IOMEM(DRAM_RTC_MAGIC_REG));
+-
+ 	if (!IS_ENABLED(CONFIG_SUNXI_PMU_TRAINING_CACHE))
+ 		return true;
+ 
++	hdr->magic = 0;
++	writel(0, IOMEM(DRAM_RTC_MAGIC_REG));
++
+ 	spi0_init();
+ 	for (int attempt = 0; attempt < 2; attempt++) {
+ 		ret = spi0_erase_sector(DRAM_CACHE_SPI_SECTOR);
+@@ -2756,10 +3016,44 @@ static bool a733_invalidate_training_cache(void)
+ 	return true;
+ }
+ 
++/*
++ * Pulse the DMC channel resets and enable the DRAM clocks. Run before every
++ * training attempt so a failed attempt cannot poison the next one.
++ */
++static void a733_dmc_clock_setup(void)
++{
++	u32 val = readl(IOMEM(PRCM_DRAM_CH0_CLK_REG));
++
++	val = (val & 0xffffc0c0) | 0x2728; /* Dual channel */
++	writel(val, IOMEM(PRCM_DRAM_CH0_CLK_REG));
++	writel(val, IOMEM(PRCM_DRAM_CH1_CLK_REG));
++
++	val = readl(IOMEM(PRCM_DRAM_CH0_CFG_REG));
++	val = (val & 0xfffffffc) | 3; /* Dual channel + LPDDR5 */
++	writel(val, IOMEM(PRCM_DRAM_CH0_CFG_REG));
++	writel(val, IOMEM(PRCM_DRAM_CH1_CFG_REG));
++
++	/* Un-reset and enable clock */
++	val = readl(IOMEM(PRCM_DRAM_CH0_CLK_REG));
++	val = (val & 0xffffffef) | 0x14;
++	writel(val, IOMEM(PRCM_DRAM_CH0_CLK_REG));
++	writel(val, IOMEM(PRCM_DRAM_CH1_CLK_REG));
++
++	val = (val & 0xfffffffe) | 2;
++	writel(val, IOMEM(PRCM_DRAM_CH0_CLK_REG));
++	writel(val, IOMEM(PRCM_DRAM_CH1_CLK_REG));
++	udelay(1);
++
++	val |= 3;
++	writel(val, IOMEM(PRCM_DRAM_CH0_CLK_REG));
++	writel(val, IOMEM(PRCM_DRAM_CH1_CLK_REG));
++	udelay(1);
++}
++
+ unsigned long sunxi_dram_init(void)
+ {
++	const struct a733_addr_map *active_map = NULL;
+ 	unsigned long size;
+-	int attempt;
+ 	int ret;
+ 
+ 	struct dram_para para = {
+@@ -2808,26 +3102,33 @@ unsigned long sunxi_dram_init(void)
+ 	u32 stat1 = readl(IOMEM(SUNXI_UMCTL2_CH1_BASE + UMCTL2_REG_STAT));
+ 	u32 rtc_magic = readl(IOMEM(DRAM_RTC_MAGIC_REG));
+ 
+-	if (!IS_ENABLED(CONFIG_SUNXI_PMU_FORCE_TRAINING) &&
++	if (IS_ENABLED(CONFIG_SUNXI_PMU_TRAINING_CACHE) &&
++	    !IS_ENABLED(CONFIG_SUNXI_PMU_FORCE_TRAINING) &&
+ 	    (stat0 & 3) == UMCTL2_STAT_NORMAL_MODE &&
+ 	    (stat1 & 3) == UMCTL2_STAT_NORMAL_MODE &&
+ 	    rtc_magic == DRAM_CACHE_MAGIC) {
+ 		printf("DRAM [Tier 1]: uMCTL2 already in NORMAL MODE (STAT ch0=0x%x, ch1=0x%x)!\n", stat0, stat1);
+ 		if (a733_quick_dram_verify()) {
+-			const struct dram_cache_header *hdr =
+-				(const struct dram_cache_header *)DRAM_RETENTION_SRAM;
++			struct dram_cache_header *hdr =
++				(struct dram_cache_header *)DRAM_RETENTION_SRAM;
+ 
+-			if (hdr->magic == DRAM_CACHE_MAGIC && hdr->version == DRAM_CACHE_VERSION) {
++			if (dram_cache_header_valid(hdr, dram_clk, dram_type)) {
+ 				para.ranks = hdr->ranks;
+ 				para.rows = hdr->rows;
+ 				para.density_3_4 = (hdr->density_3_4 != 0);
++				size = sun60i_a733_calc_dram_size(&para);
++				if (a733_mem_stress_test(CFG_SYS_SDRAM_BASE, size)) {
++					printf("DRAM [Tier 1]: Warm boot memory check PASS! Bypassing entire DRAM init!\n");
++					return size;
++				}
++				printf("DRAM [Tier 1]: retained memory failed the range test, doing a full init\n");
++			} else {
++				printf("DRAM [Tier 1]: cached header invalid, doing a full init\n");
+ 			}
+-			size = sun60i_a733_calc_dram_size(&para);
+-			if (a733_mem_stress_test(CFG_SYS_SDRAM_BASE, size)) {
+-				printf("DRAM [Tier 1]: Warm boot memory check PASS! Bypassing entire DRAM init!\n");
+-				return size;
+-			}
+-			printf("DRAM [Tier 1]: retained memory failed the range test, doing a full init\n");
++
++			/* Do not let the next stage take the warm boot bypass again. */
++			writel(0, IOMEM(DRAM_RTC_MAGIC_REG));
++			hdr->magic = 0;
+ 		}
+ 	}
+ 
+@@ -2837,123 +3138,255 @@ unsigned long sunxi_dram_init(void)
+ 		return 0;
+ 
+ 	/* Stage 1: CCU, DMC, uMCTL2 Channel 0/1 setup (missed by emulator) */
+-	u32 val = readl(IOMEM(PRCM_DRAM_CH0_CLK_REG));
++	a733_dmc_clock_setup();
+ 
+-	val = (val & 0xffffc0c0) | 0x2728; /* Dual channel */
+-	writel(val, IOMEM(PRCM_DRAM_CH0_CLK_REG));
+-	writel(val, IOMEM(PRCM_DRAM_CH1_CLK_REG));
+-
+-	val = readl(IOMEM(PRCM_DRAM_CH0_CFG_REG));
+-	val = (val & 0xfffffffc) | 3; /* Dual channel + LPDDR5 */
+-	writel(val, IOMEM(PRCM_DRAM_CH0_CFG_REG));
+-	writel(val, IOMEM(PRCM_DRAM_CH1_CFG_REG));
+-
+-	/* Un-reset and enable clock */
+-	val = readl(IOMEM(PRCM_DRAM_CH0_CLK_REG));
+-	val = (val & 0xffffffef) | 0x14;
+-	writel(val, IOMEM(PRCM_DRAM_CH0_CLK_REG));
+-	writel(val, IOMEM(PRCM_DRAM_CH1_CLK_REG));
++	/* Stage 2 & 3: PHY calibration, firmware training, and handoff */
++	bool fresh_trained = false;
++	bool trained = false;
++	int trainings = 0;
+ 
+-	val = (val & 0xfffffffe) | 2;
+-	writel(val, IOMEM(PRCM_DRAM_CH0_CLK_REG));
+-	writel(val, IOMEM(PRCM_DRAM_CH1_CLK_REG));
+-	udelay(1);
++	/*
++	 * Start with the boot0 power-of-two map. Other board capacities use
++	 * it as-is. If its training fails, try the single-rank 3/4 map once.
++	 * A failed cache restore retries the same map with full training. A
++	 * third training always fails on the tested boards, so stop after
++	 * two training attempts.
++	 */
++	static const enum a733_map_id a733_initial_maps[] = {
++		A733_MAP_POWER_OF_TWO,
++		A733_MAP_SINGLE_3_4,
++	};
++	size_t map_idx = 0;
++	const struct a733_addr_map *forced_map = NULL;
++	bool force = false;
++	bool first = true;
++
++	while (trainings < 2 &&
++	       (map_idx < ARRAY_SIZE(a733_initial_maps) || forced_map)) {
++		const struct a733_addr_map *map = forced_map ? forced_map :
++			&a733_addr_maps[a733_initial_maps[map_idx]];
++
++		forced_map = NULL;
++		if (!first) {
++			if (!a733_invalidate_training_cache())
++				printf("DRAM: continuing with fresh training despite cache invalidation failure\n");
++			a733_dmc_clock_setup();
++		}
++		first = false;
++
++		ret = mctl_phy_init(dram_clk, dram_type,
++				    trainings || force ||
++				    !IS_ENABLED(CONFIG_SUNXI_PMU_TRAINING_CACHE) ||
++				    IS_ENABLED(CONFIG_SUNXI_PMU_FORCE_TRAINING),
++				    &map, &fresh_trained);
++		if (fresh_trained)
++			trainings++;
++		if (ret == 0) {
++			trained = true;
++			if (fresh_trained) {
++				active_map = map;
++			} else {
++				const struct dram_cache_header *hdr =
++					(const struct dram_cache_header *)DRAM_RETENTION_SRAM;
++
++				active_map = a733_find_map(hdr->addrmap0,
++							   hdr->addrmap6,
++							   hdr->density);
++			}
++			break;
++		}
+ 
+-	val |= 3;
+-	writel(val, IOMEM(PRCM_DRAM_CH0_CLK_REG));
+-	writel(val, IOMEM(PRCM_DRAM_CH1_CLK_REG));
+-	udelay(1);
++		printf("DRAM: address map %s failed training (%d)\n",
++		       map->name, ret);
++		if (fresh_trained) {
++			map_idx++;
++		} else {
++			if (map != &a733_addr_maps[A733_MAP_POWER_OF_TWO])
++				forced_map = map;
++			force = true;
++		}
++	}
+ 
+-	/* Stage 2 & 3: PHY calibration, firmware training, and handoff */
+-	bool fresh_trained = false;
++	if (!trained) {
++		printf("DRAM: all address maps failed training! System halted.\n");
++		hang();
++	}
+ 
+-	ret = mctl_phy_init(dram_clk, dram_type,
+-			    !IS_ENABLED(CONFIG_SUNXI_PMU_TRAINING_CACHE) ||
+-			    IS_ENABLED(CONFIG_SUNXI_PMU_FORCE_TRAINING),
+-			    &fresh_trained);
+-	if (ret != 0) {
+-		printf("PMU training failed! System halted.\n");
++	if (!active_map) {
++		printf("DRAM: active address map is unknown! System halted.\n");
+ 		hang();
+ 	}
++	printf("DRAM: active address map %s\n", active_map->name);
+ 
+ 	/* Test DRAM read/write directly with MMU off */
+ 	int test_errors = a733_dump_and_test_dram("Normal DRAM Read/Write Test");
+ 
+ 	if (test_errors > 0) {
+-		if (!fresh_trained) {
+-			printf("DRAM: Cached timings failed pattern test! Invalidate caches and retrain with full PMU...\n");
+-			a733_invalidate_training_cache();
++		if (trainings >= 2) {
++			printf("DRAM: pattern test failed with no training attempt left! System halted.\n");
++			hang();
++		}
+ 
+-			ret = mctl_phy_init(dram_clk, dram_type, true, &fresh_trained);
+-			if (ret != 0) {
+-				printf("PMU re-training failed! System halted.\n");
+-				hang();
+-			}
+-			test_errors = a733_dump_and_test_dram("Retrained DRAM Read/Write Test");
+-			if (test_errors > 0) {
+-				printf("PMU training verification failed! System halted.\n");
+-				hang();
++		if (fresh_trained) {
++			if (sun60i_a733_auto_detect_geometry(&para)) {
++				size = sun60i_a733_calc_dram_size(&para);
++				active_map = a733_required_map(para.density_3_4,
++							       para.ranks);
++			} else {
++				u8 mr8 = 0;
++				bool mr8_ok = false;
++
++				for (int attempt = 0; attempt < 3 && !mr8_ok; attempt++)
++					mr8_ok = a733_read_mr(0, 0, 8, &mr8);
++				if (mr8_ok && ((mr8 >> 2) & 0x0f) == 5)
++					active_map = &a733_addr_maps[A733_MAP_SINGLE_3_4];
++				printf("DRAM: pre-retry geometry probe failed, retrying with %s\n",
++				       active_map->name);
+ 			}
+-		} else {
+-			printf("PMU training verification failed! System halted.\n");
++		}
++		printf("DRAM: %s timings failed pattern test, retraining with %s\n",
++		       fresh_trained ? "fresh" : "cached", active_map->name);
++		if (!a733_invalidate_training_cache())
++			printf("DRAM: continuing with fresh training despite cache invalidation failure\n");
++		a733_dmc_clock_setup();
++		ret = mctl_phy_init(dram_clk, dram_type, true, &active_map,
++				    &fresh_trained);
++		if (fresh_trained)
++			trainings++;
++		if (ret != 0) {
++			printf("DRAM: re-training with %s failed (%d)! System halted.\n",
++			       active_map->name, ret);
++			hang();
++		}
++		test_errors = a733_dump_and_test_dram("Retrained DRAM Read/Write Test");
++		if (test_errors > 0) {
++			printf("DRAM: pattern test failed after re-training! System halted.\n");
+ 			hang();
+ 		}
+ 	}
+ 
+ 	/* Dynamically probe installed memory geometry */
+-	sun60i_a733_auto_detect_geometry(&para);
++	if (!sun60i_a733_auto_detect_geometry(&para)) {
++		printf("DRAM: geometry probe failed after training! System halted.\n");
++		hang();
++	}
+ 
+ 	size = sun60i_a733_calc_dram_size(&para);
+ 
++	/*
++	 * Select the final map from the detected geometry. Single-rank 3/4
++	 * devices need 0x00000016; dual-rank 3/4 devices need 0x00003f16.
++	 * Other densities keep the power-of-two map.
++	 */
++	const struct a733_addr_map *required_map =
++		a733_required_map(para.density_3_4, para.ranks);
++
++	if (active_map != required_map) {
++		if (trainings >= 2) {
++			printf("DRAM: geometry needs %s but no training attempt is left! System halted.\n",
++			       required_map->name);
++			hang();
++		}
++
++		printf("DRAM: geometry %lu MiB ranks=%u needs %s, retraining\n",
++		       size >> 20, para.ranks, required_map->name);
++		struct dram_cache_header *cache_hdr =
++			(struct dram_cache_header *)DRAM_RETENTION_SRAM;
++		bool cache_present = cache_hdr->magic == DRAM_CACHE_MAGIC ||
++			readl(IOMEM(DRAM_RTC_MAGIC_REG)) == DRAM_CACHE_MAGIC;
++		if (cache_present && !a733_invalidate_training_cache())
++			printf("DRAM: continuing with fresh training despite cache invalidation failure\n");
++		a733_dmc_clock_setup();
++		ret = mctl_phy_init(dram_clk, dram_type, true, &required_map,
++				    &fresh_trained);
++		if (fresh_trained)
++			trainings++;
++		if (ret != 0) {
++			printf("DRAM: re-training with %s failed (%d)! System halted.\n",
++			       required_map->name, ret);
++			hang();
++		}
++		active_map = required_map;
++
++		if (!sun60i_a733_auto_detect_geometry(&para)) {
++			printf("DRAM: geometry probe failed after retraining! System halted.\n");
++			hang();
++		}
++		size = sun60i_a733_calc_dram_size(&para);
++
++		if (a733_required_map(para.density_3_4, para.ranks) != active_map) {
++			printf("DRAM: geometry changed after re-training! System halted.\n");
++			hang();
++		}
++
++		test_errors = a733_dump_and_test_dram("Retrained DRAM Read/Write Test");
++		if (test_errors > 0) {
++			printf("DRAM: pattern test failed after re-training! System halted.\n");
++			hang();
++		}
++	}
++
+ 	/*
+ 	 * The pattern test above only covers 16 KiB at the base of each
+ 	 * channel. Run the full range validation so a marginal training or a
+ 	 * corrupt training cache cannot boot Linux with broken memory.
+ 	 */
+-	if (!a733_mem_stress_test(CFG_SYS_SDRAM_BASE, size)) {
+-		printf("DRAM: range stress test failed (%lu MiB, %s timings)\n",
+-		       size >> 20, fresh_trained ? "fresh" : "cached");
+-
+-		/*
+-		 * Training is not deterministic, so a re-run can land on a
+-		 * better eye. Retrain from scratch until the range test passes.
+-		 */
+-		for (attempt = 1; attempt <= 3; attempt++) {
+-			a733_invalidate_training_cache();
+-			printf("DRAM: re-training, attempt %d/3\n", attempt);
+-
+-			ret = mctl_phy_init(dram_clk, dram_type, true,
+-					    &fresh_trained);
+-			if (ret != 0) {
+-				printf("PMU re-training failed!\n");
+-				continue;
++	bool range_ok = a733_mem_stress_test(CFG_SYS_SDRAM_BASE, size);
++	const ulong failed_size = size;
++
++	if (!range_ok && trainings < 2) {
++		printf("DRAM: range stress test failed (%lu MiB, %s timings), retraining with %s\n",
++		       size >> 20, fresh_trained ? "fresh" : "cached",
++		       active_map->name);
++		if (!a733_invalidate_training_cache())
++			printf("DRAM: continuing with fresh training despite cache invalidation failure\n");
++		a733_dmc_clock_setup();
++		ret = mctl_phy_init(dram_clk, dram_type, true, &active_map,
++				    &fresh_trained);
++		if (fresh_trained)
++			trainings++;
++		if (ret == 0) {
++			if (!sun60i_a733_auto_detect_geometry(&para)) {
++				printf("DRAM: geometry probe failed after range retrain! System halted.\n");
++				hang();
++			}
++			size = sun60i_a733_calc_dram_size(&para);
++			if (size < failed_size) {
++				printf("DRAM: retry detected only %lu MiB, failed span was %lu MiB\n",
++				       size >> 20, failed_size >> 20);
++				size = failed_size;
++				range_ok = false;
++			} else if (a733_required_map(para.density_3_4, para.ranks) == active_map) {
++				test_errors = a733_dump_and_test_dram(
++					"Pattern test after range retrain");
++				if (test_errors > 0) {
++					printf("DRAM: pattern test failed after range retrain! System halted.\n");
++					hang();
++				}
++				range_ok = a733_mem_stress_test(CFG_SYS_SDRAM_BASE, size);
+ 			}
+-
+-			if (a733_mem_stress_test(CFG_SYS_SDRAM_BASE, size))
+-				break;
+-
+-			printf("DRAM: range stress test failed after attempt %d\n",
+-			       attempt);
+ 		}
++	}
+ 
+-		if (attempt > 3)
+-			printf("DRAM: warning: range stress test failed after %d attempts; continuing.\n",
+-			       attempt - 1);
+-		else
+-			printf("DRAM: range stress test passed after re-training.\n");
++	if (!range_ok) {
++		printf("DRAM: no valid training passed the range test! System halted.\n");
++		hang();
+ 	}
+ 
+ 	if (fresh_trained) {
+ 		if (IS_ENABLED(CONFIG_SUNXI_PMU_TRAINING_CACHE)) {
+ 			printf("DRAM: Fresh training passed. Persisting cache to Tier 1 (Retention SRAM) and Tier 2 (SPI NOR)...\n");
+-			dram_save_cache_both_tiers(dram_clk, dram_type, &para);
++			dram_save_cache_both_tiers(dram_clk, dram_type, &para,
++						   active_map);
+ 		}
+ 	} else {
+ 		struct dram_cache_header *hdr = (struct dram_cache_header *)DRAM_RETENTION_SRAM;
+ 		hdr->boot_count++;
++		hdr->crc32 = 0;
++		hdr->crc32 = dram_cache_crc(hdr);
+ 		writel(DRAM_CACHE_MAGIC, IOMEM(DRAM_RTC_MAGIC_REG));
+ 		printf("DRAM: Fast boot successful using cached timings (boot_count=%u, %lu MiB)!\n",
+ 		       hdr->boot_count, sun60i_a733_calc_dram_size(&para) >> 20);
+ 	}
+-	return sun60i_a733_calc_dram_size(&para);
++	return size;
+ }

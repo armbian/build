@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Novice-PG <novice-pg@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 19:11:46 +0800
+Subject: drm/sun4i: block the RCQ arm timer during system suspend
+
+The commit and vblank paths can still schedule the RCQ arm timer after
+the mixer clocks are gated.  Mark the RCQ engine suspended under arm_lock
+before the timer is canceled, make every arm path drop work while the
+flag is set, and clear it only after the resume path has restored the
+clocks and registers.
+---
+ drivers/gpu/drm/sun4i/sun55i_de.c   | 17 +++++++++-
+ drivers/gpu/drm/sun4i/sun55i_de.h   |  1 +
+ drivers/gpu/drm/sun4i/sun8i_mixer.c | 16 +++++++--
+ 3 files changed, 30 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/sun4i/sun55i_de.c b/drivers/gpu/drm/sun4i/sun55i_de.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun55i_de.c
++++ b/drivers/gpu/drm/sun4i/sun55i_de.c
+@@ -976,7 +976,7 @@ static void sun55i_de_schedule_arm(struct sun55i_de *de)
+ 	u32 target, cur_line;
+ 	u64 lines;
+ 
+-	if (!de->ns_per_line || !tcon_curline_io)
++	if (de->suspended || !de->ns_per_line || !tcon_curline_io)
+ 		return;
+ 
+ 	target = sun55i_de_arm_target(de);
+@@ -1019,9 +1019,17 @@ void sun55i_de_commit(struct sun8i_mixer *mixer)
+ 	}
+ 
+ 	/* ensure shadow + heads are visible to the DMA before it is armed */
++	if (mixer->clocks_suspended)
++		return;
++
+ 	wmb();
+ 
+ 	spin_lock_irqsave(&de->arm_lock, flags);
++	if (de->suspended) {
++		de->arm_pending = false;
++		spin_unlock_irqrestore(&de->arm_lock, flags);
++		return;
++	}
+ 	/* TEMP: a stage landing while one is still pending = no vblank in between */
+ 	if (de->arm_pending) {
+ 		de->coalesced++;
+@@ -1122,6 +1130,10 @@ static enum hrtimer_restart sun55i_de_arm_timer(struct hrtimer *t)
+ 	spin_lock_irqsave(&de->arm_lock, flags);
+ 	/* hrtimer fired: a racing commit must see this and re-schedule itself */
+ 	de->arm_sched = false;
++	if (de->suspended) {
++		spin_unlock_irqrestore(&de->arm_lock, flags);
++		return HRTIMER_NORESTART;
++	}
+ 	if (de->arm_pending) {
+ 		u32 cur = tcon_curline_io ? readl(tcon_curline_io) & 0xfff : 0;
+ 
+@@ -1173,6 +1185,9 @@ void sun55i_de_vblank_quirk(struct sun8i_mixer *mixer, unsigned int cur_line)
+ 
+ 	spin_lock_irqsave(&de->arm_lock, flags);
+ 
++	if (de->suspended)
++		goto out;
++
+ 	/* nothing staged, or a timed arm is already pending for this commit */
+ 	if (!de->arm_pending || de->arm_sched)
+ 		goto out;
+diff --git a/drivers/gpu/drm/sun4i/sun55i_de.h b/drivers/gpu/drm/sun4i/sun55i_de.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun55i_de.h
++++ b/drivers/gpu/drm/sun4i/sun55i_de.h
+@@ -130,6 +130,7 @@ struct sun55i_de {
+ 	bool				arm_pending;	/* RCQ staged, not armed */
+ 	bool				arm_sched;	/* hrtimer queued for the arm */
+ 	bool				armed_once;	/* datapath fully loaded once */
++	bool				suspended;	/* clocks gated, no arms */
+ 	/*
+ 	 * Full-reload arms left to issue after a modeset. A single full-reload
+ 	 * RCQ load does not reliably latch every block (live-verified: the
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.c b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -512,14 +512,15 @@ static int sun50i_mixer_suspend(struct sunxi_engine *engine)
+ 
+ 		/*
+ 		 * A pending RCQ arm timer can touch the mixer registers after
+-		 * the clocks are gated.  Cancel it outside arm_lock (the timer
+-		 * callback takes that lock) and drop any staged arm.
++		 * the clocks are gated.  Block new arms under arm_lock, then
++		 * cancel the timer outside it (the callback takes that lock).
+ 		 */
+-		hrtimer_cancel(&de->arm_timer);
+ 		spin_lock_irqsave(&de->arm_lock, flags);
++		de->suspended = true;
+ 		de->arm_sched = false;
+ 		de->arm_pending = false;
+ 		spin_unlock_irqrestore(&de->arm_lock, flags);
++		hrtimer_cancel(&de->arm_timer);
+ 	}
+ 
+ 	/* OEM manager shutdown allows 5 ms for the disable to settle. */
+@@ -555,6 +556,15 @@ static int sun50i_mixer_resume(struct sunxi_engine *engine)
+ 	if (ret)
+ 		goto err_mod;
+ 
++	if (mixer->cfg->uses_rcq && mixer->de) {
++		struct sun55i_de *de = mixer->de;
++		unsigned long flags;
++
++		spin_lock_irqsave(&de->arm_lock, flags);
++		de->suspended = false;
++		spin_unlock_irqrestore(&de->arm_lock, flags);
++	}
++
+ 	mixer->clocks_suspended = false;
+ 	return 0;
+ err_mod:
+-- 
+Armbian
+

@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Schmiedel <Martin.Schmiedel@tq-group.com>
+Date: Wed, 9 Dec 2026 09:10:13 +0100
+Subject: [PATCH 4/7] drm/bridge: dw-hdmi: set CEC physical address with bridge
+ connector
+
+With DRM_BRIDGE_ATTACH_NO_CONNECTOR, dw-hdmi registers no CEC notifier,
+so the CEC adapter keeps physical address f.f.f.f and claims no logical
+address. Register the notifier in the attach path and set the address
+from the EDID in the bridge edid_read callback. Seen on i.MX8MP.
+
+Signed-off-by: Martin Schmiedel <Martin.Schmiedel@tq-group.com>
+---
+ drivers/gpu/drm/bridge/synopsys/dw-hdmi.c | 31 +++++++++++++++++++++--
+ 1 file changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
+index 937d61c..e0208d7 100644
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
+@@ -2926,7 +2926,21 @@ static int dw_hdmi_bridge_attach(struct drm_bridge *bridge,
+ 		if (!next_bridge)
+ 			return -EPROBE_DEFER;
+ 
+-		return drm_bridge_attach(encoder, next_bridge, bridge, flags);
++		int ret = drm_bridge_attach(encoder, next_bridge, bridge, flags);
++		if (ret)
++			return ret;
++
++		/* No own connector: register the CEC notifier here. */
++		struct cec_notifier *notifier =
++			cec_notifier_conn_register(hdmi->dev, NULL, NULL);
++		if (!notifier)
++			return -ENOMEM;
++
++		mutex_lock(&hdmi->cec_notifier_mutex);
++		hdmi->cec_notifier = notifier;
++		mutex_unlock(&hdmi->cec_notifier_mutex);
++
++		return 0;
+ 	}
+ 
+ 	return dw_hdmi_connector_create(hdmi);
+@@ -3016,12 +3030,25 @@ dw_hdmi_bridge_detect(struct drm_bridge *bridge, struct drm_connector *connector
+ 	return dw_hdmi_detect(hdmi);
+ }
+ 
++static void dw_hdmi_cec_set_phys_addr(struct dw_hdmi *hdmi,
++				      const struct drm_edid *drm_edid)
++{
++	mutex_lock(&hdmi->cec_notifier_mutex);
++	cec_notifier_set_phys_addr_from_edid(hdmi->cec_notifier,
++					     drm_edid ? drm_edid_raw(drm_edid) : NULL);
++	mutex_unlock(&hdmi->cec_notifier_mutex);
++}
++
+ static const struct drm_edid *dw_hdmi_bridge_edid_read(struct drm_bridge *bridge,
+ 						       struct drm_connector *connector)
+ {
+ 	struct dw_hdmi *hdmi = bridge->driver_private;
++	const struct drm_edid *drm_edid;
+ 
+-	return dw_hdmi_edid_read(hdmi, connector);
++	drm_edid = dw_hdmi_edid_read(hdmi, connector);
++	dw_hdmi_cec_set_phys_addr(hdmi, drm_edid);
++
++	return drm_edid;
+ }
+ 
+ static const struct drm_bridge_funcs dw_hdmi_bridge_funcs = {
+-- 
+2.53.0
+

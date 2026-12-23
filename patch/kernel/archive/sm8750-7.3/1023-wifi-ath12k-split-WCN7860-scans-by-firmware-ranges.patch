@@ -1,6 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: danyi <308664957+mydanyi@users.noreply.github.com>
-Subject: [PATCH] wifi: ath12k: split WCN7860 scans by firmware ranges
+Date: Mon, 14 Dec 2026 14:57:18 +0000
+Subject: wifi: ath12k: split WCN7860 scans by firmware ranges
 
 WCN7860 firmware can describe two PHY frequency ranges even when the
 driver exposes one pdev and one logical radio in DBS_OR_SBS mode. Split
@@ -9,12 +10,31 @@ configuration; leave other hardware modes on their existing scan path.
 
 Channel, SSID and IE order is preserved, exactly one final completion
 is reported, and aborted or failed scans are cleaned up.
-
 ---
+ drivers/net/wireless/ath/ath12k/core.h |   3 +
+ drivers/net/wireless/ath/ath12k/mac.c  | 223 +++++++++-
+ drivers/net/wireless/ath/ath12k/wmi.c  |   7 +
+ 3 files changed, 227 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/net/wireless/ath/ath12k/core.h b/drivers/net/wireless/ath/ath12k/core.h
+index 111111111111..222222222222 100644
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -636,6 +636,9 @@ struct ath12k {
+ 		bool finish_queued;
+ 		struct wiphy_work vdev_clean_wk;
+ 		struct ath12k_link_vif *arvif;
++		struct ath12k_wmi_scan_req_arg *range_req;
++		u32 range_next;
++		u32 range_split_freq;
+ 	} scan;
+ 
+ 	struct {
 diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/ath12k/mac.c
+index 111111111111..222222222222 100644
 --- a/drivers/net/wireless/ath/ath12k/mac.c
 +++ b/drivers/net/wireless/ath/ath12k/mac.c
-@@ -5290,6 +5290,127 @@
+@@ -5319,6 +5319,127 @@ ath12k_mac_select_scan_device(struct ieee80211_hw *hw,
  	return NULL;
  }
  
@@ -142,7 +162,7 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  void __ath12k_mac_scan_finish(struct ath12k *ar)
  {
  	struct ieee80211_hw *hw = ath12k_ar_to_hw(ar);
-@@ -5305,7 +5426,13 @@
+@@ -5334,7 +5455,13 @@ void __ath12k_mac_scan_finish(struct ath12k *ar)
  			ieee80211_remain_on_channel_expired(hw);
  		fallthrough;
  	case ATH12K_SCAN_STARTING:
@@ -157,7 +177,7 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  		complete_all(&ar->scan.completed);
  		wiphy_work_queue(ar->ah->hw->wiphy, &ar->scan.vdev_clean_wk);
  		break;
-@@ -5315,6 +5442,8 @@
+@@ -5344,6 +5471,8 @@ void __ath12k_mac_scan_finish(struct ath12k *ar)
  void ath12k_mac_scan_finish(struct ath12k *ar)
  {
  	spin_lock_bh(&ar->data_lock);
@@ -166,7 +186,7 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  	__ath12k_mac_scan_finish(ar);
  	spin_unlock_bh(&ar->data_lock);
  }
-@@ -5435,12 +5564,11 @@
+@@ -5464,13 +5593,12 @@ static void ath12k_scan_vdev_clean_work(struct wiphy *wiphy, struct wiphy_work *
  					 scan.vdev_clean_wk);
  	struct ath12k_hw *ah = ar->ah;
  	struct ath12k_link_vif *arvif;
@@ -175,12 +195,13 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  	lockdep_assert_wiphy(wiphy);
  
  	arvif = ar->scan.arvif;
--
--	wiphy_delayed_work_cancel(wiphy, &ar->scan.timeout);
  
+-	wiphy_delayed_work_cancel(wiphy, &ar->scan.timeout);
+-
  	/* The scan vdev has already been deleted. This can occur when a
  	 * new scan request is made on the same vif with a different
-@@ -5449,7 +5577,46 @@
+ 	 * frequency, causing the scan arvif to move from one radio to
+@@ -5478,7 +5606,46 @@ static void ath12k_scan_vdev_clean_work(struct wiphy *wiphy, struct wiphy_work *
  	 * arvif is already deleted. Alternatively, if the scan vdev is not
  	 * being used as an actual vdev, then do not delete it.
  	 */
@@ -228,7 +249,7 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  		goto work_complete;
  
  	ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "mac clean scan vdev (link id %u)",
-@@ -5459,6 +5626,21 @@
+@@ -5488,6 +5655,21 @@ static void ath12k_scan_vdev_clean_work(struct wiphy *wiphy, struct wiphy_work *
  	ath12k_mac_unassign_link_vif(arvif);
  
  work_complete:
@@ -250,7 +271,7 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  	spin_lock_bh(&ar->data_lock);
  	ar->scan.arvif = NULL;
  	if (!ar->scan.is_roc) {
-@@ -5689,9 +5871,11 @@
+@@ -5718,9 +5900,11 @@ static int ath12k_mac_initiate_hw_scan(struct ieee80211_hw *hw,
  	struct ath12k_link_vif *arvif;
  	struct cfg80211_scan_request *req = &hw_req->req;
  	struct ath12k_wmi_scan_req_arg *arg = NULL;
@@ -262,7 +283,7 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  	bool create = true;
  
  	lockdep_assert_wiphy(hw->wiphy);
-@@ -5807,7 +5991,28 @@
+@@ -5836,7 +6020,28 @@ static int ath12k_mac_initiate_hw_scan(struct ieee80211_hw *hw,
  	for (i = 0; i < arg->num_chan; i++)
  		arg->chan_list[i] = chan_list[i]->center_freq;
  
@@ -292,7 +313,7 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  	if (ret) {
  		if (ret == -EBUSY)
  			ath12k_dbg(ar->ab, ATH12K_DBG_MAC,
-@@ -5815,6 +6020,9 @@
+@@ -5844,6 +6049,9 @@ static int ath12k_mac_initiate_hw_scan(struct ieee80211_hw *hw,
  		else
  			ath12k_warn(ar->ab, "failed to start hw scan: %d\n", ret);
  
@@ -302,7 +323,7 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  		spin_lock_bh(&ar->data_lock);
  		ar->scan.state = ATH12K_SCAN_IDLE;
  		ar->scan.finish_queued = false;
-@@ -5827,7 +6035,7 @@
+@@ -5856,7 +6064,7 @@ static int ath12k_mac_initiate_hw_scan(struct ieee80211_hw *hw,
  	/* Add a margin to account for event/command processing */
  	wiphy_delayed_work_queue(ath12k_ar_to_hw(ar)->wiphy,
  				 &ar->scan.timeout,
@@ -311,7 +332,7 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  						  ATH12K_MAC_SCAN_TIMEOUT_MSECS));
  
  exit:
-@@ -5908,6 +6116,7 @@
+@@ -5937,6 +6145,7 @@ int ath12k_mac_op_hw_scan(struct ieee80211_hw *hw,
  			ar = arvif->ar;
  			if (ar->scan.arvif == arvif) {
  				wiphy_work_cancel(hw->wiphy, &ar->scan.vdev_clean_wk);
@@ -319,7 +340,7 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  				spin_lock_bh(&ar->data_lock);
  				ar->scan.arvif = NULL;
  				ar->scan.state = ATH12K_SCAN_IDLE;
-@@ -10082,6 +10291,7 @@
+@@ -10131,6 +10340,7 @@ static void ath12k_mac_stop(struct ath12k *ar)
  
  	wiphy_delayed_work_cancel(ath12k_ar_to_hw(ar)->wiphy, &ar->scan.timeout);
  	wiphy_work_cancel(ath12k_ar_to_hw(ar)->wiphy, &ar->scan.vdev_clean_wk);
@@ -327,7 +348,7 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  	cancel_work_sync(&ar->regd_channel_update_work);
  	cancel_work_sync(&ar->regd_update_work);
  	cancel_work_sync(&ar->ab->rfkill_work);
-@@ -11085,6 +11295,7 @@
+@@ -11133,6 +11343,7 @@ void ath12k_mac_op_remove_interface(struct ieee80211_hw *hw,
  		 */
  		if (ar->scan.arvif == arvif) {
  			wiphy_work_cancel(hw->wiphy, &ar->scan.vdev_clean_wk);
@@ -335,23 +356,11 @@ diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/at
  
  			spin_lock_bh(&ar->data_lock);
  			ar->scan.arvif = NULL;
-diff --git a/drivers/net/wireless/ath/ath12k/core.h b/drivers/net/wireless/ath/ath12k/core.h
---- a/drivers/net/wireless/ath/ath12k/core.h
-+++ b/drivers/net/wireless/ath/ath12k/core.h
-@@ -645,6 +645,9 @@
- 		bool finish_queued;
- 		struct wiphy_work vdev_clean_wk;
- 		struct ath12k_link_vif *arvif;
-+		struct ath12k_wmi_scan_req_arg *range_req;
-+		u32 range_next;
-+		u32 range_split_freq;
- 	} scan;
- 
- 	struct {
 diff --git a/drivers/net/wireless/ath/ath12k/wmi.c b/drivers/net/wireless/ath/ath12k/wmi.c
+index 111111111111..222222222222 100644
 --- a/drivers/net/wireless/ath/ath12k/wmi.c
 +++ b/drivers/net/wireless/ath/ath12k/wmi.c
-@@ -7515,6 +7515,10 @@
+@@ -7558,6 +7558,10 @@ static void ath12k_scan_event(struct ath12k_base *ab, struct sk_buff *skb)
  		ath12k_wmi_event_scan_started(ar);
  		break;
  	case WMI_SCAN_EVENT_COMPLETED:
@@ -362,7 +371,7 @@ diff --git a/drivers/net/wireless/ath/ath12k/wmi.c b/drivers/net/wireless/ath/at
  		ath12k_wmi_event_scan_completed(ar);
  		break;
  	case WMI_SCAN_EVENT_BSS_CHANNEL:
-@@ -7528,6 +7532,9 @@
+@@ -7571,6 +7575,9 @@ static void ath12k_scan_event(struct ath12k_base *ab, struct sk_buff *skb)
  		ath12k_wmi_event_scan_start_failed(ar);
  		break;
  	case WMI_SCAN_EVENT_DEQUEUED:
@@ -372,3 +381,6 @@ diff --git a/drivers/net/wireless/ath/ath12k/wmi.c b/drivers/net/wireless/ath/at
  		__ath12k_mac_scan_finish(ar);
  		break;
  	case WMI_SCAN_EVENT_PREEMPTED:
+-- 
+Armbian
+

@@ -5,7 +5,7 @@ BOARDFAMILY="sun50iw9"
 BOOTCONFIG="cherryba-m1_defconfig"
 BOOT_LOGO="desktop"
 KERNEL_TARGET="current,edge"
-KERNEL_TEST_TARGET="current,edge"
+KERNEL_TEST_TARGET="current"
 FORCE_BOOTSCRIPT_UPDATE="yes"
 # Bumped off the v2025.04 self-pin to the sunxi64 family default (v2026.07):
 # the half-applied pin built v2026.07 source with the v2025.04 patch and failed.

@@ -1,0 +1,154 @@
+Subject: [PATCH] arm: qcom: pass the OnePlus 8T ABL slot to GRUB
+
+Read ABL bootargs before relocation. Publish the existing Android A/B
+SMBIOS protocol only when the arguments identify a valid slot.
+Restore the board compatible if ABL supplies the control DT after a stock overlay.
+
+diff --git a/arch/arm/mach-snapdragon/Makefile b/arch/arm/mach-snapdragon/Makefile
+--- a/arch/arm/mach-snapdragon/Makefile
++++ b/arch/arm/mach-snapdragon/Makefile
+@@ -3,5 +3,6 @@
+ # (C) Copyright 2015 Mateusz Kulikowski <mateusz.kulikowski@gmail.com>
+ 
+ obj-y += board.o
++obj-$(CONFIG_GENERATE_SMBIOS_TABLE) += kebab_smbios.o
+ obj-$(CONFIG_EFI_HAVE_CAPSULE_SUPPORT) += capsule_update.o
+ obj-$(CONFIG_OF_LIVE) += of_fixup.o
+diff --git a/arch/arm/mach-snapdragon/qcom-priv.h b/arch/arm/mach-snapdragon/qcom-priv.h
+--- a/arch/arm/mach-snapdragon/qcom-priv.h
++++ b/arch/arm/mach-snapdragon/qcom-priv.h
+@@ -16,11 +16,12 @@
+ };
+ 
+ extern enum qcom_boot_source qcom_boot_source;
++void qcom_kebab_save_slot(const void *abl_fdt);
+ 
+ #if IS_ENABLED(CONFIG_EFI_HAVE_CAPSULE_SUPPORT)
+ void qcom_configure_capsule_updates(void);
+ #else
+-void qcom_configure_capsule_updates(void) {}
++static inline void qcom_configure_capsule_updates(void) {}
+ #endif /* EFI_HAVE_CAPSULE_SUPPORT */
+ 
+ #endif /* __QCOM_PRIV_H__ */
+diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
+--- a/arch/arm/mach-snapdragon/board.c
++++ b/arch/arm/mach-snapdragon/board.c
+@@ -257,6 +257,20 @@
+ 		*fdtp = external_fdt;
+ 		ret = 0;
+ 	}
++
++	if (fdt_getprop(*fdtp, 0, "armbian,kebab-boot-dtb", NULL)) {
++		static const char compatible[] = "oneplus,kebab\0qcom,sm8250";
++		int err;
++
++		if (fdt_node_check_compatible(*fdtp, 0, "oneplus,kebab")) {
++			err = fdt_setprop(*fdtp, 0, "compatible", compatible,
++					  sizeof(compatible));
++			if (err)
++				return err;
++		}
++		if (IS_ENABLED(CONFIG_GENERATE_SMBIOS_TABLE) && external_valid)
++			qcom_kebab_save_slot(external_fdt);
++	}
+ 
+ 	qcom_psci_fixup(*fdtp);
+ 
+diff --git a/arch/arm/mach-snapdragon/kebab_smbios.c b/arch/arm/mach-snapdragon/kebab_smbios.c
+new file mode 100644
+--- /dev/null
++++ b/arch/arm/mach-snapdragon/kebab_smbios.c
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: GPL-2.0+
++
++#include <linux/kernel.h>
++#include <linux/libfdt.h>
++#include <linux/string.h>
++#include <mapmem.h>
++#include <smbios.h>
++
++#include "qcom-priv.h"
++
++/* Capture ABL's slot before relocation clears BSS. */
++static char boot_slot __section(".data") = 0;
++
++void qcom_kebab_save_slot(const void *abl_fdt)
++{
++	static const char * const keys[] = {
++		"androidboot.slot_suffix=", "androidboot.slot=", "slot_suffix=",
++	};
++	const char *arg, *value;
++	char detected = 0;
++	size_t len, key_len, value_len, i;
++	int chosen, size;
++
++	boot_slot = 0;
++	chosen = fdt_path_offset(abl_fdt, "/chosen");
++	if (chosen < 0)
++		return;
++	arg = fdt_getprop(abl_fdt, chosen, "bootargs", &size);
++	if (!arg || size <= 0 || arg[size - 1] ||
++	    strlen(arg) != (size_t)size - 1)
++		return;
++
++	while (*arg) {
++		arg += strspn(arg, " \t\r\n");
++		len = strcspn(arg, " \t\r\n");
++		for (i = 0; i < ARRAY_SIZE(keys); i++) {
++			key_len = strlen(keys[i]);
++			if (len < key_len || strncmp(arg, keys[i], key_len))
++				continue;
++			value = arg + key_len;
++			value_len = len - key_len;
++			if (i != 1) {
++				if (value_len != 2 || *value != '_')
++					return;
++				value++;
++				value_len--;
++			}
++			if (value_len != 1 || (*value != 'a' && *value != 'b'))
++				return;
++			if (detected && detected != *value)
++				return;
++			detected = *value;
++			break;
++		}
++		arg += len;
++	}
++
++	boot_slot = detected;
++}
++
++#define SLOT_PROTOCOL "U-Boot Android A/B v1"
++
++/* GRUB reads the protocol and slot strings at offsets 4 and 5. */
++struct __packed kebab_smbios_slot {
++	struct smbios_header hdr;
++	u8 protocol;
++	u8 suffix;
++	char strings[sizeof(SLOT_PROTOCOL) + sizeof("_a") + 1];
++};
++
++int smbios_write_oem(ulong *current, int *handle)
++{
++	struct kebab_smbios_slot *record;
++	char suffix[3] = { '_', boot_slot, 0 };
++
++	if (!boot_slot)
++		return 0;
++
++	record = map_sysmem(*current, sizeof(*record));
++	memset(record, 0, sizeof(*record));
++	record->hdr.type = 128;
++	record->hdr.length = offsetof(struct kebab_smbios_slot, strings);
++	record->hdr.handle = (*handle)++;
++	record->protocol = 1;
++	record->suffix = 2;
++	memcpy(record->strings, SLOT_PROTOCOL, sizeof(SLOT_PROTOCOL));
++	memcpy(record->strings + sizeof(SLOT_PROTOCOL), suffix, sizeof(suffix));
++	*current += sizeof(*record);
++	unmap_sysmem(record);
++
++	return sizeof(*record);
++}

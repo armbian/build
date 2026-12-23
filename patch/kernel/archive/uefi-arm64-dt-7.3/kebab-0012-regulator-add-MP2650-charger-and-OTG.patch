@@ -1,0 +1,1020 @@
+Subject: [PATCH] regulator: port the MP2650 charger and OTG regulator to 7.3
+
+Based on the Armbian sm8250-6.18 driver by matsta10 (Armbian #11753).
+Use firmware references for the fuel gauge and TCPM power supply.
+Limit the input current to the value reported by TCPM, up to 2 A.
+
+diff --git a/Documentation/devicetree/bindings/regulator/mps,mp2650-otg.yaml b/Documentation/devicetree/bindings/regulator/mps,mp2650-otg.yaml
+new file mode 100644
+index 0000000..7990dee
+--- /dev/null
++++ b/Documentation/devicetree/bindings/regulator/mps,mp2650-otg.yaml
+@@ -0,0 +1,45 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/regulator/mps,mp2650-otg.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Monolithic Power Systems MP2650 charger and OTG boost
++
++maintainers:
++  - Jianfeng Liu <liujianfeng1994@gmail.com>
++
++description:
++  The MP2650 charges the battery and supplies 5 V VBUS in USB host mode.
++  The OnePlus 8T uses a two-cell pack and an external fuel gauge.
++
++allOf:
++  - $ref: regulator.yaml#
++
++properties:
++  compatible:
++    const: mps,mp2650-otg
++
++  reg:
++    maxItems: 1
++
++  enable-gpios:
++    maxItems: 1
++    description: Enables the OTG boost.
++
++  mps,fuel-gauge:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: Fuel gauge that measures pack voltage and temperature.
++
++  mps,typec-port:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: Type-C port controller that reports the available input current.
++
++required:
++  - compatible
++  - reg
++  - enable-gpios
++  - mps,fuel-gauge
++  - mps,typec-port
++
++unevaluatedProperties: false
+diff --git a/drivers/regulator/Kconfig b/drivers/regulator/Kconfig
+index 9e4d3b8..ccaba5e 100644
+--- a/drivers/regulator/Kconfig
++++ b/drivers/regulator/Kconfig
+@@ -842,6 +842,16 @@ config REGULATOR_MCP16502
+ 	  through the regulator interface. In addition it enables
+ 	  suspend-to-ram/standby transition.
+ 
++config REGULATOR_MP2650_OTG
++	tristate "MPS MP2650 OTG boost and 2S charger (OnePlus 8T)"
++	depends on I2C && OF && POWER_SUPPLY
++	select REGMAP_I2C
++	help
++	  VBUS regulator for the OTG boost of the MPS MP2650 charger, as used
++	  for USB host power on the OnePlus 8T, plus a conservative 2S charger
++	  (8.70 V, 1.1 A) with a software temperature window from the
++	  bq28z610 fuel gauge.
++
+ config REGULATOR_MP5416
+ 	tristate "Monolithic MP5416 PMIC"
+ 	depends on I2C && OF
+diff --git a/drivers/regulator/Makefile b/drivers/regulator/Makefile
+index 5a764ce..9941737 100644
+--- a/drivers/regulator/Makefile
++++ b/drivers/regulator/Makefile
+@@ -101,6 +101,7 @@ obj-$(CONFIG_REGULATOR_MC13783) += mc13783-regulator.o
+ obj-$(CONFIG_REGULATOR_MC13892) += mc13892-regulator.o
+ obj-$(CONFIG_REGULATOR_MC13XXX_CORE) +=  mc13xxx-regulator-core.o
+ obj-$(CONFIG_REGULATOR_MCP16502) += mcp16502.o
++obj-$(CONFIG_REGULATOR_MP2650_OTG) += mp2650-otg-regulator.o
+ obj-$(CONFIG_REGULATOR_MP5416) += mp5416.o
+ obj-$(CONFIG_REGULATOR_MP8859) += mp8859.o
+ obj-$(CONFIG_REGULATOR_MP886X) += mp886x.o
+diff --git a/drivers/regulator/mp2650-otg-regulator.c b/drivers/regulator/mp2650-otg-regulator.c
+new file mode 100644
+index 0000000..1d69060
+--- /dev/null
++++ b/drivers/regulator/mp2650-otg-regulator.c
+@@ -0,0 +1,924 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MPS MP2650 on the OnePlus 8T ("kebab"): OTG boost as a VBUS regulator, plus
++ * a minimal, conservative 2S charger (power_supply "mp2650-charger").
++ *
++ * The 8T has a 2S battery (stock DT qcom,vbatt_num = <2>); all charging goes
++ * through the MP2650 (I2C 0x5c on QUP SE5), not the PM8150B SMB5:
++ * oplus_battery_msm8250.c:16170 picks mp2650_chg_ops for vbatt_num == 2.
++ *
++ * Source references below are LineageOS android_kernel_oneplus_sm8250
++ * (branch lineage-22.2):
++ *   [C] drivers/power/oplus/charger_ic/oplus_mp2650.c
++ *   [H] drivers/power/oplus/charger_ic/oplus_mp2650.h
++ *   [D] arch/arm64/boot/dts/vendor/19805/kona-mtp.dtsi  (19805 = kebab)
++ *
++ * Every charge parameter is at or below the vendor value. Safety rules:
++ *  - each register write is read back; any mismatch latches a fault and
++ *    charging stays off until the driver is reloaded;
++ *  - the MP2650 watchdog is ON (40 s, as [C] mp2650_hardware_init() :2459)
++ *    and kicked every 10 s from a delayed work, so if Linux stops, the chip
++ *    falls back to its own power-on defaults instead of our settings;
++ *  - software temperature window from the bq28z610 fuel gauge: charge only
++ *    between 0 and 45 C (the MP2650 NTC input is disabled on this board,
++ *    REG0A[5:4] reads 3), resume between 2 and 43 C;
++ *  - pack over-voltage guard: > 8800 mV (4.40 V/cell) latches charging off;
++ *  - charging and OTG are mutually exclusive: the charger work never touches
++ *    CHG_EN while OTG_EN is set, and OTG enable clears CHG_EN first.
++ *
++ * Use an 8.70 V pack limit with 1.1 A charging normally, or up to 3 A on
++ * 9 V PD in the vendor's little-cool and normal temperature bands. Limit
++ * input current to what TCPM negotiated and what VBUS can sustain.
++ * VOOC and the full vendor temperature profile are out of scope.
++ */
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/power_supply.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/regulator/driver.h>
++#include <linux/regulator/of_regulator.h>
++#include <linux/workqueue.h>
++
++#define REG00		0x00	/* [6:0] 1st input current limit, 50 mA/step ([H]:42-45) */
++#define REG01		0x01	/* input voltage limit, 100 mV/step */
++#define REG02		0x02	/* [7:0] charge current, 50 mA/step ([H]:79-82) */
++#define REG03		0x03	/* [7:4] precharge, [3:0] termination 100 mA/step ([H]:88-99) */
++#define REG04		0x04	/* [6:1] float V/cell 37125+125*n (0.1 mV) ([H]:112-115) */
++#define REG07		0x07	/* [7:6] cells, [5:4] precharge thr, [3:0] OTG ilim ([H]:159-176) */
++#define REG08		0x08
++#define REG08_CHG_EN	BIT(4)	/* [H]:197-199 */
++#define REG08_OTG_EN	BIT(5)	/* [H]:201-203 */
++#define REG08_WDT_RST	BIT(6)	/* [H]:205-207, self clearing */
++#define REG09		0x09
++#define REG09_WDT_MASK	0x30	/* [H]:231-235 */
++#define REG09_WDT_40S	0x10
++#define REG09_TERM_EN	BIT(6)	/* [H]:237-239 */
++#define REG09_TMR_EN	BIT(3)	/* [H]:227-229 */
++#define REG0F		0x0f	/* [6:0] 2nd input current limit ([H]: REG0F_..._2ND_CURRENT_LIMIT) */
++#define REG0A		0x0a	/* NTC/JEITA control; [5:4]=3 (off) on kebab, logged only */
++#define REG13		0x13
++#define REG13_STAT	0x0c	/* [3:2] 0 none, 1 pre, 2 fast, 3 done ([H]:416-420) */
++#define REG14		0x14	/* faults ([H]:442-465) */
++#define REG16		0x16	/* VBAT ADC word >> 6, 12.5 mV ([H]:478-483) */
++#define REG1A		0x1a	/* ICHG ADC word >> 6, 12.5 mA ([H]:496-501) */
++#define REG1C		0x1c	/* VIN ADC word >> 6, 25 mV ([H]:505-510) */
++#define REG3F		0x3f
++#define REG53		0x53	/* test-mode key */
++
++#define MP2650_OTG_ILIM_1250MA	0x05	/* [C] mp2650_hardware_init :2418, [H]:164 */
++
++/*
++ * The charge profile. Field value -> physical value, with the vendor value:
++ *  float  : 4350 mV/cell = 8.70 V pack. (4350*10-37125)/125 = 51 -> REG04[6:1].
++ *           Vendor normal is 4435 mV/cell ([D] qcom,temp_normal_vfloat_mv
++ *           <4435>); we stay 85 mV/cell lower on purpose.
++ *  ichg   : 1100 mA -> 22 normally; 3000 mA -> 60 for 9 V PD at 12-45 C
++ *           (45 C excluded), matching the vendor's 3 A bands ([D]).
++ *  icl    : up to 2000 mA -> 40 normally; 3000 mA -> 60 for 9 V PD ([D]).
++ *  iterm  : 200 mA -> 2 (REG03[3:0], hardware termination left ON; the vendor
++ *           turns it off because its framework terminates in software [C] :2412,
++ *           we have no such framework).
++ *  ipre   : 480 mA -> (480/60)+1 = 9 in REG03[7:4], exactly as [C]
++ *           mp2650_set_prechg_current() :1128-1130 with WPC_PRECHARGE_CURRENT 480 ([H]:25).
++ *  timer  : safety timer left ON at 12 h (the vendor disables it, [C] :2422).
++ */
++#define FLOAT_FIELD	51
++#define ICHG_BASE_FIELD	22
++#define ICHG_PD_FIELD	60
++#define ICL_BASE_FIELD	40
++#define ICL_MAX_FIELD	60
++#define ICL_IDLE_FIELD	2U
++#define CURRENT_STEP_UA	50000
++#define VINDPM_BASE_MV	4500
++#define VINDPM_PD_MV	8500
++#define AICL_SETTLE_MS	50
++#define ITERM_FIELD	2
++#define IPRE_FIELD	9
++
++#define PACK_OV_UV	8800000	/* 4.40 V/cell */
++#define T_MIN		0	/* deci-C */
++#define T_MAX		450
++#define T_PD_MIN	120
++#define T_RESUME_MIN	20
++#define T_RESUME_MAX	430
++#define KICK_MS		10000
++
++/* REG00/REG0F field values for the vendor's input-current steps. */
++static const unsigned int mp2650_aicl_steps[] = {
++	10, 16, 20, 24, 30, 35, 40, 44, 50, 55, 60,
++};
++
++struct mp2650_input {
++	unsigned int limit;
++	bool pd_9v;
++};
++
++struct mp2650 {
++	struct device *dev;
++	struct regmap *map;
++	struct gpio_desc *en;
++	struct power_supply *psy;
++	struct notifier_block usb_notifier;
++	struct delayed_work work;
++	struct mutex lock;
++	bool otg;		/* OTG regulator enabled */
++	bool fault;		/* latched: I2C error, read-back mismatch or pack over-voltage */
++	bool pack_ov;		/* the fault was a pack over-voltage */
++	bool user_off;		/* sysfs charging_enabled = 0 */
++	bool temp_block;	/* outside the temperature window */
++	/* standard charge-limit knobs */
++	int behaviour;		/* POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO / _INHIBIT_CHARGE */
++	int start_threshold;	/* %, resume below this when capped */
++	int end_threshold;	/* %, 100 = no cap (default: behaviour unchanged) */
++	bool limit_inhibited;	/* capacity hysteresis state */
++	struct mp2650_input input;
++	unsigned int input_field;	/* last confirmed REG00/REG0F setting */
++	unsigned int charge_field;	/* last confirmed REG02 setting */
++	unsigned int last_state;	/* for power_supply_changed() */
++};
++
++/* Write masked bits and read them back. Any mismatch latches a fault. */
++static int mp2650_wr(struct mp2650 *m, u8 reg, u8 mask, u8 val)
++{
++	unsigned int v = 0;
++	int ret = regmap_update_bits(m->map, reg, mask, val);
++
++	if (!ret)
++		ret = regmap_read(m->map, reg, &v);
++	if (ret || (v & mask) != (val & mask)) {
++		m->fault = true;
++		if (ret)
++			dev_err(m->dev, "reg 0x%02x write failed (%d), charging disabled\n", reg, ret);
++		else
++			dev_err(m->dev, "reg 0x%02x read-back 0x%02x != 0x%02x (mask 0x%02x), charging disabled\n",
++				reg, v, val, mask);
++		regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0);
++		return ret ?: -EIO;
++	}
++	return 0;
++}
++
++static int mp2650_testmode_3f(struct regmap *map, unsigned int val)
++{
++	int ret, lock_ret;
++
++	ret = regmap_write(map, REG53, 0x95);
++	if (!ret)
++		ret = regmap_write(map, REG3F, val);
++	lock_ret = regmap_write(map, REG53, 0x00);
++
++	return ret ?: lock_ret;
++}
++
++static int mp2650_set_input_limit(struct mp2650 *m, unsigned int field)
++{
++	int ret;
++
++	ret = mp2650_wr(m, REG00, 0x7f, field);
++	ret = ret ?: mp2650_wr(m, REG0F, 0x7f, field);
++	if (!ret)
++		m->input_field = field;
++
++	return ret;
++}
++
++/* Program the charge profile. Called at probe and whenever the WDT reset it. */
++static int mp2650_chg_config(struct mp2650 *m)
++{
++	int ret = 0;
++
++	ret = ret ?: mp2650_wr(m, REG07, 0xc0, 0x00);			/* 2S ([H]:174) */
++	ret = ret ?: mp2650_wr(m, REG04, 0x7e, FLOAT_FIELD << 1);
++	ret = ret ?: mp2650_wr(m, REG01, 0xff, VINDPM_BASE_MV / 100);
++	ret = ret ?: mp2650_wr(m, REG02, 0xff, ICHG_BASE_FIELD);
++	ret = ret ?: mp2650_set_input_limit(m, ICL_IDLE_FIELD);
++	ret = ret ?: mp2650_wr(m, REG03, 0xff, (IPRE_FIELD << 4) | ITERM_FIELD);
++	ret = ret ?: mp2650_wr(m, REG09, REG09_TERM_EN | REG09_TMR_EN | REG09_WDT_MASK,
++			       REG09_TERM_EN | REG09_TMR_EN | REG09_WDT_40S);
++	if (!ret) {
++		m->input = (struct mp2650_input) {};
++		WRITE_ONCE(m->charge_field, ICHG_BASE_FIELD);
++	}
++
++	return ret;
++}
++
++static int mp2650_read_adc(struct mp2650 *m, u8 reg, int step_x10)
++{
++	u8 b[2];
++	int ret = regmap_bulk_read(m->map, reg, b, 2);
++
++	return ret ? ret : ((((b[1] << 8) | b[0]) >> 6) * step_x10) / 10;
++}
++
++static int mp2650_gauge(struct mp2650 *m, enum power_supply_property prop, int *val)
++{
++	struct power_supply *fg;
++	union power_supply_propval pv;
++	int ret;
++
++	fg = power_supply_get_by_reference(dev_fwnode(m->dev), "mps,fuel-gauge");
++	if (IS_ERR_OR_NULL(fg))
++		return fg ? PTR_ERR(fg) : -ENODEV;
++	ret = power_supply_get_property(fg, prop, &pv);
++	power_supply_put(fg);
++	if (!ret)
++		*val = pv.intval;
++	return ret;
++}
++
++static struct mp2650_input mp2650_get_input(struct mp2650 *m)
++{
++	struct mp2650_input input = {};
++	struct power_supply *usb;
++	union power_supply_propval online, voltage, current_limit, type;
++
++	usb = power_supply_get_by_reference(dev_fwnode(m->dev), "mps,typec-port");
++	if (IS_ERR_OR_NULL(usb))
++		return input;
++
++	if (power_supply_get_property(usb, POWER_SUPPLY_PROP_ONLINE, &online) ||
++	    !online.intval ||
++	    power_supply_get_property(usb, POWER_SUPPLY_PROP_VOLTAGE_NOW, &voltage) ||
++	    voltage.intval < 5000000 || voltage.intval > 9000000 ||
++	    power_supply_get_property(usb, POWER_SUPPLY_PROP_CURRENT_NOW, &current_limit) ||
++	    current_limit.intval <= 0)
++		goto out;
++
++	if (voltage.intval == 9000000 &&
++	    !power_supply_get_property(usb, POWER_SUPPLY_PROP_USB_TYPE, &type)) {
++		switch (type.intval) {
++		case POWER_SUPPLY_USB_TYPE_PD:
++		case POWER_SUPPLY_USB_TYPE_PD_DRP:
++		case POWER_SUPPLY_USB_TYPE_PD_PPS:
++		case POWER_SUPPLY_USB_TYPE_PD_SPR_AVS:
++		case POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS:
++			input.pd_9v = true;
++			break;
++		}
++	}
++
++	input.limit = min_t(unsigned int, current_limit.intval / CURRENT_STEP_UA,
++			    input.pd_9v ? ICL_MAX_FIELD : ICL_BASE_FIELD);
++out:
++	power_supply_put(usb);
++	return input;
++}
++
++static bool mp2650_contract_changed(struct mp2650 *m, struct mp2650_input input)
++{
++	return input.limit != m->input.limit || input.pd_9v != m->input.pd_9v;
++}
++
++/* Test each input limit with charging enabled and retain the last stable step. */
++static int mp2650_aicl_ramp(struct mp2650 *m, int vindpm_mv)
++{
++	unsigned int cap = m->input.limit;
++	unsigned int stable = min(cap, ICL_IDLE_FIELD);
++	struct mp2650_input input;
++	unsigned int field, i;
++	int vin, ret;
++
++	for (i = 0; i < ARRAY_SIZE(mp2650_aicl_steps); i++) {
++		field = min(cap, mp2650_aicl_steps[i]);
++		ret = mp2650_set_input_limit(m, field);
++		if (ret)
++			return ret;
++		msleep(AICL_SETTLE_MS);
++
++		input = mp2650_get_input(m);
++		if (mp2650_contract_changed(m, input)) {
++			field = min(input.limit ?: ICL_IDLE_FIELD, ICL_IDLE_FIELD);
++			ret = mp2650_set_input_limit(m, field);
++			mod_delayed_work(system_wq, &m->work, 0);
++			return ret ?: -EAGAIN;
++		}
++
++		vin = mp2650_read_adc(m, REG1C, 250);
++		if (vin < 0)
++			return vin;
++		if (vin < vindpm_mv)
++			return mp2650_set_input_limit(m, stable);
++		if (field == cap)
++			break;
++		stable = field;
++	}
++
++	return 0;
++}
++
++/* Back off on later droop without probing the same weak source again. */
++static int mp2650_aicl_check(struct mp2650 *m, int vindpm_mv)
++{
++	unsigned int lower = min(m->input.limit, ICL_IDLE_FIELD);
++	unsigned int i;
++	int vin;
++
++	vin = mp2650_read_adc(m, REG1C, 250);
++	if (vin < 0)
++		return vin;
++	if (vin >= vindpm_mv)
++		return 0;
++
++	for (i = 0; i < ARRAY_SIZE(mp2650_aicl_steps); i++) {
++		if (mp2650_aicl_steps[i] >= m->input_field)
++			break;
++		lower = mp2650_aicl_steps[i];
++	}
++
++	return lower < m->input_field ? mp2650_set_input_limit(m, lower) : 0;
++}
++
++static int mp2650_usb_changed(struct notifier_block *notifier,
++			      unsigned long event, void *data)
++{
++	struct mp2650 *m = container_of(notifier, struct mp2650, usb_notifier);
++	struct power_supply *usb = data;
++	struct fwnode_handle *port;
++
++	if (event != PSY_EVENT_PROP_CHANGED)
++		return NOTIFY_DONE;
++
++	port = fwnode_find_reference(dev_fwnode(m->dev), "mps,typec-port", 0);
++	if (IS_ERR(port))
++		return NOTIFY_DONE;
++	if (port == dev_fwnode(usb->dev.parent))
++		mod_delayed_work(system_wq, &m->work, 0);
++	fwnode_handle_put(port);
++	return NOTIFY_DONE;
++}
++
++static void mp2650_unregister_notifier(void *data)
++{
++	struct mp2650 *m = data;
++
++	power_supply_unreg_notifier(&m->usb_notifier);
++}
++
++static void mp2650_work(struct work_struct *w)
++{
++	struct mp2650 *m = container_of(w, struct mp2650, work.work);
++	unsigned int r04 = 0, r09 = 0, r08 = 0, state, charge_field, input_field;
++	struct mp2650_input input;
++	bool allow = false, changed, contract_changed, ramp, voltage_ok;
++	int t = 0, uv, cap, vindpm_mv;
++
++	mutex_lock(&m->lock);
++	if (m->otg)
++		goto out;		/* OTG owns the chip; WDT is off in OTG mode */
++
++	regmap_update_bits(m->map, REG08, REG08_WDT_RST, REG08_WDT_RST);
++
++	/*
++	 * WDT expiry reset our profile, or OTG turned the WDT off: program it
++	 * again (mp2650_chg_config() re-enables the 40 s WDT).
++	 */
++	if (!m->fault && (regmap_read(m->map, REG04, &r04) || regmap_read(m->map, REG09, &r09) ||
++			  (r04 & 0x7e) != FLOAT_FIELD << 1 || (r09 & REG09_WDT_MASK) != REG09_WDT_40S) &&
++	    !mp2650_wr(m, REG08, REG08_CHG_EN, 0))
++		mp2650_chg_config(m);
++
++	voltage_ok = !mp2650_gauge(m, POWER_SUPPLY_PROP_VOLTAGE_NOW, &uv);
++	if (voltage_ok && uv > PACK_OV_UV && !m->fault) {
++		m->fault = true;
++		m->pack_ov = true;
++		dev_err(m->dev, "pack %d uV > %d uV, charging disabled\n", uv, PACK_OV_UV);
++	}
++
++	if (mp2650_gauge(m, POWER_SUPPLY_PROP_TEMP, &t)) {
++		m->temp_block = true;	/* no gauge reading: do not charge */
++	} else if (m->temp_block) {
++		m->temp_block = t < T_RESUME_MIN || t > T_RESUME_MAX;
++	} else {
++		m->temp_block = t < T_MIN || t > T_MAX;
++	}
++
++	if (m->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
++		m->limit_inhibited = true;
++	else if (m->end_threshold >= 100)
++		m->limit_inhibited = false;
++	else if (!mp2650_gauge(m, POWER_SUPPLY_PROP_CAPACITY, &cap)) {
++		if (cap >= m->end_threshold)
++			m->limit_inhibited = true;
++		else if (cap <= m->start_threshold)
++			m->limit_inhibited = false;
++	}
++
++	input = mp2650_get_input(m);
++	contract_changed = mp2650_contract_changed(m, input);
++	if (regmap_read(m->map, REG08, &r08) || (r08 & REG08_OTG_EN))
++		m->fault = true;
++	allow = input.limit && voltage_ok && !m->fault && !m->user_off &&
++		!m->temp_block && !m->limit_inhibited;
++	vindpm_mv = input.pd_9v ? VINDPM_PD_MV : VINDPM_BASE_MV;
++	charge_field = input.pd_9v && allow && t >= T_PD_MIN && t < T_MAX ?
++		       ICHG_PD_FIELD : ICHG_BASE_FIELD;
++	ramp = allow && (contract_changed || !(r08 & REG08_CHG_EN) ||
++			 charge_field > m->charge_field);
++	if (!m->fault && (ramp || contract_changed)) {
++		input_field = ramp ? min(input.limit, mp2650_aicl_steps[0]) :
++			      input.limit ?: ICL_IDLE_FIELD;
++		if (mp2650_set_input_limit(m, input_field) ||
++		    mp2650_wr(m, REG01, 0xff, vindpm_mv / 100))
++			allow = false;
++		else
++			m->input = input;
++	}
++	if (!m->fault && m->charge_field != charge_field) {
++		if (mp2650_wr(m, REG02, 0xff, charge_field))
++			allow = false;
++		else
++			WRITE_ONCE(m->charge_field, charge_field);
++	}
++	if (allow && mp2650_wr(m, REG08, REG08_CHG_EN, REG08_CHG_EN))
++		allow = false;
++	if (allow && (ramp ? mp2650_aicl_ramp(m, vindpm_mv) : mp2650_aicl_check(m, vindpm_mv)))
++		allow = false;
++	/*
++	 * "stop charging" must really land. A failed read is an unconfirmed
++	 * stop: retry once, then latch a fault.
++	 */
++	if (!allow && (regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0) ||
++		       regmap_read(m->map, REG08, &r08) || (r08 & REG08_CHG_EN))) {
++		regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0);
++		if (regmap_read(m->map, REG08, &r08) || (r08 & REG08_CHG_EN)) {
++			m->fault = true;
++			dev_err(m->dev, "CHG_EN not confirmed off (REG08=0x%02x)\n", r08);
++		}
++	}
++out:
++	/* online, charging allowed, fault, temperature block, OTG, PD charge target */
++	state = (!m->otg && mp2650_read_adc(m, REG1C, 250) > 4000) | allow << 1 |
++		m->fault << 2 | m->temp_block << 3 | m->otg << 4 |
++		(m->charge_field == ICHG_PD_FIELD) << 5;
++	changed = state != m->last_state;
++	m->last_state = state;
++	mutex_unlock(&m->lock);
++	if (changed && !IS_ERR_OR_NULL(m->psy))	/* OTG can run the work before probe registers it */
++		power_supply_changed(m->psy);
++	schedule_delayed_work(&m->work, msecs_to_jiffies(KICK_MS));
++}
++
++static int mp2650_otg_enable(struct regulator_dev *rdev)
++{
++	struct mp2650 *m = rdev_get_drvdata(rdev);
++	unsigned int r08 = 0;
++	int ret, restore_ret;
++
++	mutex_lock(&m->lock);
++	/* Never charge and boost: CHG_EN must be confirmed off first. */
++	ret = regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0);
++	if (!ret)
++		ret = regmap_read(m->map, REG08, &r08);
++	if (ret || (r08 & REG08_CHG_EN)) {
++		m->fault = true;
++		dev_err(m->dev, "CHG_EN not confirmed off (%d, REG08=0x%02x), OTG not enabled\n",
++			ret, r08);
++		mutex_unlock(&m->lock);
++		return ret ?: -EIO;
++	}
++	/* [C] mp2650_otg_enable() :1693. An armed watchdog would drop OTG_EN when it expires. */
++	ret = mp2650_wr(m, REG09, REG09_WDT_MASK, 0);
++	if (ret) {
++		dev_err(m->dev, "watchdog not disabled (%d), OTG not enabled\n", ret);
++		mutex_unlock(&m->lock);
++		mod_delayed_work(system_wq, &m->work, 0);	/* charge policy as before */
++		return ret;
++	}
++	ret = mp2650_testmode_3f(m->map, 0x20);
++	if (!ret) {
++		gpiod_set_value_cansleep(m->en, 1);
++		ret = mp2650_wr(m, REG07, 0x0f, MP2650_OTG_ILIM_1250MA);
++		ret = ret ?: mp2650_wr(m, REG08, REG08_OTG_EN, REG08_OTG_EN);
++		usleep_range(10000, 12000);
++	}
++	restore_ret = mp2650_testmode_3f(m->map, 0x00);
++	ret = ret ?: restore_ret;
++	if (ret) {
++		/* Undo, and let the work re-arm the watchdog and charge policy. */
++		mp2650_wr(m, REG08, REG08_OTG_EN, 0);
++		gpiod_set_value_cansleep(m->en, 0);
++		if (restore_ret)
++			m->fault = true;
++		dev_err(m->dev, "OTG enable failed (%d)\n", ret);
++	}
++	m->otg = !ret;
++	mutex_unlock(&m->lock);
++	if (ret)
++		mod_delayed_work(system_wq, &m->work, 0);
++	return ret;
++}
++
++static int mp2650_otg_disable(struct regulator_dev *rdev)
++{
++	struct mp2650 *m = rdev_get_drvdata(rdev);
++	unsigned int r08 = 0;
++	int ret;
++
++	mutex_lock(&m->lock);
++	ret = regmap_update_bits(m->map, REG08, REG08_OTG_EN, 0);
++	gpiod_set_value_cansleep(m->en, 0);
++	/* Boost still on (or unknown): latch a fault so the work never sets CHG_EN. */
++	if (!ret)
++		ret = regmap_read(m->map, REG08, &r08);
++	if (ret || (r08 & REG08_OTG_EN)) {
++		m->fault = true;
++		dev_err(m->dev, "OTG_EN not confirmed off (%d, REG08=0x%02x), charging disabled\n",
++			ret, r08);
++		ret = ret ?: -EIO;
++	}
++	m->otg = false;
++	mutex_unlock(&m->lock);
++	mod_delayed_work(system_wq, &m->work, 0);	/* re-arm WDT + charge policy now */
++	return ret;
++}
++
++static int mp2650_otg_is_enabled(struct regulator_dev *rdev)
++{
++	struct mp2650 *m = rdev_get_drvdata(rdev);
++	unsigned int v;
++	int ret = regmap_read(m->map, REG08, &v);
++
++	return ret ? ret : !!(v & REG08_OTG_EN);
++}
++
++static const struct regulator_ops mp2650_otg_ops = {
++	.enable = mp2650_otg_enable,
++	.disable = mp2650_otg_disable,
++	.is_enabled = mp2650_otg_is_enabled,
++};
++
++static const struct regulator_desc mp2650_otg_desc = {
++	.name = "mp2650-otg",
++	.ops = &mp2650_otg_ops,
++	.type = REGULATOR_VOLTAGE,
++	.owner = THIS_MODULE,
++	.fixed_uV = 5000000,	/* 4.75 V base + 250 mV REG06 default */
++	.n_voltages = 1,
++	.enable_time = 20000,
++};
++
++static enum power_supply_property mp2650_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
++};
++
++static int mp2650_get_prop(struct power_supply *psy, enum power_supply_property p,
++			   union power_supply_propval *val)
++{
++	struct mp2650 *m = power_supply_get_drvdata(psy);
++	unsigned int r08, r13;
++	int v;
++
++	switch (p) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		v = mp2650_read_adc(m, REG1C, 250);
++		val->intval = v > 4000 && !m->otg;
++		return 0;
++	case POWER_SUPPLY_PROP_STATUS:
++		if (regmap_read(m->map, REG13, &r13) || regmap_read(m->map, REG08, &r08))
++			return -EIO;
++		if (m->otg || mp2650_read_adc(m, REG1C, 250) < 4000)
++			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
++		else if (!(r08 & REG08_CHG_EN))
++			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		else if (((r13 & REG13_STAT) >> 2) == 3)
++			val->intval = POWER_SUPPLY_STATUS_FULL;
++		else if (r13 & REG13_STAT)
++			val->intval = POWER_SUPPLY_STATUS_CHARGING;
++		else
++			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		return 0;
++	case POWER_SUPPLY_PROP_HEALTH:
++		val->intval = m->pack_ov ? POWER_SUPPLY_HEALTH_OVERVOLTAGE :
++			      m->fault ? POWER_SUPPLY_HEALTH_UNSPEC_FAILURE :
++			      m->temp_block ? POWER_SUPPLY_HEALTH_OVERHEAT :
++			      POWER_SUPPLY_HEALTH_GOOD;
++		return 0;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		v = mp2650_read_adc(m, REG16, 125);
++		val->intval = v * 1000;
++		return v < 0 ? v : 0;
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		v = mp2650_read_adc(m, REG1A, 125);
++		val->intval = v * 1000;
++		return v < 0 ? v : 0;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
++		val->intval = READ_ONCE(m->charge_field) * CURRENT_STEP_UA;
++		return 0;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
++		val->intval = (37125 + 125 * FLOAT_FIELD) * 200;	/* 0.1 mV/cell -> uV pack */
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		val->intval = m->behaviour;
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
++		val->intval = m->start_threshold;
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		val->intval = m->end_threshold;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int mp2650_set_prop(struct power_supply *psy, enum power_supply_property p,
++			   const union power_supply_propval *val)
++{
++	struct mp2650 *m = power_supply_get_drvdata(psy);
++	int v = val->intval, ret = 0;
++
++	mutex_lock(&m->lock);
++	switch (p) {
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		if (v != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
++		    v != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
++			ret = -EINVAL;
++		else
++			m->behaviour = v;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
++		if (v < 20 || v > 95 || v >= m->end_threshold)
++			ret = -EINVAL;
++		else
++			m->start_threshold = v;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		if (v < 40 || v > 100 || v <= m->start_threshold)
++			ret = -EINVAL;
++		else
++			m->end_threshold = v;
++		break;
++	default:
++		ret = -EINVAL;
++	}
++	mutex_unlock(&m->lock);
++	if (!ret)
++		mod_delayed_work(system_wq, &m->work, 0);	/* apply now */
++	return ret;
++}
++
++static int mp2650_writeable(struct power_supply *psy, enum power_supply_property p)
++{
++	return p == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR ||
++	       p == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
++	       p == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
++}
++
++static const struct power_supply_desc mp2650_psy_desc = {
++	.name = "mp2650-charger",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.properties = mp2650_props,
++	.num_properties = ARRAY_SIZE(mp2650_props),
++	.get_property = mp2650_get_prop,
++	.set_property = mp2650_set_prop,
++	.property_is_writeable = mp2650_writeable,
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
++};
++
++static ssize_t charging_enabled_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	struct mp2650 *m = power_supply_get_drvdata(to_power_supply(dev));
++
++	return sysfs_emit(buf, "%d\n", !m->user_off && !m->fault);
++}
++
++static ssize_t charging_enabled_store(struct device *dev, struct device_attribute *a,
++				      const char *buf, size_t n)
++{
++	struct mp2650 *m = power_supply_get_drvdata(to_power_supply(dev));
++	bool on;
++
++	if (kstrtobool(buf, &on))
++		return -EINVAL;
++	mutex_lock(&m->lock);
++	m->user_off = !on;
++	if (!on)
++		regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0);
++	mutex_unlock(&m->lock);
++	mod_delayed_work(system_wq, &m->work, 0);
++	return n;
++}
++static DEVICE_ATTR_RW(charging_enabled);
++
++/* what the chip actually has in CHG_EN, to check that a stop really landed */
++static ssize_t hw_charge_enabled_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	struct mp2650 *m = power_supply_get_drvdata(to_power_supply(dev));
++	unsigned int r08;
++
++	if (regmap_read(m->map, REG08, &r08))
++		return -EIO;
++	return sysfs_emit(buf, "%d\n", !!(r08 & REG08_CHG_EN));
++}
++static DEVICE_ATTR_RO(hw_charge_enabled);
++
++static struct attribute *mp2650_attrs[] = {
++	&dev_attr_charging_enabled.attr,
++	&dev_attr_hw_charge_enabled.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(mp2650);
++
++static const struct regmap_config mp2650_regmap = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = 0x7f,
++};
++
++static void mp2650_stop(void *data)
++{
++	struct mp2650 *m = data;
++
++	unsigned int r08 = 0;
++
++	disable_delayed_work_sync(&m->work);
++	/*
++	 * Nothing supervises charging after this point, so stop it. Turn the
++	 * watchdog off only when the stop is confirmed. Otherwise leave it on:
++	 * it expires in 40 s and the chip returns to its power-on profile.
++	 */
++	if (regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0) ||
++	    regmap_read(m->map, REG08, &r08) || (r08 & REG08_CHG_EN)) {
++		dev_err(m->dev, "CHG_EN not confirmed off at unbind, watchdog left on\n");
++		return;
++	}
++	regmap_update_bits(m->map, REG09, REG09_WDT_MASK, 0);
++}
++
++/*
++ * Nothing kicks the watchdog in suspend, and after 40 s the chip would charge
++ * on its power-on profile without our temperature window. So stop charging and
++ * turn the watchdog off first, and refuse to suspend if that is not confirmed.
++ * OTG is left alone: the watchdog is already off and CHG_EN already clear.
++ */
++static int mp2650_suspend(struct device *dev)
++{
++	struct mp2650 *m = dev_get_drvdata(dev);
++	unsigned int r08 = 0, r09 = 0;
++	int ret;
++
++	disable_delayed_work_sync(&m->work);
++	mutex_lock(&m->lock);
++	/* As in mp2650_stop(): the watchdog goes off only once the stop is confirmed. */
++	ret = regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0);
++	ret = ret ?: regmap_read(m->map, REG08, &r08);
++	if (!ret && (r08 & REG08_CHG_EN))
++		ret = -EIO;
++	ret = ret ?: regmap_update_bits(m->map, REG09, REG09_WDT_MASK, 0);
++	ret = ret ?: regmap_read(m->map, REG09, &r09);
++	if (!ret && (r09 & REG09_WDT_MASK))
++		ret = -EIO;
++	mutex_unlock(&m->lock);
++	if (ret) {
++		dev_err(dev, "charging not confirmed off (%d, REG08=0x%02x REG09=0x%02x), not suspending\n",
++			ret, r08, r09);
++		enable_delayed_work(&m->work);
++		mod_delayed_work(system_wq, &m->work, 0);
++		return -EBUSY;
++	}
++	return 0;
++}
++
++/* The work sees the watchdog off, reprograms the profile, then applies the policy. */
++static int mp2650_resume(struct device *dev)
++{
++	struct mp2650 *m = dev_get_drvdata(dev);
++
++	enable_delayed_work(&m->work);
++	mod_delayed_work(system_wq, &m->work, 0);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(mp2650_pm_ops, mp2650_suspend, mp2650_resume);
++
++/* Unbind: stop the work before the power_supply it notifies goes away. */
++static void mp2650_cancel_work(void *data)
++{
++	struct mp2650 *m = data;
++
++	disable_delayed_work_sync(&m->work);
++}
++
++static int mp2650_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct regulator_config cfg = { .dev = dev };
++	struct power_supply_config pcfg = {};
++	struct regulator_dev *rdev;
++	struct mp2650 *m;
++	unsigned int v;
++	int ret;
++
++	m = devm_kzalloc(dev, sizeof(*m), GFP_KERNEL);
++	if (!m)
++		return -ENOMEM;
++	m->dev = dev;
++	mutex_init(&m->lock);
++	INIT_DELAYED_WORK(&m->work, mp2650_work);
++	i2c_set_clientdata(client, m);
++	m->map = devm_regmap_init_i2c(client, &mp2650_regmap);
++	if (IS_ERR(m->map))
++		return PTR_ERR(m->map);
++	if (regmap_read(m->map, REG08, &v))
++		return dev_err_probe(dev, -ENODEV, "MP2650 not responding at 0x%02x\n", client->addr);
++	{
++		unsigned int r07 = 0, r0a = 0, r13 = 0, r14 = 0;
++
++		ret = regmap_read(m->map, REG07, &r07);
++		if (ret)
++			return dev_err_probe(dev, ret, "cannot read cell count\n");
++		regmap_read(m->map, REG0A, &r0a);
++		regmap_read(m->map, REG13, &r13);
++		regmap_read(m->map, REG14, &r14);
++		dev_info(dev, "MP2650 at probe: REG07=0x%02x REG08=0x%02x REG0A=0x%02x REG13=0x%02x REG14=0x%02x\n",
++			 r07, v, r0a, r13, r14);
++		/* a 3S/4S strap must never charge this 2S pack */
++		if (r07 & 0xc0)
++			return dev_err_probe(dev, -EINVAL, "REG07[7:6]=%u, expected 0 (2S): not binding\n",
++					     (r07 & 0xc0) >> 6);
++	}
++	m->behaviour = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
++	m->start_threshold = 75;
++	m->end_threshold = 100;	/* no cap until userspace sets one */
++	m->en = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
++	if (IS_ERR(m->en))
++		return dev_err_probe(dev, PTR_ERR(m->en), "enable gpio\n");
++
++	/*
++	 * Before the OTG regulator: its callbacks can queue the work, so any
++	 * probe error from here on stops the work and charging (runs last).
++	 */
++	ret = devm_add_action_or_reset(dev, mp2650_stop, m);
++	if (ret)
++		return ret;
++
++	/* Stop charging before exposing the regulator or writing the profile. */
++	ret = mp2650_wr(m, REG08, REG08_CHG_EN, 0);
++	if (ret)
++		return ret;
++	ret = mp2650_chg_config(m);
++	if (ret)
++		dev_err(dev, "charge profile not applied (%d): charging stays off\n", ret);
++
++	cfg.driver_data = m;
++	cfg.of_node = dev->of_node;
++	cfg.init_data = of_get_regulator_init_data(dev, dev->of_node, &mp2650_otg_desc);
++	rdev = devm_regulator_register(dev, &mp2650_otg_desc, &cfg);
++	if (IS_ERR(rdev))
++		return dev_err_probe(dev, PTR_ERR(rdev), "register\n");
++
++	pcfg.drv_data = m;
++	pcfg.fwnode = dev_fwnode(dev);
++	pcfg.attr_grp = mp2650_groups;
++	m->psy = devm_power_supply_register(dev, &mp2650_psy_desc, &pcfg);
++	if (IS_ERR(m->psy))
++		return dev_err_probe(dev, PTR_ERR(m->psy), "power_supply\n");
++
++	ret = devm_add_action_or_reset(dev, mp2650_cancel_work, m);
++	if (ret)
++		return ret;
++
++	m->usb_notifier.notifier_call = mp2650_usb_changed;
++	ret = power_supply_reg_notifier(&m->usb_notifier);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, mp2650_unregister_notifier, m);
++	if (ret)
++		return ret;
++
++	schedule_delayed_work(&m->work, 0);
++	return 0;
++}
++
++static const struct of_device_id mp2650_of_match[] = {
++	{ .compatible = "mps,mp2650-otg" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mp2650_of_match);
++
++static struct i2c_driver mp2650_driver = {
++	.driver = {
++		.name = "mp2650-otg",
++		.of_match_table = mp2650_of_match,
++		.pm = pm_sleep_ptr(&mp2650_pm_ops),
++	},
++	.probe = mp2650_probe,
++};
++module_i2c_driver(mp2650_driver);
++
++MODULE_DESCRIPTION("MPS MP2650 OTG boost + 2S charger (OnePlus 8T)");
++MODULE_LICENSE("GPL");

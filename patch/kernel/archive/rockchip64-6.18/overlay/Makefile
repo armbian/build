@@ -2,6 +2,7 @@
 # Overlay names: see "Device tree overlay names" in config/boards/README.md of armbian/build.
 dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	hinlink-h88k-240x135-lcd.dtbo \
+	lckfb-tspi-1m-exp39-4g-hub.dtbo \
 	rk35xx-radxa-zero-3w-ext-ant.dtbo \
 	rk3308-uart1.dtbo rk3308-uart2.dtbo rk3308-uart3.dtbo \
 	rk3308-otg-host.dtbo \
@@ -28,8 +29,8 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3318-box-wlan-ext.dtbo \
 	rockchip-rk3328-i2c0.dtbo \
 	rockchip-rk3328-i2s1-pcm5102.dtbo \
-	rockchip-rk3328-mksklipad50-enable-rtc-end1.dtbo \
 	rockchip-rk3328-mksklipad50-enable-v4l2.dtbo \
+	rockchip-rk3328-mksklipad50-v10-v11-wifi.dtbo \
 	rockchip-rk3328-mkspi-disable-lcd-spi.dtbo \
 	rockchip-rk3328-nanopi-neo3-pwm-fan.dtbo \
 	rockchip-rk3328-opp-1.4ghz.dtbo \

@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kailash <6493816+kailashrs@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:45:01 +0800
+Subject: drm/panel: mipi: select the sleep pinctrl state while the panel is
+ off
+
+Vendor firmware selects an "lcd0_suspend" pin function over PD0-PD27 when
+the LCD goes down: mux 7, pads disabled, no bias, so nothing is driven
+into a panel whose rail has been removed. Mainline never exposed mux 7 on
+this SoC. Add it as "io_disabled" on PD0-PD27, give the H616 dtsi a
+matching lcd0_suspend_pins group, and let panel-mipi select the board's
+"sleep" pinctrl state in unprepare and the default state in prepare; both
+are no-ops on boards without a sleep state.
+
+Measured on RG34XX-SP in deep sleep: PD_CFG0-2 0x22222222 -> 0x77777777,
+PD_CFG3 0x00022222 -> 0x00027777, PD28 (pwm0) untouched.
+
+Origin: kailashrs/H700_rocknix_enhancement af90bc4cd
+Assisted-by: Claude:claude-opus-5
+---
+ drivers/gpu/drm/panel/panel-mipi.c | 28 +++++++++-
+ 1 file changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-mipi.c b/drivers/gpu/drm/panel/panel-mipi.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/panel/panel-mipi.c
++++ b/drivers/gpu/drm/panel/panel-mipi.c
+@@ -23,6 +23,7 @@
+ #include <linux/media-bus-format.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/pinctrl/consumer.h>
+ #include <linux/platform_device.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/spi/spi.h>
+@@ -660,17 +661,24 @@ static int panel_mipi_power_on(struct panel_mipi *mipi)
+ {
+ 	int err;
+ 
++	err = pinctrl_pm_select_default_state(mipi->panel.dev);
++	if (err)
++		return err;
++
+ 	if (!mipi->regulators_on) {
+ 		err = regulator_bulk_enable(ARRAY_SIZE(mipi->supplies),
+ 					    mipi->supplies);
+-		if (err)
++		if (err) {
++			pinctrl_pm_select_sleep_state(mipi->panel.dev);
+ 			return err;
++		}
+ 		mipi->regulators_on = true;
+ 	}
+ 
+ 	err = panel_mipi_hw_init(mipi);
+ 	if (err) {
+ 		dev_err(mipi->panel.dev, "Failed to prepare the panel\n");
++		pinctrl_pm_select_sleep_state(mipi->panel.dev);
+ 		if (!regulator_bulk_disable(ARRAY_SIZE(mipi->supplies),
+ 					    mipi->supplies))
+ 			mipi->regulators_on = false;
+@@ -708,6 +716,21 @@ static int panel_mipi_unprepare(struct drm_panel *panel)
+ 		msleep(mipi->sleep_delay);
+ 	});
+ 
++	/* Release the pads before reset and power-down; no-op without a sleep state. */
++	err = pinctrl_pm_select_sleep_state(panel->dev);
++	if (err) {
++		dev_err(panel->dev,
++			"Failed to select the sleep pinctrl state: %d\n", err);
++		/*
++		 * The panel is asleep but DRM keeps the prepared state.
++		 * Restore it so the next enable starts from a valid state.
++		 */
++		mipi->needs_reinit = true;
++		if (!panel_mipi_hw_init(mipi))
++			mipi->needs_reinit = false;
++		return err;
++	}
++
+ 	if (mipi->reset) {
+ 		gpiod_set_value_cansleep(mipi->reset, 1);
+ 		msleep(mipi->reset_delay);
+@@ -721,6 +744,9 @@ static int panel_mipi_unprepare(struct drm_panel *panel)
+ 	if (err) {
+ 		dev_err(panel->dev, "Failed to disable the regulators: %d\n",
+ 			err);
++		/* Keep the pads active; DRM keeps the panel prepared. */
++		if (pinctrl_pm_select_default_state(panel->dev))
++			mipi->pins_asleep = true;
+ 		/*
+ 		 * The panel is asleep and in reset, but the regulators are
+ 		 * still on and DRM keeps the prepared state. Restore the
+-- 
+Armbian
+

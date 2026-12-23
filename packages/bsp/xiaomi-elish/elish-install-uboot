@@ -1,0 +1,79 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+set -euo pipefail
+
+fail() {
+	printf 'elish-install-uboot: %s\n' "$*" >&2
+	exit 1
+}
+
+dry_run=no
+case "${1:-}" in
+	--help | -h)
+		printf 'Usage: elish-install-uboot [--dry-run] [--] [u-boot-xiaomi-elish.img]\n'
+		exit 0
+		;;
+	--dry-run) dry_run=yes; shift ;;
+esac
+if [[ ${1:-} == -- ]]; then
+	shift
+fi
+[[ $# -le 1 ]] || fail "Expected at most one image path"
+image="${1-/usr/lib/linux-u-boot-edge-xiaomi-elish/u-boot-xiaomi-elish.img}"
+[[ $(id -u) == 0 ]] || fail "Run as root"
+tr '\0' '\n' < /proc/device-tree/compatible | grep -Eq '^xiaomi,elish(-boe|-csot)?$' ||
+	fail "This device is not Xiaomi Elish"
+[[ -f "$image" && -s "$image" ]] || fail "Image is missing or empty: $image"
+
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+staged="$work/u-boot.img"
+image_tool=/usr/lib/u-boot/elish-bundle-uboot.py
+if [[ $# == 0 ]]; then
+	if [[ -s "${image%/*}/recovery.efi" ]]; then
+		python3 "$image_tool" --uki "$image" "${image%/*}/recovery.efi" "$staged"
+	elif [[ -s "${image%/*}/recovery.itb" ]]; then
+		python3 "$image_tool" "$image" "${image%/*}/recovery.itb" "$staged"
+	else
+		fail "Installed recovery payload is missing. Specify a bare Elish image to install it without recovery."
+	fi
+else
+	cp -- "$image" "$staged"
+fi
+python3 "$image_tool" --verify -- "$staged"
+
+slot=""
+slot_count=0
+read -r -a cmdline < /proc/cmdline
+for argument in "${cmdline[@]}"; do
+	case "$argument" in
+		slot_suffix=*) slot="${argument#slot_suffix=}"; slot_count=$((slot_count + 1)) ;;
+	esac
+done
+[[ $slot_count == 1 && ( "$slot" == _a || "$slot" == _b ) ]] ||
+	fail "Expected exactly one slot_suffix=_a or slot_suffix=_b in /proc/cmdline"
+
+target=$(blkid -t "PARTLABEL=boot${slot}" -o device) || fail "Cannot find boot${slot}"
+[[ -n "$target" && "$target" != *$'\n'* ]] || fail "Expected one boot${slot} partition"
+target=$(readlink -f "$target") || fail "Cannot resolve boot${slot}"
+test -b "$target" || fail "Target is not a block device: $target"
+[[ $(blkid -s PARTLABEL -o value "$target") == "boot${slot}" ]] || fail "Partition label mismatch"
+
+# Reject matching labels on USB drives or other non-UFS devices.
+device_path=$(readlink -f "/sys/class/block/${target##*/}") || fail "Cannot inspect target device"
+ufs=no
+while [[ "$device_path" == /sys/* ]]; do
+	driver=$(readlink "$device_path/driver" || true)
+	case "${driver##*/}" in ufshcd*) ufs=yes; break ;; esac
+	device_path="${device_path%/*}"
+done
+[[ "$ufs" == yes ]] || fail "Target is not on UFS"
+image_size=$(stat -c %s -- "$staged")
+partition_size=$(blockdev --getsize64 "$target")
+[[ $image_size -ge 4096 && $image_size -le $partition_size ]] || fail "Image does not fit the boot partition"
+
+printf 'Write %s (%s bytes) to %s (boot%s)\n' "$image" "$image_size" "$target" "$slot"
+[[ "$dry_run" == yes ]] && exit 0
+dd "if=$staged" "of=$target" bs=4M conv=notrunc,fsync status=progress
+cmp -n "$image_size" -- "$staged" "$target" || fail "Readback verification failed"
+printf 'U-Boot write and readback verification complete.\n'

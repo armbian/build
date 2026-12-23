@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andres Cera <Andres.cera@hotmail.com>
+Date: Thu, 17 Dec 2026 13:57:58 -0500
+Subject: [PATCH 5/5] usb: tcpm: fusb302: Recheck the CC level after PD activity
+
+The FUSB302 can report an open CC pin while a PD message is on the
+line. The BC_LVL handler logs that it will delay handling, but still
+uses the sample and notifies TCPM of a disconnect.
+
+On a ROCK 5B+ powered from the front port, I saw STATUS0 read 0xd0
+while the sink was requesting power. TCPM went to SNK_UNATTACHED,
+started discovery again and reached HARD_RESET_SEND. The cable had
+not moved and VBUS was still present.
+
+Keep the last CC state while ACTIVITY is set. Retry on subsequent
+polls even if there is no new BC_LVL interrupt. This matters if the
+cable really was removed and the level stays open. Clear the pending
+sample on a quiet read or when restarting toggling.
+
+Link: https://lore.kernel.org/u-boot/BL0PR07MB41328625C0E318C9B4A922A8FB5D2@BL0PR07MB4132.namprd07.prod.outlook.com/
+Signed-off-by: Andres Cera <Andres.cera@hotmail.com>
+---
+ drivers/usb/tcpm/fusb302.c | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/usb/tcpm/fusb302.c b/drivers/usb/tcpm/fusb302.c
+index 6632895a..cfd89787 100644
+--- a/drivers/usb/tcpm/fusb302.c
++++ b/drivers/usb/tcpm/fusb302.c
+@@ -46,6 +46,7 @@ struct fusb302_chip {
+ 	enum src_current_status src_current_status;
+ 	bool intr_togdone;
+ 	bool intr_bc_lvl;
++	bool bc_pending;
+ 	bool intr_comp_chng;
+ 
+ 	/* port status */
+@@ -301,6 +302,7 @@ static int fusb302_set_toggling(struct udevice *dev,
+ 	if (ret)
+ 		return ret;
+ 	chip->intr_bc_lvl = false;
++	chip->bc_pending = false;
+ 	chip->intr_comp_chng = false;
+ 	/* configure toggling mode: none/snk/src/drp */
+ 	switch (mode) {
+@@ -775,8 +777,12 @@ static void fusb302_bc_lvl_handler(struct udevice *dev)
+ 		goto done;
+ 
+ 	dev_dbg(dev, "BC_LVL handler, status0 = 0x%02x\n", status0);
+-	if (status0 & FUSB_REG_STATUS0_ACTIVITY)
+-		dev_info(dev, "CC activities detected, delay handling\n");
++	if (status0 & FUSB_REG_STATUS0_ACTIVITY) {
++		/* The level is not valid while a message is on the line. */
++		chip->bc_pending = true;
++		goto done;
++	}
++	chip->bc_pending = false;
+ 	bc_lvl = status0 & FUSB_REG_STATUS0_BC_LVL_MASK;
+ 	cc_status = fusb302_bc_lvl_to_cc(bc_lvl);
+ 	if (chip->cc_polarity == TYPEC_POLARITY_CC1) {
+@@ -1220,7 +1226,7 @@ static void fusb302_interrupt_handle(struct udevice *dev)
+ 		}
+ 	}
+ 
+-	if ((interrupt & FUSB_REG_INTERRUPT_BC_LVL) && intr_bc_lvl) {
++	if (((interrupt & FUSB_REG_INTERRUPT_BC_LVL) || chip->bc_pending) && intr_bc_lvl) {
+ 		dev_dbg(dev, "IRQ: BC_LVL, handler pending\n");
+ 		fusb302_bc_lvl_handler(dev);
+ 	}

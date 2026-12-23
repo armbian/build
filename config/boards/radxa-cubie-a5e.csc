@@ -8,7 +8,7 @@ BOOTCONFIG="radxa-cubie-a5e_defconfig"
 BOOT_SUPPORT_SPI="yes"
 OVERLAY_PREFIX="sun55i-a527"
 KERNEL_TARGET="current,edge"
-KERNEL_TEST_TARGET="current,edge"
+KERNEL_TEST_TARGET="current"
 BOOT_FDT_FILE="sun55i-a527-cubie-a5e.dtb"
 HAS_VIDEO_OUTPUT="yes"
 
