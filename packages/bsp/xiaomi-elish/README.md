@@ -54,8 +54,8 @@ Build only the U-Boot package with:
 ```
 
 Sources use the U-Boot `v2026.10` tag.
-The patches in `patch/u-boot/u-boot-xiaomi-elish` add the EFI boot profile, detect the panel
-and current ABL slot, and boot the built-in recovery.
+The patches in `patch/u-boot/u-boot-qcom-uefi-phone` handle the ABL slot, SMBIOS and recovery reads.
+The patches in `patch/u-boot/u-boot-xiaomi-elish` supply the EFI profile, panel detection and recovery command.
 The unified image uses the CSOT default DTB. ABL detection selects the actual panel.
 Unknown panel identity falls back to CSOT. Verify both panels on hardware.
 

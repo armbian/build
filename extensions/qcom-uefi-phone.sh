@@ -6,9 +6,9 @@ enable_extension "grub-ufs"
 function extension_prepare_config__900_qcom_uefi_phone_uboot() {
 	declare -g BOOTCONFIG="qcom_defconfig"
 	declare -g BOOTSOURCE="${MAINLINE_UBOOT_SOURCE}"
-	declare -g BOOTBRANCH="${QCOM_UEFI_UBOOT_REF}"
+	declare -g BOOTBRANCH="tag:v2026.10"
 	declare -g BOOTDIR="u-boot-${BOARD}"
-	declare -g BOOTPATCHDIR="u-boot-${BOARD}"
+	declare -g BOOTPATCHDIR="u-boot-qcom-uefi-phone u-boot-${BOARD}"
 	declare -g UBOOT_TARGET_MAP="all;;u-boot-${BOARD}.img"
 	declare -g ATFSOURCE="none" # ABL already supplies the secure firmware.
 
