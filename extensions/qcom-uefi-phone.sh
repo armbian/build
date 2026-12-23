@@ -47,6 +47,26 @@ function qcom_uefi_phone_uboot_postinst() {
 	fi
 }
 
+# The image build normally disables the Armbian repository that supplies unudhcpd.
+function qcom_uefi_phone_install_packages() {
+	local armbian_sources="${SDCARD}/etc/apt/sources.list.d/armbian.sources"
+	local restore_repo=no result=0
+	if [[ -f "${armbian_sources}.disabled" ]]; then
+		mv -- "${armbian_sources}.disabled" "${armbian_sources}" || return
+		restore_repo=yes
+	fi
+
+	# Restore the original source state even if all retries fail.
+	{
+		do_with_retries 3 chroot_sdcard_apt_get_update &&
+			do_with_retries 3 chroot_sdcard_apt_get_install "$@"
+	} || result=$?
+	[[ "${restore_repo}" == yes ]] || return "${result}"
+	mv -- "${armbian_sources}" "${armbian_sources}.disabled" || return
+	[[ "${result}" -eq 0 ]] || return "${result}"
+	do_with_retries 3 chroot_sdcard_apt_get_update
+}
+
 function post_family_tweaks_bsp__qcom_uefi_phone_usb_gadget() {
 	local gadget_src="${SRC}/packages/bsp/usb-gadget-network"
 	install -Dm755 "${gadget_src}/setup-usbgadget-network.sh" "${destination}/usr/local/bin/setup-usbgadget-network.sh"
