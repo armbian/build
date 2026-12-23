@@ -23,6 +23,9 @@ GRUB finds the ext4 root filesystem by its UUID.
 
 ## Boot and recovery
 
+The patches in `patch/u-boot/u-boot-qcom-uefi-phone` handle the ABL slot, SMBIOS and recovery reads.
+The patches in `patch/u-boot/u-boot-oneplus-kebab` supply the device tree, EFI profile, recovery command and MAC addresses.
+
 U-Boot automatically tries USB EFI and then the UFS EFI boot manager.
 When both attempts return, it tries the recovery UKI from the ABL ramdisk in RAM, then from the current UFS boot slot.
 If all attempts return, U-Boot stays at the serial console.
