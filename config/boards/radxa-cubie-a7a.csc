@@ -355,7 +355,7 @@ function post_family_tweaks__cubie_a7a_rtc_bind() {
 # driver for the A733 PWM controller yet.
 function post_family_tweaks_bsp__cubie_a7a_e902_fan() {
 	[[ "${BRANCH}" == "edge" ]] || return 0
-	local tool_dir="${SRC}/cache/riscv-none-elf-gcc-15.2.0-1"
+	local tool_dir="${SRC}/cache/xpack-riscv-none-elf-gcc-15.2.0-1"
 	local tool_bin="${tool_dir}/bin/riscv-none-elf-"
 	local tool_archive="${SRC}/cache/xpack-riscv-none-elf-gcc-15.2.0-1-linux-x64.tar.gz"
 	local tool_url="https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v15.2.0-1/xpack-riscv-none-elf-gcc-15.2.0-1-linux-x64.tar.gz"
