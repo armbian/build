@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Darmur <2484663+Darmur@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:16:16 +0100
+Subject: arm64: s5p6818: work around CCI-400 DVMv7 TLB maintenance
+
+The CCI-400 between the two CPU clusters only supports DVMv7, so TLB
+invalidation by address or ASID does not work reliably across clusters.
+
+Invalidate the whole TLB instead, as the vendor kernel does.
+
+Signed-off-by: Darmur <2484663+Darmur@users.noreply.github.com>
+---
+ arch/arm64/Kconfig                |  3 +++
+ arch/arm64/Kconfig.platforms      |  1 +
+ arch/arm64/include/asm/tlbflush.h | 18 ++++++++++++++++--
+ 3 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index d353c6738..b839a3545 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -703,6 +703,9 @@ config ARM64_ERRATUM_1530923
+ 
+ 	  If unsure, say Y.
+ 
++config ARM64_WORKAROUND_CCI400_DVMV7
++	bool
++
+ config ARM64_WORKAROUND_REPEAT_TLBI_SYNC
+ 	bool
+ 	# This workaround is (only) suitable for TLB invalidation errata where
+diff --git a/arch/arm64/Kconfig.platforms b/arch/arm64/Kconfig.platforms
+index 01f169e1e..f9c96f9cb 100644
+--- a/arch/arm64/Kconfig.platforms
++++ b/arch/arm64/Kconfig.platforms
+@@ -302,6 +302,7 @@ config ARCH_MA35
+ 
+ config ARCH_NEXELL
+ 	bool "Nexell/Samsung S5PXX18 SoC Support"
++	select ARM64_WORKAROUND_CCI400_DVMV7 if SMP
+ 	select GPIOLIB
+ 	select CLKSRC_SAMSUNG_PWM
+ 	help
+diff --git a/arch/arm64/include/asm/tlbflush.h b/arch/arm64/include/asm/tlbflush.h
+index 14a78ac0f..287cc6830 100644
+--- a/arch/arm64/include/asm/tlbflush.h
++++ b/arch/arm64/include/asm/tlbflush.h
+@@ -377,6 +377,12 @@ static inline void flush_tlb_mm(struct mm_struct *mm)
+ {
+ 	unsigned long asid;
+ 
++	if (IS_ENABLED(CONFIG_ARM64_WORKAROUND_CCI400_DVMV7)) {
++		flush_tlb_all();
++		mmu_notifier_arch_invalidate_secondary_tlbs(mm, 0, -1UL);
++		return;
++	}
++
+ 	dsb(ishst);
+ 	asid = __TLBI_VADDR(0, ASID(mm));
+ 	__tlbi(aside1is, asid);
+@@ -568,7 +574,9 @@ static __always_inline void __do_flush_tlb_range(struct vm_area_struct *vma,
+ 
+ 	pages = (end - start) >> PAGE_SHIFT;
+ 
+-	if (__flush_tlb_range_limit_excess(pages, stride)) {
++	if (__flush_tlb_range_limit_excess(pages, stride) ||
++	    (IS_ENABLED(CONFIG_ARM64_WORKAROUND_CCI400_DVMV7) &&
++	     !(flags & TLBF_NOBROADCAST))) {
+ 		flush_tlb_mm(mm);
+ 		return;
+ 	}
+@@ -657,7 +665,8 @@ static inline void flush_tlb_kernel_range(unsigned long start, unsigned long end
+ 	end = round_up(end, stride);
+ 	pages = (end - start) >> PAGE_SHIFT;
+ 
+-	if (__flush_tlb_range_limit_excess(pages, stride)) {
++	if (__flush_tlb_range_limit_excess(pages, stride) ||
++	    IS_ENABLED(CONFIG_ARM64_WORKAROUND_CCI400_DVMV7)) {
+ 		flush_tlb_all();
+ 		return;
+ 	}
+@@ -677,6 +686,11 @@ static inline void __flush_tlb_kernel_pgtable(unsigned long kaddr)
+ {
+ 	unsigned long addr = __TLBI_VADDR(kaddr, 0);
+ 
++	if (IS_ENABLED(CONFIG_ARM64_WORKAROUND_CCI400_DVMV7)) {
++		flush_tlb_all();
++		return;
++	}
++
+ 	dsb(ishst);
+ 	__tlbi(vaae1is, addr);
+ 	__tlbi_sync_s1ish_kernel();
