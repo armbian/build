@@ -357,29 +357,56 @@ function post_family_tweaks_bsp__cubie_a7a_e902_fan() {
 	[[ "${BRANCH}" == "edge" ]] || return 0
 	local tool_dir="${SRC}/cache/xpack-riscv-none-elf-gcc-15.2.0-1"
 	local tool_bin="${tool_dir}/bin/riscv-none-elf-"
-	local tool_archive="${SRC}/cache/xpack-riscv-none-elf-gcc-15.2.0-1-linux-x64.tar.gz"
-	local tool_url="https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v15.2.0-1/xpack-riscv-none-elf-gcc-15.2.0-1-linux-x64.tar.gz"
 	local fw_dir="${SRC}/packages/bsp/radxa-cubie-a7a-e902-fan"
+	local build_dir="${SRC}/cache/e902-fan-build"
+	local tool_suffix tool_archive tool_url expected_sha
 
-	if [[ ! -x "${tool_dir}/bin/riscv-none-elf-gcc" ]]; then
-		display_alert "Cubie A7A" "Downloading the RISC-V toolchain for the E902 fan firmware" "info"
+	case "$(uname -m)" in
+		aarch64|arm64)
+			tool_suffix="linux-arm64"
+			expected_sha="4e60e2a54c16385e4e2476d08240f857495d5a61609d97e1ee49f72875a6ec1e" ;;
+		x86_64|amd64)
+			tool_suffix="linux-x64"
+			expected_sha="aaaa8060c914851a3e5ee1ba82cc3d6f80972f90638a05c6e823a37557a33758" ;;
+		*) display_alert "Cubie A7A" "Unsupported host arch for E902 firmware" "err"; return 1 ;;
+	esac
+
+	tool_archive="${SRC}/cache/xpack-riscv-none-elf-gcc-15.2.0-1-${tool_suffix}.tar.gz"
+	tool_url="https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v15.2.0-1/xpack-riscv-none-elf-gcc-15.2.0-1-${tool_suffix}.tar.gz"
+
+	if ! "${tool_dir}/bin/riscv-none-elf-gcc" --version 2>/dev/null |
+	   grep -q 'xPack GNU RISC-V Embedded GCC.*15\.2\.0'; then
+		display_alert "Cubie A7A" "Downloading the RISC-V toolchain (${tool_suffix})" "info"
+		rm -rf "${tool_dir}"
 		if ! curl -fsSL -o "${tool_archive}" "${tool_url}"; then
-			display_alert "Cubie A7A" "Toolchain download failed; skipping E902 fan firmware" "wrn"
-			return 0
+			display_alert "Cubie A7A" "Toolchain download failed" "err"
+			return 1
+		fi
+		if ! echo "${expected_sha}  $(basename "${tool_archive}")" |
+		     (cd "$(dirname "${tool_archive}")" && sha256sum -c -); then
+			display_alert "Cubie A7A" "Toolchain checksum mismatch" "err"
+			rm -f "${tool_archive}"
+			return 1
 		fi
 		tar xzf "${tool_archive}" -C "${SRC}/cache"
 	fi
 
-	if [[ ! -x "${tool_dir}/bin/riscv-none-elf-gcc" ]]; then
-		display_alert "Cubie A7A" "RISC-V toolchain missing; skipping E902 fan firmware" "wrn"
-		return 0
+	if ! "${tool_dir}/bin/riscv-none-elf-gcc" --version 2>/dev/null |
+	   grep -q 'xPack GNU RISC-V Embedded GCC.*15\.2\.0'; then
+		display_alert "Cubie A7A" "RISC-V toolchain unavailable" "err"
+		return 1
 	fi
 
-	display_alert "Cubie A7A" "Building the E902 fan firmware" "info"
-	run_host_command_logged make -C "${fw_dir}" clean
-	run_host_command_logged make -C "${fw_dir}" CORE=e902 TARGET=e902-fan CROSS_COMPILE="${tool_bin}"
+	# Keep generated files out of the hashed BSP source directory.
+	rm -rf "${build_dir}"
+	mkdir -p "${build_dir}"
+	cp -a "${fw_dir}/." "${build_dir}/"
 
-	install -Dm644 "${fw_dir}/e902-fan.elf" "${destination}/lib/firmware/e902-firmware.elf"
+	display_alert "Cubie A7A" "Building the E902 fan firmware" "info"
+	run_host_command_logged make -C "${build_dir}" clean
+	run_host_command_logged make -C "${build_dir}" CORE=e902 TARGET=e902-fan CROSS_COMPILE="${tool_bin}"
+
+	install -Dm644 "${build_dir}/e902-fan.elf" "${destination}/lib/firmware/e902-firmware.elf"
 	install -Dm644 "${fw_dir}/e902-fan.service" "${destination}/lib/systemd/system/e902-fan.service"
 	install -Dm755 "${fw_dir}/e902-fan-start.sh" "${destination}/usr/local/bin/e902-fan-start.sh"
 }

@@ -42,7 +42,7 @@ new file mode 100644
 index 0000000..a49e9b9
 --- /dev/null
 +++ b/drivers/remoteproc/sunxi_rproc.c
-@@ -0,0 +1,710 @@
+@@ -0,0 +1,753 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Allwinner XuanTie E906 RISC-V Remote Processor Driver
@@ -61,6 +61,7 @@ index 0000000..a49e9b9
 +#include <linux/interrupt.h>
 +#include <linux/io.h>
 +#include <linux/mailbox_client.h>
++#include <linux/mutex.h>
 +#include <linux/module.h>
 +#include <linux/of.h>
 +#include <linux/of_reserved_mem.h>
@@ -117,8 +118,16 @@ index 0000000..a49e9b9
 +{
 +	struct sunxi_rproc *priv = container_of(work, struct sunxi_rproc, vq_work);
 +
-+	rproc_vq_interrupt(priv->rproc, 0);
-+	rproc_vq_interrupt(priv->rproc, 1);
++	/*
++	 * Hold vq_lock across the notification so teardown can drain this work
++	 * before the virtqueues are deleted.
++	 */
++	mutex_lock(&priv->vq_lock);
++	if (READ_ONCE(priv->vq_enabled)) {
++		rproc_vq_interrupt(priv->rproc, 0);
++		rproc_vq_interrupt(priv->rproc, 1);
++	}
++	mutex_unlock(&priv->vq_lock);
 +}
 +
 +/*
@@ -130,9 +139,37 @@ index 0000000..a49e9b9
 +{
 +	struct sunxi_rproc *priv = container_of(cl, struct sunxi_rproc, cl);
 +
-+	queue_work(priv->workqueue, &priv->vq_work);
++	if (READ_ONCE(priv->vq_enabled))
++		queue_work(priv->workqueue, &priv->vq_work);
 +}
 +EXPORT_SYMBOL_IF_KUNIT(sunxi_rproc_mb_rx_callback);
++
++static int sunxi_rproc_vq_subdev_start(struct rproc_subdev *subdev)
++{
++	struct sunxi_rproc *priv = container_of(subdev, struct sunxi_rproc, vq_subdev);
++
++	mutex_lock(&priv->vq_lock);
++	WRITE_ONCE(priv->vq_enabled, true);
++	mutex_unlock(&priv->vq_lock);
++
++	return 0;
++}
++
++static void sunxi_rproc_vq_subdev_stop(struct rproc_subdev *subdev, bool crashed)
++{
++	struct sunxi_rproc *priv = container_of(subdev, struct sunxi_rproc, vq_subdev);
++
++	/*
++	 * Registered last so this stop runs before rproc_vdev_do_stop() removes
++	 * the virtio devices and their vrings. Block new notifications and drain
++	 * any in-flight worker before returning.
++	 */
++	mutex_lock(&priv->vq_lock);
++	WRITE_ONCE(priv->vq_enabled, false);
++	mutex_unlock(&priv->vq_lock);
++
++	cancel_work_sync(&priv->vq_work);
++}
 +
 +static irqreturn_t sunxi_rproc_crash_handler(int irq, void *data)
 +{
@@ -591,6 +628,7 @@ index 0000000..a49e9b9
 +		return dev_err_probe(dev, ret, "failed to set 32-bit DMA coherent mask\n");
 +
 +	priv = rproc->priv;
++	mutex_init(&priv->vq_lock);
 +	priv->rproc = rproc;
 +	priv->dev = dev;
 +	priv->cfg = of_device_get_match_data(dev);
@@ -667,6 +705,8 @@ index 0000000..a49e9b9
 +
 +	/* 6. Mailbox IPC Client (optional: allows standalone mode if omitted) */
 +	INIT_WORK(&priv->vq_work, sunxi_rproc_vq_work);
++	priv->vq_subdev.start = sunxi_rproc_vq_subdev_start;
++	priv->vq_subdev.stop = sunxi_rproc_vq_subdev_stop;
 +
 +	if (dev->of_node && of_property_present(dev->of_node, "mboxes")) {
 +		priv->workqueue = devm_alloc_ordered_workqueue(dev, "%s", WQ_HIGHPRI,
@@ -700,10 +740,12 @@ index 0000000..a49e9b9
 +		dev_err(dev, "failed to register rproc device: %d\n", ret);
 +		goto err_mbox_release;
 +	}
++	rproc_add_subdev(rproc, &priv->vq_subdev);
 +
 +	return 0;
 +
 +err_mbox_release:
++	rproc_remove_subdev(rproc, &priv->vq_subdev);
 +	sunxi_rproc_free_mbox(priv);
 +err_mem_release:
 +	if (priv->has_reserved_mem)
@@ -721,6 +763,7 @@ index 0000000..a49e9b9
 +	 * still kick, so the mailbox must outlive it.
 +	 */
 +	rproc_del(rproc);
++	rproc_remove_subdev(rproc, &priv->vq_subdev);
 +
 +	sunxi_rproc_free_mbox(priv);
 +
@@ -758,7 +801,7 @@ new file mode 100644
 index 0000000..4214165
 --- /dev/null
 +++ b/drivers/remoteproc/sunxi_rproc.h
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,127 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _SUNXI_RPROC_H_
 +#define _SUNXI_RPROC_H_
@@ -767,6 +810,7 @@ index 0000000..4214165
 +#include <linux/interrupt.h>
 +#include <linux/io.h>
 +#include <linux/mailbox_client.h>
++#include <linux/mutex.h>
 +#include <linux/pm_domain.h>
 +#include <linux/remoteproc.h>
 +#include <linux/reset.h>
@@ -865,7 +909,10 @@ index 0000000..4214165
 +	struct mbox_client cl;
 +	struct mbox_chan *mbox_chan;
 +	struct workqueue_struct *workqueue;
++	struct mutex vq_lock;
++	bool vq_enabled;
 +	struct work_struct vq_work;
++	struct rproc_subdev vq_subdev;
 +	struct dev_pm_domain_list *pd_list;
 +};
 +

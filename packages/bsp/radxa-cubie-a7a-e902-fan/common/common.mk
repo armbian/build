@@ -2,7 +2,7 @@
 # Common Makefile Fragment for XuanTie E906 (Allwinner T527) RISC-V Applications
 # ==============================================================================
 
-COMMON_DIR ?= $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+COMMON_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 
 # 1. Automatic Toolchain Detection
 
@@ -110,6 +110,7 @@ BUILD_DIR ?= build/$(CORE)
 OBJS = $(patsubst %.S, $(BUILD_DIR)/%.o, $(notdir $(ALL_SRCS_S))) \
        $(patsubst %.c, $(BUILD_DIR)/%.o, $(notdir $(ALL_SRCS_C))) \
        $(patsubst %.cpp, $(BUILD_DIR)/%.o, $(notdir $(ALL_SRCS_CPP)))
+DEPS = $(OBJS:.o=.d)
 
 VPATH = $(sort $(dir $(ALL_SRCS_S) $(ALL_SRCS_C) $(ALL_SRCS_CPP)))
 
@@ -125,13 +126,15 @@ $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
 $(BUILD_DIR)/%.o: %.S | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD_DIR)/%.o: %.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD_DIR)/%.o: %.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+-include $(DEPS)
 
 $(ELF): $(OBJS) $(LDSCRIPT)
 	$(CC) $(OBJS) $(LDFLAGS) -Wl,-Map=$(MAP) -o $@

@@ -68,7 +68,7 @@ void Timer::delay_us(uint32_t us) noexcept {
 }
 
 void Timer::delay_ms(uint32_t ms) noexcept {
-    delay_us(ms * 1000);
+    delay_ticks(static_cast<uint64_t>(ms) * 1000ULL * TICKS_PER_US);
 }
 
 } // namespace hal

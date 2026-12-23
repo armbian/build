@@ -103,7 +103,7 @@ void Uart2::handle_irq() {
         // On Character Timeout (RTO), mark packet completed and wake coroutine
         if (iir == 0x0C) {
             g_uart_packet_ready = true;
-            auto handle = g_uart_rx_coroutine.load(std::memory_order_relaxed);
+            auto handle = g_uart_rx_coroutine.exchange(nullptr, std::memory_order_acq_rel);
             if (handle) {
                 abstractx::IsrDispatcher::post(handle);
             }
@@ -121,7 +121,16 @@ bool Uart2::AsyncRxPacketAwaiter::await_ready() const noexcept {
 
 void Uart2::AsyncRxPacketAwaiter::await_suspend(std::coroutine_handle<> handle) noexcept {
     g_uart_rx_coroutine.store(handle, std::memory_order_release);
-    g_uart_packet_ready = false;
+    /*
+     * An RTO may have completed between await_ready() and this store; recheck
+     * the ring and wake ourselves if the ISR did not consume the registration.
+     */
+    if (!g_uart_rx_ring.empty() &&
+        g_uart_rx_coroutine.load(std::memory_order_acquire) == handle &&
+        g_uart_rx_coroutine.exchange(nullptr, std::memory_order_acq_rel) == handle) {
+        g_uart_packet_ready = true;
+        abstractx::IsrDispatcher::post(handle);
+    }
 }
 
 size_t Uart2::AsyncRxPacketAwaiter::await_resume() noexcept {

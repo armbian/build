@@ -91,7 +91,8 @@ int main(void)
     hal::Trace::printf("[fan] PL9 PWM, 25 us period, duty %u/255\n", (unsigned)duty);
 
     uint32_t cycles = 0;
-    uint32_t ticks = 0;
+    uint64_t next_sample = hal::Timer::get_ticks() +
+                           1000000ULL * hal::Timer::TICKS_PER_US;
 
     for (;;) {
         if (hal::MsgBox::is_rx_pending(hal::MsgBox::Channel::Channel1)) {
@@ -109,8 +110,9 @@ int main(void)
             }
         }
 
-        if (!manual && ++ticks >= 100u) {       /* about once per second */
-            ticks = 0;
+        if (!manual && hal::Timer::get_ticks() >= next_sample) {
+            next_sample = hal::Timer::get_ticks() +
+                          1000000ULL * hal::Timer::TICKS_PER_US;
             uint32_t raw = THS_DATA0 & 0xfffu;
             int mc = ths_temp_mc(raw);
             duty = duty_for_temp(mc);

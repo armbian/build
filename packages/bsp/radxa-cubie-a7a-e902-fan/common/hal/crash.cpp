@@ -2,7 +2,12 @@
 #include "trace.hpp"
 #include "include/memory_map.h"
 
+#if defined(CORE_E902)
+/* Top 256 bytes of the E902 SRAM A2 window (0x40004000-0x40033FFF). */
+#define SRAM_CRASH_DUMP_LOC ((volatile uint32_t *)0x40033F00u)
+#else
 #define SRAM_CRASH_DUMP_LOC ((volatile uint32_t *)(SRAM_A3_BASE + IPC_CRASH_DUMP_OFFSET))
+#endif
 
 namespace hal {
 
@@ -29,7 +34,7 @@ const char *CrashHandler::get_cause_name(uint32_t mcause) noexcept {
 }
 
 void CrashHandler::handle(const CrashFrame &frame) noexcept {
-    // 1. Write fatal signature to SRAM A3 (0x4003FF00)
+    // 1. Write fatal signature to the top of the core's SRAM window
     SRAM_CRASH_DUMP_LOC[0] = 0xDEADF00D; // Fatal crash magic
     SRAM_CRASH_DUMP_LOC[1] = frame.mepc;
     SRAM_CRASH_DUMP_LOC[2] = frame.mcause;
@@ -61,7 +66,7 @@ void CrashHandler::handle(const CrashFrame &frame) noexcept {
     Trace::printf("  t6 (x31)= 0x%08x\n", frame.t6);
 
     Trace::puts("################################################################\n");
-    Trace::puts("  Core halted safely. Inspect /sys/.../trace0 or SRAM_A3 (0x4003FF00)\n");
+    Trace::puts("  Core halted safely. Inspect /sys/.../trace0 or the crash dump SRAM area\n");
     Trace::puts("################################################################\n\n");
 }
 

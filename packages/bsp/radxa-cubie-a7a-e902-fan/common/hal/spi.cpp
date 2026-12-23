@@ -52,7 +52,8 @@ void Spi0::set_speed(uint32_t speed_hz) {
 }
 
 bool Spi0::start_async_transfer(SpiMode mode, int cs_id, const uint8_t *tx, uint8_t *rx, size_t len) {
-    if (len == 0) return true;
+    /* Only the initial 64-byte FIFO preload is supported. */
+    if (len == 0 || len > 64) return false;
 
     g_spi_rx_ptr = rx;
     g_spi_rx_len = len;
@@ -117,8 +118,10 @@ void Spi0::handle_irq() {
         g_spi_transfer_done = true;
 
         // Post coroutine to thread-safe SPSC ready queue for main thread resumption
-        if (g_spi_coroutine) {
-            abstractx::IsrDispatcher::post(g_spi_coroutine);
+        auto coroutine = g_spi_coroutine;
+        g_spi_coroutine = nullptr;
+        if (coroutine) {
+            abstractx::IsrDispatcher::post(coroutine);
         }
     }
 }
@@ -131,19 +134,23 @@ bool Spi0::AsyncTransferAwaiter::await_ready() const noexcept {
     return (len == 0);
 }
 
-void Spi0::AsyncTransferAwaiter::await_suspend(std::coroutine_handle<> handle) noexcept {
+bool Spi0::AsyncTransferAwaiter::await_suspend(std::coroutine_handle<> handle) noexcept {
     g_spi_coroutine = handle;
-    Spi0::start_async_transfer(mode, cs_id, tx, rx, len);
+    completed = Spi0::start_async_transfer(mode, cs_id, tx, rx, len);
+    if (!completed)
+        g_spi_coroutine = nullptr;
+    return completed;
 }
 
 bool Spi0::AsyncTransferAwaiter::await_resume() noexcept {
-    return g_spi_transfer_done;
+    return len == 0 || g_spi_transfer_done;
 }
 
 /* Synchronous Fallbacks */
 bool Spi0::transceive_fpga_dual_sync(const uint8_t *tx_buf, uint8_t *rx_buf, size_t length) {
     if (length == 0) return true;
-    start_async_transfer(SpiMode::DualIO, 0, tx_buf, rx_buf, length);
+    g_spi_coroutine = nullptr;
+    if (!start_async_transfer(SpiMode::DualIO, 0, tx_buf, rx_buf, length)) return false;
     while (!(SPI0_ISR & (1 << 12)));
     handle_irq();
     return true;
@@ -151,7 +158,8 @@ bool Spi0::transceive_fpga_dual_sync(const uint8_t *tx_buf, uint8_t *rx_buf, siz
 
 bool Spi0::transceive_imu_single_sync(const uint8_t *tx_buf, uint8_t *rx_buf, size_t length) {
     if (length == 0) return true;
-    start_async_transfer(SpiMode::SingleFullDuplex, 1, tx_buf, rx_buf, length);
+    g_spi_coroutine = nullptr;
+    if (!start_async_transfer(SpiMode::SingleFullDuplex, 1, tx_buf, rx_buf, length)) return false;
     while (!(SPI0_ISR & (1 << 12)));
     handle_irq();
     return true;

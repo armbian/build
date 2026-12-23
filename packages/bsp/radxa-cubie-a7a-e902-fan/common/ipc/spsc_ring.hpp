@@ -164,14 +164,14 @@ public:
         if (tail_ == head_) {
             head_ = r_->head;
             barrier();          // index before the slot contents it announces
-            if (head_ - tail_ > Ring::kSize) {
-                corrupt_ = true;
-                head_ = tail_;
-                return nullptr;
-            }
-            if (tail_ == head_) {
-                return nullptr;
-            }
+        }
+        if (head_ - tail_ > Ring::kSize) {
+            corrupt_ = true;
+            head_ = tail_;
+            return nullptr;
+        }
+        if (tail_ == head_) {
+            return nullptr;
         }
         return &r_->slots[tail_ & Ring::kMask];
     }

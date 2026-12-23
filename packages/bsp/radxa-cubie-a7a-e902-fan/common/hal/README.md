@@ -67,11 +67,9 @@ When a transfer is initiated, the driver arms the hardware and **immediately sus
 
 ---
 
-## 3. High-Speed UART: Zero-Copy RX DMA + Receiver Timeout (RTO)
+## 3. UART Receive: Interrupt-Driven Ring + Receiver Timeout (RTO)
 
-A common challenge with UART DMA is handling **variable-length packets** (e.g. 24-byte CRSF frames, 48-byte GPS NMEA strings). If software waited for the DMA buffer to fill, packets would be delayed indefinitely.
-
-The `ioProcessor` solves this using **Circular RX DMA combined with DesignWare 8250 Receiver Timeout (RTO)**:
+The `Uart2` driver handles **variable-length packets** (e.g. 24-byte CRSF frames, 48-byte GPS NMEA strings) without knowing the frame length in advance. Circular RX DMA is not implemented; bytes are moved by the interrupt handler into a software SPSC ring.
 
 ```
                        INCOMING SERIAL DATA STREAM (e.g. 24-byte packet)
@@ -79,45 +77,29 @@ The `ioProcessor` solves this using **Circular RX DMA combined with DesignWare 8
                       ───────►│ 1 │ 2 │ 3 │...│24 │───► (Line goes IDLE)
                               └───┴───┴───┴───┴───┘
                                         │
-             ┌──────────────────────────┴──────────────────────────┐
-             │                                                     │
-             ▼                                                     ▼
-┌─────────────────────────┐                               ┌─────────────────────────┐
-│     DMA CONTROLLER      │                               │    UART CONTROLLER      │
-│  Silently copies bytes  │                               │  Detects 4-char IDLE    │
-│  directly to MCU SRAM   │                               │  gap on the RX line     │
-│  (0% CPU overhead)      │                               │  Asserts RTO Interrupt  │
-└────────────┬────────────┘                               └────────────┬────────────┘
-             │                                                         │
-             │           ┌─────────────────────────────────────────────┘
-             │           │
-             ▼           ▼
+                                        ▼
 ┌───────────────────────────────────────────────────────────────────────────────────┐
-│                           XUANTIE E906 RTO ISR (~25 ns)                           │
-│  1. Reads DMA Remaining Byte Counter: Packet Size = (Buffer_Size - Remaining_Bytes)│
-│  2. Resumes coroutine with pointer directly to data (ZERO CPU COPYING!)           │
+│                           XUANTIE RTO / RDA ISR                                  │
+│  1. Reads bytes from UART2_RBR (0x02500800) into a 512-byte software ring         │
+│  2. On RTO, marks the packet ready and posts the awaiting coroutine                │
 └───────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ### How the Mechanism Operates:
-1. **Continuous Circular DMA:**
-   * A DMA channel is armed in circular mode targeting an `etl::array<uint8_t, 512>` in MCU SRAM.
-   * Incoming bytes are transferred directly from `UART2_RBR` (`0x02500800`) to memory without CPU interrupts per byte.
+1. **Interrupt-Driven Receive:**
+   * With the FIFO enabled (`FCR[0] = 1`) and receive interrupts enabled (`IER[0] = 1`), `Uart2::handle_irq()` reads every available byte from `UART2_RBR` and pushes it into a 512-byte software ring (`SpscQueue<uint8_t, 512>`).
 2. **Hardware 4-Character Idle Detection (RTO):**
-   * When FIFO is enabled (`FCR[0] = 1`) and RX interrupt is enabled (`IER[0] = 1`), the UART hardware monitors the RX line.
-   * When a burst finishes and the line stays idle for **4 character times** (~35 µs @ 115200 baud, ~10 µs @ 420000 baud), the UART asserts the **RTO Interrupt** (`IIR = 0x0C`).
-3. **Zero-Copy Length Calculation:**
-   * In the RTO ISR, the CPU does **not** read bytes from the FIFO.
-   * It queries the DMA controller's **Current Byte Counter (`DMA_BCR_REG`)**:
-     $$\text{Packet Length} = \text{Total DMA Buffer Size} - \text{DMA Remaining Count}$$
-   * The ISR creates an `etl::span<const uint8_t>` pointing directly to the received packet slice and immediately resumes the awaiting coroutine!
+   * When a burst finishes and the line stays idle for **4 character times** (10 bits per character in 8N1: ~347 µs @ 115200 baud, ~95 µs @ 420000 baud), the UART asserts the **RTO Interrupt** (`IIR = 0x0C`).
+3. **Packet Wakeup:**
+   * The ISR sets `g_uart_packet_ready` and posts the registered coroutine to `IsrDispatcher`. `await_resume()` drains the ring into the caller's buffer.
+   * Circular RX DMA is a possible future optimization, not implemented in this driver.
 
 ---
 
 ## 4. Hardware Doorbell & Inter-Core Synchronization (MSGBOX)
 
 * **Mailbox Controller (`0x03003000` / `0x40030000`):**
-  * **Channel 0 (RISC-V -> Linux):** Written by RISC-V after pushing 128-byte packets to shared SRAM C. Asserts the ARM bank interrupt, GIC SPI 0, on the ARM Cortex-A55 (SPI 147 is `csi3`). Message box facts: [ALLWINNER_SUN55I_MSGBOX_REFERENCE.md](../../../docs/platforms/ALLWINNER_SUN55I_MSGBOX_REFERENCE.md).
+  * **Channel 0 (RISC-V -> Linux):** Written by RISC-V after pushing 128-byte packets to shared SRAM C. Asserts the ARM bank interrupt, GIC SPI 0, on the ARM Cortex-A55 (SPI 147 is `csi3`). Message box facts: [sun55i mailbox driver](../../../../../patch/kernel/archive/sun60iw2-7.3/0237-mailbox-add-the-Allwinner-sun55i-message-box-driver.patch).
   * **Channel 1 (Linux -> RISC-V):** Written by Linux after dispatching PCIe TLPs. Asserts CLIC line 17 on the XuanTie E906.
 * **Memory Fences:**
   * Every queue update executes an explicit RISC-V memory barrier:
@@ -133,7 +115,7 @@ The `ioProcessor` solves this using **Circular RX DMA combined with DesignWare 8
 The E906 has a T-Head CLIC at `0xE0800000`, not a PLIC. Peripheral interrupts reach it through
 the S_INTC router (`GINTC_CONFIG_REG0`, `0x070210C0`, bit = GIC − 32); the CLIC line stays idle
 until the router bit is set. Measured on the A5E 2026-10-21; details in the
-[message box reference §4a](../../../docs/platforms/ALLWINNER_SUN55I_MSGBOX_REFERENCE.md).
+[sun55i mailbox driver](../../../../../patch/kernel/archive/sun60iw2-7.3/0237-mailbox-add-the-Allwinner-sun55i-message-box-driver.patch).
 
 | CLIC line | Peripheral | Router bit | Status |
 | :--- | :--- | :--- | :--- |

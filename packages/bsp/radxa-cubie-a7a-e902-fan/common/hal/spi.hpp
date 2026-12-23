@@ -33,7 +33,7 @@ public:
 
         AsyncTransferAwaiter(SpiMode m, int cs, const uint8_t *t, uint8_t *r, size_t l);
         bool await_ready() const noexcept;
-        void await_suspend(std::coroutine_handle<> handle) noexcept;
+        bool await_suspend(std::coroutine_handle<> handle) noexcept;
         bool await_resume() noexcept;
     };
 
