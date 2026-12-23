@@ -1,3 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zumg <zumg@qq.com>
+Date: Sat, 12 Dec 2026 10:44:23 +0000
+Subject: media: cedrus: add H.264 encoder support for Allwinner H5
+
+Enable the H5 encoder with the address shift and size units verified
+on the Orange Pi Zero Plus2.
+
+Use NV12M so FFmpeg 4.x supplies both luma and chroma. This changes
+the encoder ABI on V3s, H616 and H618 as well. Check that each input
+plane has enough space after its data offset before programming DMA.
+
+Complete STOP on the last encoded frame, or return an empty LAST
+buffer when CAPTURE is queued after an empty drain. Keep the decoder
+available if encoder registration fails.
+
+Ref: https://github.com/armbian/build/pull/11654
+Signed-off-by: zumg <zumg@qq.com>
+---
+ drivers/staging/media/sunxi/cedrus/cedrus.c        |    5 
+ .../staging/media/sunxi/cedrus/cedrus_enc_h264.c   |  213 ++++++++++++++++----
+ 2 files changed, 176 insertions(+), 42 deletions(-)
+
 diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.c b/drivers/staging/media/sunxi/cedrus/cedrus.c
 index 2ce722e..2bd9d23 100644
 --- a/drivers/staging/media/sunxi/cedrus/cedrus.c
@@ -16,7 +39,7 @@ index 2ce722e..2bd9d23 100644
  
  static const struct cedrus_variant sun50i_h6_cedrus_variant = {
 diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
-index ccc267a..0c84a33 100644
+index ccc267a..314d98a 100644
 --- a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
 +++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
 @@ -31,6 +31,16 @@
@@ -56,7 +79,49 @@ index ccc267a..0c84a33 100644
  	cedrus_write(dev, VE_ISP_INPUT_LUMA_ADDR_REG, luma_addr);
  	cedrus_write(dev, VE_ISP_INPUT_CHROMA0_ADDR_REG, chroma_addr);
  
-@@ -1823,7 +1835,7 @@ static void cedrus_enc_prepare_src_fmt(struct v4l2_pix_format *pix)
+@@ -1743,6 +1755,20 @@ static int cedrus_enc_picture_configure(struct cedrus_ctx *ctx)
+ 
+ /* M2M Job & IRQ */
+ 
++static void cedrus_enc_finish_job(struct cedrus_ctx *ctx,
++				  enum vb2_buffer_state state)
++{
++	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
++
++	/* Preserve the encoded payload and complete both buffers once. */
++	if (v4l2_m2m_is_last_draining_src_buf(m2m_ctx, ctx->enc->src_buf)) {
++		ctx->enc->dst_buf->flags |= V4L2_BUF_FLAG_LAST;
++		v4l2_m2m_mark_stopped(m2m_ctx);
++	}
++
++	v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev, m2m_ctx, state);
++}
++
+ void cedrus_enc_device_run(struct cedrus_ctx *ctx)
+ {
+ 	struct cedrus_dev *dev = ctx->dev;
+@@ -1781,8 +1807,8 @@ void cedrus_enc_device_run(struct cedrus_ctx *ctx)
+ 	return;
+ 
+ err:
+-	v4l2_m2m_buf_done_and_job_finish(dev->m2m_dev, ctx->fh.m2m_ctx,
+-					 VB2_BUF_STATE_ERROR);
++	vb2_set_plane_payload(&dst_buf->vb2_buf, 0, 0);
++	cedrus_enc_finish_job(ctx, VB2_BUF_STATE_ERROR);
+ }
+ 
+ irqreturn_t cedrus_enc_irq(struct cedrus_ctx *ctx)
+@@ -1801,8 +1827,7 @@ irqreturn_t cedrus_enc_irq(struct cedrus_ctx *ctx)
+ 		VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE;
+ 
+ 	cedrus_enc_h264_job_finish(ctx, state);
+-	v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx,
+-					 state);
++	cedrus_enc_finish_job(ctx, state);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -1823,7 +1848,7 @@ static void cedrus_enc_prepare_src_fmt(struct v4l2_pix_format *pix)
  
  	bytesperline = ALIGN(bytesperline, 16);
  
@@ -65,7 +130,7 @@ index ccc267a..0c84a33 100644
  	pix->width = width;
  	pix->height = height;
  	pix->bytesperline = bytesperline;
-@@ -1838,7 +1850,8 @@ static void cedrus_enc_prepare_dst_fmt(struct cedrus_ctx *ctx,
+@@ -1838,7 +1863,8 @@ static void cedrus_enc_prepare_dst_fmt(struct cedrus_ctx *ctx,
  	pix->width = ctx->src_fmt.width;
  	pix->height = ctx->src_fmt.height;
  	pix->bytesperline = 0;
@@ -75,7 +140,7 @@ index ccc267a..0c84a33 100644
  	pix->field = V4L2_FIELD_NONE;
  	pix->colorspace = ctx->src_fmt.colorspace;
  	pix->xfer_func = ctx->src_fmt.xfer_func;
-@@ -1873,7 +1886,7 @@ static int cedrus_enc_enum_fmt_out(struct file *file, void *priv,
+@@ -1873,7 +1899,7 @@ static int cedrus_enc_enum_fmt_out(struct file *file, void *priv,
  	if (f->index > 0)
  		return -EINVAL;
  
@@ -84,7 +149,7 @@ index ccc267a..0c84a33 100644
  	return 0;
  }
  
-@@ -1884,17 +1897,61 @@ static int cedrus_enc_enum_fmt_cap(struct file *file, void *priv,
+@@ -1884,17 +1910,61 @@ static int cedrus_enc_enum_fmt_cap(struct file *file, void *priv,
  		return -EINVAL;
  
  	f->pixelformat = V4L2_PIX_FMT_H264;
@@ -149,7 +214,7 @@ index ccc267a..0c84a33 100644
  	return 0;
  }
  
-@@ -1903,14 +1960,19 @@ static int cedrus_enc_g_fmt_cap(struct file *file, void *priv,
+@@ -1903,14 +1973,19 @@ static int cedrus_enc_g_fmt_cap(struct file *file, void *priv,
  {
  	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
  
@@ -171,7 +236,7 @@ index ccc267a..0c84a33 100644
  	return 0;
  }
  
-@@ -1918,8 +1980,12 @@ static int cedrus_enc_try_fmt_cap(struct file *file, void *priv,
+@@ -1918,8 +1993,12 @@ static int cedrus_enc_try_fmt_cap(struct file *file, void *priv,
  				  struct v4l2_format *f)
  {
  	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
@@ -185,7 +250,7 @@ index ccc267a..0c84a33 100644
  	return 0;
  }
  
-@@ -1928,12 +1994,15 @@ static int cedrus_enc_s_fmt_out(struct file *file, void *priv,
+@@ -1928,12 +2007,15 @@ static int cedrus_enc_s_fmt_out(struct file *file, void *priv,
  {
  	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
  	struct vb2_queue *vq = v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx);
@@ -203,7 +268,7 @@ index ccc267a..0c84a33 100644
  	cedrus_enc_reset_selection(ctx);
  	cedrus_enc_prepare_dst_fmt(ctx, &ctx->dst_fmt);
  
-@@ -1945,12 +2014,15 @@ static int cedrus_enc_s_fmt_cap(struct file *file, void *priv,
+@@ -1945,12 +2027,15 @@ static int cedrus_enc_s_fmt_cap(struct file *file, void *priv,
  {
  	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
  	struct vb2_queue *vq = v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx);
@@ -221,7 +286,7 @@ index ccc267a..0c84a33 100644
  
  	return 0;
  }
-@@ -1961,7 +2033,7 @@ static int cedrus_enc_enum_framesizes(struct file *file, void *priv,
+@@ -1961,7 +2046,7 @@ static int cedrus_enc_enum_framesizes(struct file *file, void *priv,
  	if (fsize->index > 0)
  		return -EINVAL;
  
@@ -230,7 +295,7 @@ index ccc267a..0c84a33 100644
  	    fsize->pixel_format != V4L2_PIX_FMT_H264)
  		return -EINVAL;
  
-@@ -1977,7 +2049,7 @@ static int cedrus_enc_enum_frameintervals(struct file *file, void *priv,
+@@ -1977,7 +2062,7 @@ static int cedrus_enc_enum_frameintervals(struct file *file, void *priv,
  	if (fival->index > 0)
  		return -EINVAL;
  
@@ -239,7 +304,7 @@ index ccc267a..0c84a33 100644
  	    fival->pixel_format != V4L2_PIX_FMT_H264)
  		return -EINVAL;
  
-@@ -2084,14 +2156,14 @@ static const struct v4l2_ioctl_ops cedrus_enc_ioctl_ops = {
+@@ -2084,14 +2169,14 @@ static const struct v4l2_ioctl_ops cedrus_enc_ioctl_ops = {
  	.vidioc_querycap		= cedrus_enc_querycap,
  
  	.vidioc_enum_fmt_vid_out	= cedrus_enc_enum_fmt_out,
@@ -260,7 +325,7 @@ index ccc267a..0c84a33 100644
  
  	.vidioc_enum_framesizes		= cedrus_enc_enum_framesizes,
  	.vidioc_enum_frameintervals	= cedrus_enc_enum_frameintervals,
-@@ -2113,6 +2185,9 @@ static const struct v4l2_ioctl_ops cedrus_enc_ioctl_ops = {
+@@ -2113,6 +2198,9 @@ static const struct v4l2_ioctl_ops cedrus_enc_ioctl_ops = {
  	.vidioc_streamon		= v4l2_m2m_ioctl_streamon,
  	.vidioc_streamoff		= v4l2_m2m_ioctl_streamoff,
  
@@ -270,7 +335,7 @@ index ccc267a..0c84a33 100644
  	.vidioc_subscribe_event		= v4l2_ctrl_subscribe_event,
  	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
  };
-@@ -2126,12 +2201,26 @@ static int cedrus_enc_queue_setup(struct vb2_queue *vq, unsigned int *nbufs,
+@@ -2126,12 +2214,26 @@ static int cedrus_enc_queue_setup(struct vb2_queue *vq, unsigned int *nbufs,
  	struct cedrus_ctx *ctx = vb2_get_drv_priv(vq);
  	struct v4l2_pix_format *pix = V4L2_TYPE_IS_OUTPUT(vq->type) ?
  		&ctx->src_fmt : &ctx->dst_fmt;
@@ -301,7 +366,7 @@ index ccc267a..0c84a33 100644
  
  	return 0;
  }
-@@ -2181,11 +2270,21 @@ static int cedrus_enc_buf_prepare(struct vb2_buffer *vb)
+@@ -2181,11 +2283,23 @@ static int cedrus_enc_buf_prepare(struct vb2_buffer *vb)
  	struct v4l2_pix_format *pix = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ?
  		&ctx->src_fmt : &ctx->dst_fmt;
  
@@ -314,11 +379,13 @@ index ccc267a..0c84a33 100644
 -		vb2_set_plane_payload(vb, 0, pix->sizeimage);
 +		for (i = 0; i < CEDRUS_ENC_PLANES; i++) {
 +			unsigned int size = cedrus_enc_plane_size(pix, i);
++			unsigned int offset = vb->planes[i].data_offset;
++			unsigned long length = vb2_plane_size(vb, i);
 +
-+			if (vb2_plane_size(vb, i) < size)
++			if (offset > length || size > length - offset)
 +				return -EINVAL;
 +
-+			vb2_set_plane_payload(vb, i, size);
++			vb2_set_plane_payload(vb, i, offset + size);
 +		}
 +	} else {
 +		if (vb2_plane_size(vb, 0) < pix->sizeimage)
@@ -327,7 +394,27 @@ index ccc267a..0c84a33 100644
  
  	return 0;
  }
-@@ -2269,7 +2368,7 @@ static int cedrus_enc_queue_init(void *priv, struct vb2_queue *src_vq,
+@@ -2193,8 +2307,18 @@ static int cedrus_enc_buf_prepare(struct vb2_buffer *vb)
+ static void cedrus_enc_buf_queue(struct vb2_buffer *vb)
+ {
+ 	struct cedrus_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
++	struct vb2_v4l2_buffer *buf = to_vb2_v4l2_buffer(vb);
++
++	/* STOP arrived with neither input nor a free CAPTURE buffer. */
++	if (!V4L2_TYPE_IS_OUTPUT(vb->type) &&
++	    v4l2_m2m_dst_buf_is_last(m2m_ctx)) {
++		vb2_set_plane_payload(vb, 0, 0);
++		v4l2_m2m_last_buffer_done(m2m_ctx, buf);
++		return;
++	}
+ 
+-	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
++	v4l2_m2m_buf_queue(m2m_ctx, buf);
+ }
+ 
+ static int cedrus_enc_start_streaming(struct vb2_queue *vq, unsigned int count)
+@@ -2269,7 +2393,7 @@ static int cedrus_enc_queue_init(void *priv, struct vb2_queue *src_vq,
  	struct cedrus_ctx *ctx = priv;
  	int ret;
  
@@ -336,7 +423,7 @@ index ccc267a..0c84a33 100644
  	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
  	src_vq->drv_priv = ctx;
  	src_vq->buf_struct_size = sizeof(struct cedrus_buffer);
-@@ -2283,7 +2382,7 @@ static int cedrus_enc_queue_init(void *priv, struct vb2_queue *src_vq,
+@@ -2283,7 +2407,7 @@ static int cedrus_enc_queue_init(void *priv, struct vb2_queue *src_vq,
  	if (ret)
  		return ret;
  
@@ -345,7 +432,7 @@ index ccc267a..0c84a33 100644
  	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
  	dst_vq->drv_priv = ctx;
  	dst_vq->buf_struct_size = sizeof(struct cedrus_buffer);
-@@ -2441,7 +2540,7 @@ static const struct video_device cedrus_enc_video_device = {
+@@ -2441,7 +2565,7 @@ static const struct video_device cedrus_enc_video_device = {
  	.ioctl_ops	= &cedrus_enc_ioctl_ops,
  	.minor		= -1,
  	.release	= video_device_release_empty,
@@ -354,7 +441,7 @@ index ccc267a..0c84a33 100644
  };
  
  int cedrus_enc_register(struct cedrus_dev *dev)
-@@ -2461,7 +2560,14 @@ int cedrus_enc_register(struct cedrus_dev *dev)
+@@ -2461,7 +2585,14 @@ int cedrus_enc_register(struct cedrus_dev *dev)
  	if (ret) {
  		v4l2_err(&dev->v4l2_dev,
  			 "Failed to register encoder video device\n");
