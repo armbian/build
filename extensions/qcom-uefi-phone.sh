@@ -46,15 +46,14 @@ function qcom_uefi_phone_uboot_postinst() {
 }
 
 function post_family_tweaks_bsp__qcom_uefi_phone_usb_gadget() {
-	local mode="${QCOM_UEFI_GADGET_SCRIPT_MODE:-0755}"
 	local gadget_src="${SRC}/packages/bsp/usb-gadget-network"
-	install -D -m "${mode}" "${gadget_src}/setup-usbgadget-network.sh" "${destination}/usr/local/bin/setup-usbgadget-network.sh"
-	install -D -m "${mode}" "${gadget_src}/remove-usbgadget-network.sh" "${destination}/usr/local/bin/remove-usbgadget-network.sh"
+	install -Dm755 "${gadget_src}/setup-usbgadget-network.sh" "${destination}/usr/local/bin/setup-usbgadget-network.sh"
+	install -Dm755 "${gadget_src}/remove-usbgadget-network.sh" "${destination}/usr/local/bin/remove-usbgadget-network.sh"
 	install -Dm644 "${gadget_src}/usbgadget-rndis.service" "${destination}/usr/lib/systemd/system/usbgadget-rndis.service"
-	install -D -m "${mode}" "${gadget_src}/usb-gadget-initramfs-hook" "${destination}/etc/initramfs-tools/hooks/usb-gadget"
-	install -D -m "${mode}" "${gadget_src}/usb-gadget-initramfs-premount" "${destination}/etc/initramfs-tools/scripts/init-premount/usb-gadget"
-	install -D -m "${mode}" "${gadget_src}/dropbear" "${destination}/etc/initramfs-tools/scripts/init-premount/dropbear"
-	install -D -m "${mode}" "${gadget_src}/kill-dropbear" "${destination}/etc/initramfs-tools/scripts/init-bottom/kill-dropbear"
+	install -Dm755 "${gadget_src}/usb-gadget-initramfs-hook" "${destination}/etc/initramfs-tools/hooks/usb-gadget"
+	install -Dm755 "${gadget_src}/usb-gadget-initramfs-premount" "${destination}/etc/initramfs-tools/scripts/init-premount/usb-gadget"
+	install -Dm755 "${gadget_src}/dropbear" "${destination}/etc/initramfs-tools/scripts/init-premount/dropbear"
+	install -Dm755 "${gadget_src}/kill-dropbear" "${destination}/etc/initramfs-tools/scripts/init-bottom/kill-dropbear"
 }
 
 function post_family_tweaks_bsp__900_qcom_uefi_phone_grub_slot() {
