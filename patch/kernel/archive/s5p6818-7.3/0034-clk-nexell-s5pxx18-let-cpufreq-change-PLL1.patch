@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Darmur <2484663+Darmur@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:28:58 +0100
+Subject: clk: nexell: s5pxx18: let cpufreq change PLL1
+
+PLL1 is the CPU clock, but no clock provider exposes it. The bootloader
+also runs UART0, SDMMC0 and SDMMC2 from it.
+
+With the new property "nexell,pll1-cpu-only", move these to PLL0 at the
+same rate, keep the other peripherals off PLL1, and register the PLLs as a
+clock provider.
+
+Use writel() to keep the PLL register writes in order.
+
+Signed-off-by: Darmur <2484663+Darmur@users.noreply.github.com>
+---
+ drivers/clk/nexell/clk-s5pxx18-pll.c | 85 +++++++++++++++++++++++-----
+ drivers/clk/nexell/clk-s5pxx18.c     |  3 +
+ drivers/clk/nexell/clk-s5pxx18.h     |  4 ++
+ 3 files changed, 79 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/clk/nexell/clk-s5pxx18-pll.c b/drivers/clk/nexell/clk-s5pxx18-pll.c
+index 26c242d6f..68a06b34a 100644
+--- a/drivers/clk/nexell/clk-s5pxx18-pll.c
++++ b/drivers/clk/nexell/clk-s5pxx18-pll.c
+@@ -262,8 +262,9 @@ static void nx_pll_set_rate(int PLL, int P, int M, int S)
+ 	/*
+ 	 * 1. change PLL0 clock to Oscillator Clock
+ 	 */
+-	reg->PLLSETREG[PLL] &= ~(1 << 28); /* pll bypass on, xtal clock use */
+-	reg->CLKMODEREG0 = (1 << PLL);     /* update pll */
++	/* pll bypass on, xtal clock use */
++	writel(readl(&reg->PLLSETREG[PLL]) & ~(1 << 28), &reg->PLLSETREG[PLL]);
++	writel(1 << PLL, &reg->CLKMODEREG0); /* update pll */
+ 
+ 	while (readl(&reg->CLKMODEREG0) & (1 << 31))
+ 		;/* wait for change update pll*/
+@@ -271,13 +272,12 @@ static void nx_pll_set_rate(int PLL, int P, int M, int S)
+ 	/*
+ 	 * 2. PLL Power Down & PMS value setting
+ 	 */
+-	reg->PLLSETREG[PLL] =
+-		((1UL << 29 |   /* power down */
+-		  (0UL << 28) | /* clock bypass on, xtal clock use */
+-		  (S << PLL_S_BITPOS) |
+-		  (M << PLL_M_BITPOS) |
+-		  (P << PLL_P_BITPOS)));
+-	reg->CLKMODEREG0 = (1 << PLL); /* update pll */
++	writel((1UL << 29 |   /* power down */
++		(0UL << 28) | /* clock bypass on, xtal clock use */
++		(S << PLL_S_BITPOS) |
++		(M << PLL_M_BITPOS) |
++		(P << PLL_P_BITPOS)), &reg->PLLSETREG[PLL]);
++	writel(1 << PLL, &reg->CLKMODEREG0); /* update pll */
+ 
+ 	while (readl(&reg->CLKMODEREG0) & (1 << 31))
+ 		; /* wait for change update pll */
+@@ -287,8 +287,9 @@ static void nx_pll_set_rate(int PLL, int P, int M, int S)
+ 	/*
+ 	 * 3. Update PLL & wait PLL locking
+ 	 */
+-	reg->PLLSETREG[PLL] &= ~((u32)(1UL << 29));/* pll power up */
+-	reg->CLKMODEREG0 = (1 << PLL);		   /* update pll */
++	/* pll power up */
++	writel(readl(&reg->PLLSETREG[PLL]) & ~(1UL << 29), &reg->PLLSETREG[PLL]);
++	writel(1 << PLL, &reg->CLKMODEREG0); /* update pll */
+ 
+ 	while (readl(&reg->CLKMODEREG0) & (1 << 31))
+ 		;/* wait for change update pll */
+@@ -298,8 +299,9 @@ static void nx_pll_set_rate(int PLL, int P, int M, int S)
+ 	/*
+ 	 * 4. Change to PLL clock
+ 	 */
+-	reg->PLLSETREG[PLL] |= (1 << 28);/* pll bypass off, pll clock use */
+-	reg->CLKMODEREG0 = (1 << PLL);   /* update pll */
++	/* pll bypass off, pll clock use */
++	writel(readl(&reg->PLLSETREG[PLL]) | (1 << 28), &reg->PLLSETREG[PLL]);
++	writel(1 << PLL, &reg->CLKMODEREG0); /* update pll */
+ 
+ 	while (readl(&reg->CLKMODEREG0) & (1 << 31))
+ 		;/* wait for change update pll */
+@@ -734,6 +736,57 @@ static struct clk *clk_pll_clock_register(const char *name,
+ 	return clk;
+ }
+ 
++static struct clk *pll_clks[ID_CPU_FCLK];
++static struct clk_onecell_data pll_clk_data = {
++	.clks = pll_clks,
++	.clk_num = ARRAY_SIZE(pll_clks),
++};
++
++bool nx_pll1_cpu_only;
++
++/* clock generators that the boot firmware may run from PLL1 */
++static const phys_addr_t boot_clkgens[] __initconst = {
++	0xc00a9000,	/* UART0 */
++	0xc00c5000,	/* SDMMC0 */
++	0xc00cd000,	/* SDMMC2 */
++};
++
++/*
++ * Move the peripherals from PLL1 to PLL0, so that PLL1 only feeds the CPUs.
++ * Their rates must not change, so both PLLs must have the same setting.
++ */
++static int __init clk_pll1_release(void)
++{
++	struct reg_clkpwr *reg = ref_clk_base;
++	int i;
++
++	if (readl(&reg->PLLSETREG[0]) != readl(&reg->PLLSETREG[1])) {
++		pr_warn("PLL0 and PLL1 differ, no CPU frequency scaling\n");
++		return -EINVAL;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(boot_clkgens); i++) {
++		void __iomem *base = ioremap(boot_clkgens[i], 0x8);
++		u32 enb, gen;
++
++		if (!base)
++			return -ENOMEM;
++
++		enb = readl(base);
++		gen = readl(base + 4);
++		if (((gen >> 2) & 0x7) == I_PLL1_BIT) {
++			gen = (gen & ~(0x7 << 2)) | (I_PLL0_BIT << 2);
++			writel(enb & ~(1 << 2), base);	/* clock off */
++			writel(gen, base + 4);
++			writel(enb, base);
++		}
++		iounmap(base);
++	}
++
++	nx_pll1_cpu_only = true;
++	return 0;
++}
++
+ static void __init clk_pll_sysclk_setup(struct device_node *np)
+ {
+ 	struct clk *clk;
+@@ -747,6 +800,7 @@ static void __init clk_pll_sysclk_setup(struct device_node *np)
+ 					     flags);
+ 		if (NULL == clk)
+ 			continue;
++		pll_clks[i] = clk;
+ 		rate[i] = clk_get_rate(clk);
+ 	}
+ 	pr_info("PLL : [0] = %10lu, [1] = %10lu, [2] = %10lu, [3] = %10lu\n",
+@@ -844,6 +898,11 @@ static void __init clk_pll_of_setup(struct device_node *node)
+ 	clk_pll_of_clocks_setup(node);
+ 	clk_pll_of_clocks_dump(node);
+ 
++	/* without this provider, cpufreq-dt does not start */
++	if (of_property_read_bool(node, "nexell,pll1-cpu-only") &&
++	    !clk_pll1_release())
++		of_clk_add_provider(node, of_clk_src_onecell_get, &pll_clk_data);
++
+ 	pr_info("CPU REF HZ: %lu hz (0x%08x:0x%p)\n", ref_clk, 0xc0010000,
+ 		ref_clk_base);
+ }
+diff --git a/drivers/clk/nexell/clk-s5pxx18.c b/drivers/clk/nexell/clk-s5pxx18.c
+index a8904383f..73ba3e328 100644
+--- a/drivers/clk/nexell/clk-s5pxx18.c
++++ b/drivers/clk/nexell/clk-s5pxx18.c
+@@ -179,6 +179,9 @@ static long clk_dev_pll_rate(int no)
+ 	char name[16];
+ 	long rate = 0;
+ 
++	if (no == I_PLL1_BIT && nx_pll1_cpu_only)
++		return 0;
++
+ 	/*
+ 	 * The PLL provider ("nexell,s5pxx18,pll") registers the core PLLs under
+ 	 * the clkdev names "sys-pll0".."sys-pll3" (CLK_CPU_PLLn) - NOT "pll0..3".
+diff --git a/drivers/clk/nexell/clk-s5pxx18.h b/drivers/clk/nexell/clk-s5pxx18.h
+index 899759bfa..5afb2d59b 100644
+--- a/drivers/clk/nexell/clk-s5pxx18.h
++++ b/drivers/clk/nexell/clk-s5pxx18.h
+@@ -36,6 +36,10 @@
+ #endif
+ 
+ #define I_CLOCK_MASK (((1 << I_CLOCK_NUM) - 1) & ~I_EXECEPT_CLK)
++
++/* PLL1 changes with the CPU frequency, peripherals must not use it */
++extern bool nx_pll1_cpu_only;
++
+ /*
+  * clock
+  */
