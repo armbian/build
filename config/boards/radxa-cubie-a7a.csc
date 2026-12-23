@@ -349,3 +349,43 @@ function post_family_tweaks__cubie_a7a_rtc_bind() {
 	EOD
 	chroot_sdcard systemctl --no-reload enable hym8563-rtc-bind.timer
 }
+
+# Build the XuanTie E902 fan firmware and install it in the image. The
+# firmware drives the 5 V fan on PL9; the mainline 7.3 kernel has no
+# driver for the A733 PWM controller yet.
+function post_family_tweaks_bsp__cubie_a7a_e902_fan() {
+	[[ "${BRANCH}" == "edge" ]] || return 0
+	local tool_dir="${SRC}/cache/riscv-none-elf-gcc-15.2.0-1"
+	local tool_bin="${tool_dir}/bin/riscv-none-elf-"
+	local tool_archive="${SRC}/cache/xpack-riscv-none-elf-gcc-15.2.0-1-linux-x64.tar.gz"
+	local tool_url="https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v15.2.0-1/xpack-riscv-none-elf-gcc-15.2.0-1-linux-x64.tar.gz"
+	local fw_dir="${SRC}/packages/bsp/radxa-cubie-a7a-e902-fan"
+
+	if [[ ! -x "${tool_dir}/bin/riscv-none-elf-gcc" ]]; then
+		display_alert "Cubie A7A" "Downloading the RISC-V toolchain for the E902 fan firmware" "info"
+		if ! curl -fsSL -o "${tool_archive}" "${tool_url}"; then
+			display_alert "Cubie A7A" "Toolchain download failed; skipping E902 fan firmware" "wrn"
+			return 0
+		fi
+		tar xzf "${tool_archive}" -C "${SRC}/cache"
+	fi
+
+	if [[ ! -x "${tool_dir}/bin/riscv-none-elf-gcc" ]]; then
+		display_alert "Cubie A7A" "RISC-V toolchain missing; skipping E902 fan firmware" "wrn"
+		return 0
+	fi
+
+	display_alert "Cubie A7A" "Building the E902 fan firmware" "info"
+	run_host_command_logged make -C "${fw_dir}" clean
+	run_host_command_logged make -C "${fw_dir}" CORE=e902 TARGET=e902-fan CROSS_COMPILE="${tool_bin}"
+
+	install -Dm644 "${fw_dir}/e902-fan.elf" "${destination}/lib/firmware/e902-firmware.elf"
+	install -Dm644 "${fw_dir}/e902-fan.service" "${destination}/lib/systemd/system/e902-fan.service"
+	install -Dm755 "${fw_dir}/e902-fan-start.sh" "${destination}/usr/local/bin/e902-fan-start.sh"
+}
+
+function post_family_tweaks__cubie_a7a_e902_fan() {
+	[[ "${BRANCH}" == "edge" ]] || return 0
+	[[ -f "${SDCARD}/lib/systemd/system/e902-fan.service" ]] || return 0
+	chroot_sdcard systemctl enable e902-fan.service
+}
