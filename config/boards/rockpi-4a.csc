@@ -12,3 +12,4 @@ BOOT_LOGO="desktop"
 BOOT_FDT_FILE="rockchip/rk3399-rock-pi-4a.dtb"
 BOOT_SUPPORT_SPI=yes
 source "${SRC}/config/sources/vendors/radxa/rk3399-uboot.conf.sh"
+BOOTPATCHDIR+=" storage-64bit-lba"
