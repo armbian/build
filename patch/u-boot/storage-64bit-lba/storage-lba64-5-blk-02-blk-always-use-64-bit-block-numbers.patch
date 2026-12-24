@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Igor Velkov <iav@iav.lv>
+Date: Thu, 24 Dec 2026 01:59:29 +0000
+Subject: [PATCH] blk: always use 64-bit block numbers
+
+Without CONFIG_SYS_64BIT_LBA a 32-bit board cannot address a disk above
+2 TiB, and nothing tells the user: the block number just wraps. 101
+boards enable the option, the other 32-bit ones silently use wrong blocks.
+
+Make lbaint_t 64-bit everywhere and drop the option.
+
+Signed-off-by: Igor Velkov <iav@iav.lv>
+---
+ disk/part.c           |  8 --------
+ disk/part_efi.c       |  6 ------
+ drivers/block/Kconfig |  9 ---------
+ drivers/block/ide.c   | 10 ----------
+ fs/ext4/ext4fs.c      |  4 +---
+ include/api_public.h  | 18 +-----------------
+ include/blk.h         |  5 -----
+ 7 files changed, 2 insertions(+), 58 deletions(-)
+
+diff --git a/disk/part.c b/disk/part.c
+index 4923dc44593..d9d892d4421 100644
+--- a/disk/part.c
++++ b/disk/part.c
+@@ -263,19 +263,11 @@ void dev_print(struct blk_desc *desc)
+ 		if (desc->lba48)
+ 			printf ("            Supports 48-bit addressing\n");
+ #endif
+-#if defined(CONFIG_SYS_64BIT_LBA)
+ 		printf ("            Capacity: %lu.%lu MB = %lu.%lu GB (%llu x %lu)\n",
+ 			mb_quot, mb_rem,
+ 			gb_quot, gb_rem,
+ 			lba,
+ 			desc->blksz);
+-#else
+-		printf ("            Capacity: %lu.%lu MB = %lu.%lu GB (%lu x %lu)\n",
+-			mb_quot, mb_rem,
+-			gb_quot, gb_rem,
+-			(ulong)lba,
+-			desc->blksz);
+-#endif
+ 	} else {
+ 		puts ("            Capacity: not available\n");
+ 	}
+diff --git a/disk/part_efi.c b/disk/part_efi.c
+index 9f0e0d2bf51..0ab8d007339 100644
+--- a/disk/part_efi.c
++++ b/disk/part_efi.c
+@@ -4,12 +4,6 @@
+  * Richard Retanubun <RichardRetanubun@RuggedCom.com>
+  */
+ 
+-/*
+- * NOTE:
+- *   when CONFIG_SYS_64BIT_LBA is not defined, lbaint_t is 32 bits; this
+- *   limits the maximum size of addressable storage to < 2 tebibytes
+- */
+-
+ #define LOG_CATEGORY LOGC_FS
+ 
+ #include <blk.h>
+diff --git a/drivers/block/Kconfig b/drivers/block/Kconfig
+index adf338ab00c..c782aa778ff 100644
+--- a/drivers/block/Kconfig
++++ b/drivers/block/Kconfig
+@@ -254,15 +254,6 @@ config LBA48
+ 	bool "Enable LBA support for disks larger than 137GB"
+ 	help
+ 	  Set this to enable support for disks larger than 137GB.
+-	  Also look at CONFIG_SYS_64BIT_LBA.  Without both of these, LBA48
+-	  support uses 32bit variables and will 'only' support disks up to
+-	  2.1TB.
+-
+-config SYS_64BIT_LBA
+-	bool "Enable 64bit number of blocks on a block device"
+-	help
+-	  Make the block subsystem use 64bit sector addresses, rather than the
+-	  default of 32bit.
+ 
+ config RKMTD
+ 	bool "Rockchip rkmtd virtual block device"
+diff --git a/drivers/block/ide.c b/drivers/block/ide.c
+index cab5e1bc92b..fdb61c06f6a 100644
+--- a/drivers/block/ide.c
++++ b/drivers/block/ide.c
+@@ -801,13 +801,8 @@ static ulong ide_read(struct udevice *dev, lbaint_t blknr, lbaint_t blkcnt,
+ 			/* write high bits */
+ 			ide_outb(device, ATA_SECT_CNT, 0);
+ 			ide_outb(device, ATA_LBA_LOW, (blknr >> 24) & 0xff);
+-#ifdef CONFIG_SYS_64BIT_LBA
+ 			ide_outb(device, ATA_LBA_MID, (blknr >> 32) & 0xff);
+ 			ide_outb(device, ATA_LBA_HIGH, (blknr >> 40) & 0xff);
+-#else
+-			ide_outb(device, ATA_LBA_MID, 0);
+-			ide_outb(device, ATA_LBA_HIGH, 0);
+-#endif
+ 		}
+ 		ide_outb(device, ATA_SECT_CNT, 1);
+ 		ide_outb(device, ATA_LBA_LOW, (blknr >> 0) & 0xff);
+@@ -883,13 +878,8 @@ static ulong ide_write(struct udevice *dev, lbaint_t blknr, lbaint_t blkcnt,
+ 			/* write high bits */
+ 			ide_outb(device, ATA_SECT_CNT, 0);
+ 			ide_outb(device, ATA_LBA_LOW, (blknr >> 24) & 0xff);
+-#ifdef CONFIG_SYS_64BIT_LBA
+ 			ide_outb(device, ATA_LBA_MID, (blknr >> 32) & 0xff);
+ 			ide_outb(device, ATA_LBA_HIGH, (blknr >> 40) & 0xff);
+-#else
+-			ide_outb(device, ATA_LBA_MID, 0);
+-			ide_outb(device, ATA_LBA_HIGH, 0);
+-#endif
+ 		}
+ 		ide_outb(device, ATA_SECT_CNT, 1);
+ 		ide_outb(device, ATA_LBA_LOW, (blknr >> 0) & 0xff);
+diff --git a/fs/ext4/ext4fs.c b/fs/ext4/ext4fs.c
+index 3c79a889bc2..0756e8cce4f 100644
+--- a/fs/ext4/ext4fs.c
++++ b/fs/ext4/ext4fs.c
+@@ -113,9 +113,7 @@ int ext4fs_read_file(struct ext2fs_node *node, loff_t pos,
+ 			return -1;
+ 		}
+ 
+-		/* Block number could becomes very large when CONFIG_SYS_64BIT_LBA is enabled
+-		 * and wrap around at max long int
+-		 */
++		/* Widen first, the shifted number may not fit in a long */
+ 		blknr = (lbaint_t)blknr_and_status << log2_fs_blocksize;
+ 
+ 		/* Last block.  */
+diff --git a/include/api_public.h b/include/api_public.h
+index e89572c00a4..5ea61adfd7c 100644
+--- a/include/api_public.h
++++ b/include/api_public.h
+@@ -72,23 +72,7 @@ struct sys_info {
+ 	int			mr_no;	/* number of memory regions */
+ };
+ 
+-/*
+- * FIXME: Previously this code was:
+- *
+- *   #undef CONFIG_SYS_64BIT_LBA
+- *   #ifdef CONFIG_SYS_64BIT_LBA
+- *   typedef u_int64_t lbasize_t;
+- *   #else
+- *   typedef unsigned long lbasize_t;
+- *   #endif
+- *
+- * But we cannot just undefine CONFIG_SYS_64BIT_LBA, because then in
+- * api/api_storage.c the type signature of lbaint_t will be different if
+- * CONFIG_SYS_64BIT_LBA is enabled for the board, which can result in various
+- * bugs.
+- * So simply define lbasize_t as an unsigned long, since this was what was done
+- * anyway for at least 13 years, but don't undefine CONFIG_SYS_64BIT_LBA.
+- */
++/* Part of the ABI for external applications, so not the 64-bit lbaint_t */
+ typedef unsigned long lbasize_t;
+ 
+ typedef unsigned long lbastart_t;
+diff --git a/include/blk.h b/include/blk.h
+index 8d1b70cabd3..457cb36499b 100644
+--- a/include/blk.h
++++ b/include/blk.h
+@@ -11,13 +11,8 @@
+ #include <dm/uclass-id.h>
+ #include <efi.h>
+ 
+-#ifdef CONFIG_SYS_64BIT_LBA
+ typedef uint64_t lbaint_t;
+ #define LBAFlength "ll"
+-#else
+-typedef ulong lbaint_t;
+-#define LBAFlength "l"
+-#endif
+ #define LBAF "%" LBAFlength "x"
+ #define LBAFU "%" LBAFlength "u"
+ 
