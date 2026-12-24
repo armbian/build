@@ -27,10 +27,8 @@ AIC8800_TYPE="usb"
 # Pin the release so builds do not depend on the unauthenticated GitHub API.
 AIC8800_VERSION="5.0+git20260123.5f7be68d-11"
 enable_extension "radxa-aic8800"
-# Edge only: the Teflon delegate needs etnaviv bound to the A733 NPU.
-if [[ "${BRANCH:-}" == "edge" ]]; then
-	enable_extension "npu-teflon"
-fi
+# The Teflon delegate is gated to edge inside the extension hook.
+enable_extension "npu-teflon"
 
 # Set A7A_AC101=yes to apply the AC101-codec overlay by default (AC101
 # board revisions). AC101B units must leave it unset. The overlay is only
@@ -198,6 +196,10 @@ function post_family_config__cubie_a7a_uboot_offsets() {
 		local backup="${SCRIPT_DIR}/u-boot-backup_cubie-a7a.bin"
 		local backup_info="${backup}.info"
 		local backup_tmp backup_info_tmp device_id
+		if [[ -e "${backup}.restore-failed" ]]; then
+			echo "write_uboot_platform: refusing to overwrite backup from a failed restore at ${backup}; move it aside and remove ${backup}.restore-failed" >&2
+			return 1
+		fi
 		backup_tmp="$(mktemp "${backup}.XXXXXX")" ||
 			{ echo "write_uboot_platform: cannot create a backup file in ${SCRIPT_DIR}" >&2; return 1; }
 		backup_info_tmp="${backup_tmp}.info"
@@ -223,6 +225,22 @@ function post_family_config__cubie_a7a_uboot_offsets() {
 			sync "${DEVICE}" || true
 			echo "write_uboot_platform: previous U-Boot region restored" >&2
 		else
+			local failed_backup failed_info
+			failed_backup="$(mktemp "${backup}.failed.XXXXXX" 2>/dev/null)" || failed_backup=""
+			failed_info="$(mktemp "${backup_info}.failed.XXXXXX" 2>/dev/null)" || failed_info=""
+			if [[ -n "${failed_backup}" && -n "${failed_info}" ]] &&
+				mv -f "${backup}" "${failed_backup}"; then
+				backup="${failed_backup}"
+				if ! mv -f "${backup_info}" "${failed_info}"; then
+					rm -f "${failed_info}"
+				fi
+			else
+				[[ -n "${failed_backup}" ]] && rm -f "${failed_backup}"
+				[[ -n "${failed_info}" ]] && rm -f "${failed_info}"
+				if ! touch "${backup}.restore-failed"; then
+					echo "write_uboot_platform: cannot preserve ${backup} from a retry" >&2
+				fi
+			fi
 			echo "write_uboot_platform: restore failed; backup kept at ${backup}" >&2
 		fi
 		return 1
@@ -301,14 +319,6 @@ function pre_package_uboot_image__cubie_a7a_uboot_postinst() {
 
 function cubie_a7a_uboot_postinst() {
 	[[ "${uboot_write_status:-0}" == 0 ]] || exit "${uboot_write_status}"
-}
-
-# Keep the vendor extlinux root device in sync when armbian-config moves the image.
-function post_family_tweaks__cubie_a7a_extlinux_root_uuid() {
-	[[ "${BRANCH}" == "vendor" ]] || return 0
-	if [[ -f "${SDCARD}/usr/lib/armbian-config/config.functions.sh" ]]; then
-		sed -i '/install_rewrite_bootenv "\$env_file" "\$root_uuid" "\$fs"/a \\t\t\t\tlocal extlinux="$mp/boot/extlinux/extlinux.conf"\n\t\t\t\t[[ -f "$extlinux" ]] && sed -i -E "s|root=[^[:space:]]+|root=${root_uuid}|g" "$extlinux"' "${SDCARD}/usr/lib/armbian-config/config.functions.sh"
-	fi
 }
 
 # The HYM8563 NACKs for the first seconds after power-on, so the initial probe
