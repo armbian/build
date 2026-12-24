@@ -19,6 +19,8 @@
 # "util_is_power_of_two_nonzero(alignment)" (committed locally as
 # "etnaviv/ml: use ALIGN_NPOT for the 9-byte weight padding").
 function pre_customize_image__500_npu_teflon() {
+	# The Teflon delegate needs etnaviv bound to the A733 NPU (edge only).
+	[[ "${BRANCH}" == "edge" ]] || return 0
 	display_alert "NPU Teflon" "building the Mesa Teflon delegate for the A733 NPU" "info"
 
 	# Defaults live inside the hook: the extension manager re-sources only the
