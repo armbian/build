@@ -1,0 +1,313 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Midgy BALON <midgy971@gmail.com>
+Date: Thu, 17 Dec 2026 01:17:31 +0100
+Subject: accel: rocket: Keep the IOMMU domain attached across jobs
+
+Re-attaching the IOMMU domain on every job toggles the rk_iommu
+stall/reset handshake on an idle NPU MMU, which is slow and noisy, so
+attach the job's domain only when it differs from the one already
+attached, and keep it attached across jobs.
+
+Caching the raw struct iommu_domain pointer is not safe, though: the
+domain is freed by rocket_vm_destroy() when the last reference on the
+VM goes away (typically when the client closes its DRM fd), which can
+happen while the core still has the domain attached, leaving a
+dangling pointer in the core and in the rk_iommu (use-after-free on
+the next attach/detach, plus the WARN_ON in rk_iommu_domain_free()).
+
+So cache the struct rocket_vm pointer instead and hold a kref
+reference on it for as long as its domain is attached: take the
+reference after a successful iommu_attach_group() and drop it right
+after every detach via rocket_core_detach_vm() (domain switch, job
+timeout reset, and core teardown), clearing the cached pointer at
+the same time so a failed re-attach cannot leave a stale entry.
+
+All accesses to core->attached_vm (job run, reset, core fini,
+postclose) are serialized with a new per-core vm_lock, so concurrent
+fd close and job submission cannot double-put the VM.
+rocket_postclose() detaches the closing fd's VM from any core still
+holding it -- unless a job is in flight on that core, in which case
+the detach is deferred (the next job or reset switches VMs anyway), so
+we never detach mid-DMA.
+
+Tear down in the opposite order in rocket_core_fini(): stop the
+scheduler first, then take a runtime PM reference (which also resumes
+the IOMMU through the device link), synchronize the IRQ and quiesce the
+AXI master with a core reset under the reset lock, then detach under the
+VM lock, and put the PM reference synchronously so the clocks are
+really off before pm_runtime_disable().  (No disable_irq(): the IRQ
+line is shared between cores, and disabling it here would unbalance
+the disable count for the next user.)
+
+Signed-off-by: Midgy BALON <midgy971@gmail.com>
+Tested-by: Weihong Guan <weihong.guan@gmail.com> # RK3588
+[backport to 7.3 + rk3576-npu-v18 + rk3588-npu-dvfs-v2: the completion tail is in rocket_job_next_locked() here, so the detach is removed there. The postclose loop covers max_cores and skips free slots. Fixed: the continue in the nested scoped_guard left only that guard, so a core with a job in flight was detached anyway; a flag decides now]
+---
+ drivers/accel/rocket/rocket_core.c | 41 ++++++++++++++++++++++++++++++++++++++++-
+ drivers/accel/rocket/rocket_core.h | 12 ++++++++++++
+ drivers/accel/rocket/rocket_drv.c  | 28 ++++++++++++++++++++++++++++
+ drivers/accel/rocket/rocket_drv.h  |  6 ++++++
+ drivers/accel/rocket/rocket_job.c  | 43 ++++++++++++++++++++++++++++++++++---------
+ 5 files changed, 120 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/accel/rocket/rocket_core.c b/drivers/accel/rocket/rocket_core.c
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_core.c
++++ b/drivers/accel/rocket/rocket_core.c
+@@ -6,6 +6,7 @@
+ #include <linux/dev_printk.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/err.h>
++#include <linux/interrupt.h>
+ #include <linux/iommu.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+@@ -13,6 +14,7 @@
+ 
+ #include "rocket_core.h"
+ #include "rocket_device.h"
++#include "rocket_drv.h"
+ #include "rocket_job.h"
+ 
+ int rocket_core_init(struct rocket_core *core)
+@@ -108,13 +110,50 @@ int rocket_core_init(struct rocket_core *core)
+ 	return 0;
+ }
+ 
++/* Caller must hold core->vm_lock. */
++void rocket_core_detach_vm(struct rocket_core *core)
++{
++	if (!core->attached_vm)
++		return;
++
++	iommu_detach_group(NULL, core->iommu_group);
++	rocket_vm_put(core->attached_vm);
++	core->attached_vm = NULL;
++}
++
+ void rocket_core_fini(struct rocket_core *core)
+ {
++	/*
++	 * Stop the scheduler before tearing down the IOMMU so an in-flight
++	 * job can no longer touch the (about to be detached) domain.
++	 */
++	rocket_job_fini(core);
++
++	/*
++	 * Quiesce the core under the reset lock so no BO map/unmap can race
++	 * the reset, then detach under the VM lock.  Take a runtime PM
++	 * reference first (which also resumes the IOMMU through the device
++	 * link), synchronize the IRQ, and put the reference synchronously so
++	 * the clocks are really off before pm_runtime_disable().  The IRQ is
++	 * not disabled here: the line is shared between cores and that would
++	 * unbalance the disable count for the next user.
++	 */
++	if (pm_runtime_enabled(core->dev))
++		pm_runtime_resume_and_get(core->dev);
++	synchronize_irq(core->irq);
++	scoped_guard(mutex, &core->rdev->reset_lock) {
++		rocket_core_reset(core);
++	}
++	scoped_guard(mutex, &core->vm_lock) {
++		rocket_core_detach_vm(core);
++	}
++	if (pm_runtime_enabled(core->dev))
++		pm_runtime_put_sync(core->dev);
++
+ 	pm_runtime_dont_use_autosuspend(core->dev);
+ 	pm_runtime_disable(core->dev);
+ 	iommu_group_put(core->iommu_group);
+ 	core->iommu_group = NULL;
+-	rocket_job_fini(core);
+ }
+ 
+ void rocket_core_reset(struct rocket_core *core)
+diff --git a/drivers/accel/rocket/rocket_core.h b/drivers/accel/rocket/rocket_core.h
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_core.h
++++ b/drivers/accel/rocket/rocket_core.h
+@@ -13,6 +13,8 @@
+ 
+ #include "rocket_registers.h"
+ 
++struct rocket_vm;
++
+ /**
+  * struct rocket_soc_data - per-SoC configuration data
+  * @hw_version: enum drm_rocket_hw_version value reported to userspace.
+@@ -61,10 +63,19 @@ struct rocket_core {
+ 	struct reset_control *resets;
+ 
+ 	struct iommu_group *iommu_group;
++	/*
++	 * VM whose IOMMU domain is currently attached to this core.  A
++	 * reference on the VM is held for as long as its domain is attached,
++	 * so the domain cannot be freed under us when a client closes its fd.
++	 */
++	struct rocket_vm *attached_vm;
+ 
+ 	struct mutex job_lock;
+ 	struct rocket_job *in_flight_job;
+ 
++	/* Serializes accesses to @attached_vm. */
++	struct mutex vm_lock;
++
+ 	spinlock_t fence_lock;
+ 
+ 	struct {
+@@ -91,5 +102,6 @@ struct rocket_core {
+ int rocket_core_init(struct rocket_core *core);
+ void rocket_core_fini(struct rocket_core *core);
+ void rocket_core_reset(struct rocket_core *core);
++void rocket_core_detach_vm(struct rocket_core *core);
+ 
+ #endif
+diff --git a/drivers/accel/rocket/rocket_drv.c b/drivers/accel/rocket/rocket_drv.c
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_drv.c
++++ b/drivers/accel/rocket/rocket_drv.c
+@@ -144,8 +144,36 @@ static void
+ rocket_postclose(struct drm_device *dev, struct drm_file *file)
+ {
+ 	struct rocket_file_priv *rocket_priv = file->driver_priv;
++	struct rocket_device *rdev = to_rocket_device(dev);
++	unsigned int i;
+ 
+ 	rocket_job_close(rocket_priv);
++
++	/*
++	 * Detach the closing fd's VM from any core still holding it, so the
++	 * domain's page tables are not pinned until the next job on that
++	 * core.  Skip cores with an in-flight job: detaching mid-DMA would
++	 * fault the walker; the next job or reset switches VMs anyway.
++	 */
++	for (i = 0; i < rdev->max_cores; i++) {
++		struct rocket_core *core = &rdev->cores[i];
++
++		/* A free slot has no VM, and its locks are not set up. */
++		if (!core->dev)
++			continue;
++
++		scoped_guard(mutex, &core->vm_lock) {
++			bool busy;
++
++			if (core->attached_vm != rocket_priv->vm)
++				continue;
++			scoped_guard(mutex, &core->job_lock)
++				busy = core->in_flight_job;
++			if (!busy)
++				rocket_core_detach_vm(core);
++		}
++	}
++
+ 	rocket_vm_put(rocket_priv->vm);
+ 	kfree(rocket_priv);
+ 	module_put(THIS_MODULE);
+diff --git a/drivers/accel/rocket/rocket_drv.h b/drivers/accel/rocket/rocket_drv.h
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_drv.h
++++ b/drivers/accel/rocket/rocket_drv.h
+@@ -6,6 +6,7 @@
+ 
+ #include <drm/drm_mm.h>
+ #include <drm/gpu_scheduler.h>
++#include <linux/kref.h>
+ 
+ #include "rocket_device.h"
+ 
+@@ -31,4 +32,9 @@ struct rocket_file_priv {
+ struct rocket_vm *rocket_vm_get(struct rocket_file_priv *rocket_priv);
+ void rocket_vm_put(struct rocket_vm *vm);
+ 
++static inline void rocket_vm_hold(struct rocket_vm *vm)
++{
++	kref_get(&vm->kref);
++}
++
+ #endif
+diff --git a/drivers/accel/rocket/rocket_job.c b/drivers/accel/rocket/rocket_job.c
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_job.c
++++ b/drivers/accel/rocket/rocket_job.c
+@@ -11,6 +11,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/overflow.h>
+ #include <linux/iommu.h>
++#include <linux/kref.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ 
+@@ -359,9 +360,24 @@ static struct dma_fence *rocket_job_run(struct drm_sched_job *sched_job)
+ 	if (ret < 0)
+ 		goto err_put_fences;
+ 
+-	ret = iommu_attach_group(job->vm->domain, core->iommu_group);
+-	if (ret < 0)
+-		goto err_put_pm;
++	/*
++	 * Keep the domain attached across jobs; re-attach only on change,
++	 * to avoid the rk_iommu stall handshake on every job.  Hold a VM
++	 * reference while attached so fd close cannot free the domain
++	 * underneath us.
++	 */
++	scoped_guard(mutex, &core->vm_lock) {
++		if (core->attached_vm != job->vm) {
++			rocket_core_detach_vm(core);
++
++			ret = iommu_attach_group(job->vm->domain, core->iommu_group);
++			if (ret < 0)
++				goto err_put_pm;
++
++			rocket_vm_hold(job->vm);
++			core->attached_vm = job->vm;
++		}
++	}
+ 
+ 	scoped_guard(mutex, &core->job_lock) {
+ 		core->in_flight_job = job;
+@@ -391,7 +407,6 @@ static void rocket_job_next_locked(struct rocket_core *core)
+ 		return;
+ 	}
+ 
+-	iommu_detach_group(NULL, core->iommu_group);
+ 	dma_fence_signal(core->in_flight_job->done_fence);
+ 	pm_runtime_put_autosuspend(core->dev);
+ 	core->in_flight_job = NULL;
+@@ -456,12 +471,21 @@ rocket_reset(struct rocket_core *core, struct drm_sched_job *bad)
+ 	 * also wipes the page-table base, so the domain is detached below to
+ 	 * force re-attach.
+ 	 */
+-	pm_active = pm_runtime_get_if_active(core->dev) > 0;
+-	rocket_core_reset(core);
+-	if (pm_active)
+-		pm_runtime_put_autosuspend(core->dev);
++	scoped_guard(mutex, &core->rdev->reset_lock) {
++		pm_active = pm_runtime_get_if_active(core->dev) > 0;
++		rocket_core_reset(core);
++		if (pm_active)
++			pm_runtime_put_autosuspend(core->dev);
+ 
+-	iommu_detach_group(NULL, core->iommu_group);
++		/*
++		 * The reset wipes the IOMMU page-table base, so drop the
++		 * attached domain to force the next job to re-attach and
++		 * reprogram it.
++		 */
++		scoped_guard(mutex, &core->vm_lock) {
++			rocket_core_detach_vm(core);
++		}
++	}
+ 
+ 	if (put_job_ref)
+ 		pm_runtime_put_autosuspend(core->dev);
+@@ -542,6 +566,7 @@ int rocket_job_init(struct rocket_core *core)
+ 	INIT_WORK(&core->reset.work, rocket_reset_work);
+ 	spin_lock_init(&core->fence_lock);
+ 	mutex_init(&core->job_lock);
++	mutex_init(&core->vm_lock);
+ 
+ 	core->irq = platform_get_irq(to_platform_device(core->dev), 0);
+ 	if (core->irq < 0)
+-- 
+Armbian
+

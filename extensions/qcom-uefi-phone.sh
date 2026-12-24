@@ -6,15 +6,16 @@ enable_extension "grub-ufs"
 function extension_prepare_config__900_qcom_uefi_phone_uboot() {
 	declare -g BOOTCONFIG="qcom_defconfig"
 	declare -g BOOTSOURCE="${MAINLINE_UBOOT_SOURCE}"
-	declare -g BOOTBRANCH="${QCOM_UEFI_UBOOT_REF}"
+	declare -g BOOTBRANCH="tag:v2026.10"
 	declare -g BOOTDIR="u-boot-${BOARD}"
-	declare -g BOOTPATCHDIR="u-boot-${BOARD}"
+	declare -g BOOTPATCHDIR="u-boot-qcom-uefi-phone u-boot-${BOARD}"
 	declare -g UBOOT_TARGET_MAP="all;;u-boot-${BOARD}.img"
 	declare -g ATFSOURCE="none" # ABL already supplies the secure firmware.
 
 	# The U-Boot artifact hashes packaging hooks, but not their inputs or the embedded postinst.
 	local bsp="${SRC}/packages/bsp/${BOARD}" file hash_files hash_functions
 	local -a inputs=("${bsp}/${QCOM_UEFI_DEVICE}-install-uboot" "${bsp}/recovery/bundle-uboot.py")
+	inputs+=("${SRC}/packages/bsp/qcom-uefi-phone/write-boot-slot.sh")
 	for file in "${QCOM_UEFI_UBOOT_HASH_FILES[@]}"; do
 		inputs+=("${bsp}/${file}")
 	done
@@ -35,6 +36,7 @@ function pre_package_uboot_image__qcom_uefi_phone() {
 	local bsp="${SRC}/packages/bsp/${BOARD}"
 	install -Dm755 "${bsp}/${QCOM_UEFI_DEVICE}-install-uboot" "${destination}/usr/sbin/${QCOM_UEFI_DEVICE}-install-uboot"
 	install -Dm755 "${bsp}/recovery/bundle-uboot.py" "${destination}/usr/lib/u-boot/${QCOM_UEFI_DEVICE}-bundle-uboot.py"
+	install -Dm644 "${SRC}/packages/bsp/qcom-uefi-phone/write-boot-slot.sh" "${destination}/usr/lib/u-boot/qcom-write-boot-slot.sh"
 	uboot_package_depends=python3
 	postinst_functions+=(qcom_uefi_phone_uboot_postinst)
 }
@@ -45,16 +47,35 @@ function qcom_uefi_phone_uboot_postinst() {
 	fi
 }
 
+# The image build normally disables the Armbian repository that supplies unudhcpd.
+function qcom_uefi_phone_install_packages() {
+	local armbian_sources="${SDCARD}/etc/apt/sources.list.d/armbian.sources"
+	local restore_repo=no result=0
+	if [[ -f "${armbian_sources}.disabled" ]]; then
+		mv -- "${armbian_sources}.disabled" "${armbian_sources}" || return
+		restore_repo=yes
+	fi
+
+	# Restore the original source state even if all retries fail.
+	{
+		do_with_retries 3 chroot_sdcard_apt_get_update &&
+			do_with_retries 3 chroot_sdcard_apt_get_install "$@"
+	} || result=$?
+	[[ "${restore_repo}" == yes ]] || return "${result}"
+	mv -- "${armbian_sources}" "${armbian_sources}.disabled" || return
+	[[ "${result}" -eq 0 ]] || return "${result}"
+	do_with_retries 3 chroot_sdcard_apt_get_update
+}
+
 function post_family_tweaks_bsp__qcom_uefi_phone_usb_gadget() {
-	local mode="${QCOM_UEFI_GADGET_SCRIPT_MODE:-0755}"
 	local gadget_src="${SRC}/packages/bsp/usb-gadget-network"
-	install -D -m "${mode}" "${gadget_src}/setup-usbgadget-network.sh" "${destination}/usr/local/bin/setup-usbgadget-network.sh"
-	install -D -m "${mode}" "${gadget_src}/remove-usbgadget-network.sh" "${destination}/usr/local/bin/remove-usbgadget-network.sh"
+	install -Dm755 "${gadget_src}/setup-usbgadget-network.sh" "${destination}/usr/local/bin/setup-usbgadget-network.sh"
+	install -Dm755 "${gadget_src}/remove-usbgadget-network.sh" "${destination}/usr/local/bin/remove-usbgadget-network.sh"
 	install -Dm644 "${gadget_src}/usbgadget-rndis.service" "${destination}/usr/lib/systemd/system/usbgadget-rndis.service"
-	install -D -m "${mode}" "${gadget_src}/usb-gadget-initramfs-hook" "${destination}/etc/initramfs-tools/hooks/usb-gadget"
-	install -D -m "${mode}" "${gadget_src}/usb-gadget-initramfs-premount" "${destination}/etc/initramfs-tools/scripts/init-premount/usb-gadget"
-	install -D -m "${mode}" "${gadget_src}/dropbear" "${destination}/etc/initramfs-tools/scripts/init-premount/dropbear"
-	install -D -m "${mode}" "${gadget_src}/kill-dropbear" "${destination}/etc/initramfs-tools/scripts/init-bottom/kill-dropbear"
+	install -Dm755 "${gadget_src}/usb-gadget-initramfs-hook" "${destination}/etc/initramfs-tools/hooks/usb-gadget"
+	install -Dm755 "${gadget_src}/usb-gadget-initramfs-premount" "${destination}/etc/initramfs-tools/scripts/init-premount/usb-gadget"
+	install -Dm755 "${gadget_src}/dropbear" "${destination}/etc/initramfs-tools/scripts/init-premount/dropbear"
+	install -Dm755 "${gadget_src}/kill-dropbear" "${destination}/etc/initramfs-tools/scripts/init-bottom/kill-dropbear"
 }
 
 function post_family_tweaks_bsp__900_qcom_uefi_phone_grub_slot() {

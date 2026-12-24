@@ -53,6 +53,9 @@ function custom_kernel_config__rockchip64_board_drivers() {
 	# ROCK 5 ITX gives its USB hub a reset GPIO and a supply, Orange Pi 5 Pro
 	# gives its USB-A connector a VBUS supply. Only onboard_usb_dev drives them.
 	opts_y+=(CONFIG_USB_ONBOARD_DEV)
+	# The 3.1 inch DSI screen of TaishanPi 1M sets its backlight through a GP7101.
+	# Kernels without the driver patch (6.18) drop the option.
+	opts_y+=(CONFIG_BACKLIGHT_GP7101)
 }
 
 # rockchip64 (used mainly for RK3399) legacy kernel 4.4 is dead code

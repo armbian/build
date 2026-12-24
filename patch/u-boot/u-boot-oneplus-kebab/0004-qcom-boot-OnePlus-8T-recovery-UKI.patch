@@ -28,32 +28,19 @@ diff --git a/arch/arm/mach-snapdragon/Makefile b/arch/arm/mach-snapdragon/Makefi
  # (C) Copyright 2015 Mateusz Kulikowski <mateusz.kulikowski@gmail.com>
  
  obj-y += board.o
-+obj-$(CONFIG_CMD_KEBAB_RECOVERY) += kebab_recovery.o
- obj-$(CONFIG_GENERATE_SMBIOS_TABLE) += kebab_smbios.o
++obj-$(CONFIG_CMD_KEBAB_RECOVERY) += abl_recovery.o kebab_recovery.o
  obj-$(CONFIG_EFI_HAVE_CAPSULE_SUPPORT) += capsule_update.o
  obj-$(CONFIG_OF_LIVE) += of_fixup.o
-diff --git a/arch/arm/mach-snapdragon/qcom-priv.h b/arch/arm/mach-snapdragon/qcom-priv.h
---- a/arch/arm/mach-snapdragon/qcom-priv.h
-+++ b/arch/arm/mach-snapdragon/qcom-priv.h
-@@ -17,6 +17,9 @@
- 
- extern enum qcom_boot_source qcom_boot_source;
- void qcom_kebab_save_slot(const void *abl_fdt);
-+char qcom_kebab_get_slot(void);
-+void qcom_kebab_find_recovery_uki(const void *fdt);
-+void qcom_kebab_reserve_recovery_uki(void);
- 
- #if IS_ENABLED(CONFIG_EFI_HAVE_CAPSULE_SUPPORT)
- void qcom_configure_capsule_updates(void);
+ obj-y += abl_slot.o
 diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
 --- a/arch/arm/mach-snapdragon/board.c
 +++ b/arch/arm/mach-snapdragon/board.c
 @@ -270,6 +270,8 @@
  		}
  		if (IS_ENABLED(CONFIG_GENERATE_SMBIOS_TABLE) && external_valid)
- 			qcom_kebab_save_slot(external_fdt);
+ 			qcom_save_slot(external_fdt, QCOM_SLOT_REQUIRE_MATCH);
 +		if (IS_ENABLED(CONFIG_CMD_KEBAB_RECOVERY) && external_valid)
-+			qcom_kebab_find_recovery_uki(external_fdt);
++			qcom_find_recovery_uki(external_fdt, NULL);
  	}
  
  	qcom_psci_fixup(*fdtp);
@@ -63,25 +50,50 @@ diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
  	struct fdt_header *fdt_blob = (struct fdt_header *)gd->fdt_blob;
 +
 +	if (IS_ENABLED(CONFIG_CMD_KEBAB_RECOVERY))
-+		qcom_kebab_reserve_recovery_uki();
++		qcom_reserve_recovery_uki("kebab_recovery_uki", "kebab_recovery_uki_size");
  
  	/* We need to be fairly conservative here as we support boards with just 1G of TOTAL RAM */
  	status |= !lmb_alloc(SZ_128M, &addr) ?
-diff --git a/arch/arm/mach-snapdragon/kebab_smbios.c b/arch/arm/mach-snapdragon/kebab_smbios.c
---- a/arch/arm/mach-snapdragon/kebab_smbios.c
-+++ b/arch/arm/mach-snapdragon/kebab_smbios.c
-@@ -58,6 +58,11 @@
- 	boot_slot = detected;
- }
- 
-+char qcom_kebab_get_slot(void)
+diff --git a/arch/arm/mach-snapdragon/kebab_recovery.c b/arch/arm/mach-snapdragon/kebab_recovery.c
+new file mode 100644
+--- /dev/null
++++ b/arch/arm/mach-snapdragon/kebab_recovery.c
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: GPL-2.0+
++
++#include <command.h>
++#include <efi_loader.h>
++#include <env.h>
++#include <mapmem.h>
++#include <stdio.h>
++
++#include "qcom-priv.h"
++
++bool qcom_is_recovery_uki(void *image, u32 size)
 +{
-+	return boot_slot;
++	return efi_check_pe(image, size, NULL) == EFI_SUCCESS;
 +}
 +
- #define SLOT_PROTOCOL "U-Boot Android A/B v1"
- 
- /* GRUB reads the protocol and slot strings at offsets 4 and 5. */
++static int do_kebab_recovery(struct cmd_tbl *cmdtp, int flag, int argc,
++			     char *const argv[])
++{
++	u32 size;
++	void *payload = qcom_load_recovery_ramdisk(2, &size);
++	int ret = CMD_RET_FAILURE;
++
++	if (!payload)
++		return CMD_RET_FAILURE;
++	if (qcom_is_recovery_uki(payload, size) &&
++	    !env_set_hex("kebab_slot_uki_size", size))
++		ret = CMD_RET_SUCCESS;
++	else
++		puts("Recovery: could not load a UKI from the boot slot\n");
++	unmap_sysmem(payload);
++	return ret;
++}
++
++U_BOOT_CMD(kebab_recovery, 1, 0, do_kebab_recovery,
++	   "load the booted slot's recovery UKI into fastboot_addr_r", "");
 diff --git a/board/qualcomm/oneplus-kebab.config b/board/qualcomm/oneplus-kebab.config
 --- a/board/qualcomm/oneplus-kebab.config
 +++ b/board/qualcomm/oneplus-kebab.config
@@ -116,184 +128,3 @@ diff --git a/board/qualcomm/oneplus-kebab.env b/board/qualcomm/oneplus-kebab.env
 +		bootefi ${fastboot_addr_r}:${kebab_slot_uki_size} ${fdtcontroladdr}; \
 +	fi
 +bootcmd=run boot_efi; run boot_recovery; echo Boot: no boot option succeeded
-diff --git a/arch/arm/mach-snapdragon/kebab_recovery.c b/arch/arm/mach-snapdragon/kebab_recovery.c
-new file mode 100644
---- /dev/null
-+++ b/arch/arm/mach-snapdragon/kebab_recovery.c
-@@ -0,0 +1,176 @@
-+// SPDX-License-Identifier: GPL-2.0+
-+
-+#include <android_image.h>
-+#include <asm/cache.h>
-+#include <blk.h>
-+#include <command.h>
-+#include <dm/device.h>
-+#include <efi_loader.h>
-+#include <env.h>
-+#include <fdtdec.h>
-+#include <linux/libfdt.h>
-+#include <linux/sizes.h>
-+#include <lmb.h>
-+#include <malloc.h>
-+#include <mapmem.h>
-+#include <part.h>
-+
-+#include "qcom-priv.h"
-+
-+#define KEBAB_BOOT_PAGE_SIZE SZ_4K
-+#define KEBAB_RECOVERY_LIMIT SZ_128M
-+#define KEBAB_READ_CHUNK SZ_1M
-+
-+static phys_addr_t recovery_start __section(".data") = 0;
-+static phys_addr_t recovery_end __section(".data") = 0;
-+
-+static phys_addr_t recovery_address(const void *fdt, int node, const char *name)
-+{
-+	const fdt32_t *cells;
-+	int len;
-+
-+	cells = fdt_getprop(fdt, node, name, &len);
-+	if (!cells || (len != sizeof(*cells) && len != 2 * sizeof(*cells)))
-+		return 0;
-+
-+	return fdtdec_get_number(cells, len / sizeof(*cells));
-+}
-+
-+void qcom_kebab_find_recovery_uki(const void *fdt)
-+{
-+	int chosen = fdt_path_offset(fdt, "/chosen");
-+
-+	if (chosen < 0)
-+		return;
-+
-+	recovery_start = recovery_address(fdt, chosen, "linux,initrd-start");
-+	recovery_end = recovery_address(fdt, chosen, "linux,initrd-end");
-+}
-+
-+void qcom_kebab_reserve_recovery_uki(void)
-+{
-+	phys_addr_t start = recovery_start;
-+	phys_size_t reserved, size;
-+	void *image;
-+	bool valid;
-+	int ret;
-+
-+	if (!start && !recovery_end)
-+		return;
-+
-+	if (!start || !IS_ALIGNED(start, SZ_4K) || recovery_end <= start ||
-+	    recovery_end > (phys_addr_t)-SZ_4K ||
-+	    recovery_end - start < SZ_4K || recovery_end - start > KEBAB_RECOVERY_LIMIT) {
-+		puts("Recovery: invalid ABL ramdisk bounds\n");
-+		return;
-+	}
-+
-+	size = recovery_end - start;
-+	reserved = ALIGN(size, SZ_4K);
-+	ret = lmb_alloc_mem(LMB_MEM_ALLOC_ADDR, 0, &start, reserved, LMB_NOOVERWRITE);
-+	if (ret) {
-+		printf("Recovery: cannot reserve ABL ramdisk (%d)\n", ret);
-+		return;
-+	}
-+
-+	image = map_sysmem(start, size);
-+	valid = efi_check_pe(image, size, NULL) == EFI_SUCCESS;
-+	unmap_sysmem(image);
-+	if (!valid)
-+		puts("Recovery: ABL ramdisk is not an EFI image\n");
-+	if (!valid || env_set_hex("kebab_recovery_uki_size", size) ||
-+	    env_set_hex("kebab_recovery_uki", start))
-+		lmb_free(start, reserved, LMB_NOOVERWRITE);
-+}
-+
-+static int do_kebab_recovery(struct cmd_tbl *cmdtp, int flag, int argc,
-+			     char *const argv[])
-+{
-+	struct disk_partition part, found;
-+	struct blk_desc *desc = NULL, *candidate;
-+	struct andr_boot_img_hdr_v0 *header;
-+	struct udevice *dev;
-+	char slot = qcom_kebab_get_slot();
-+	char name[8];
-+	ulong address = env_get_hex("fastboot_addr_r", 0);
-+	lbaint_t offset, blocks, chunk, done, count;
-+	u32 kernel_size, size;
-+	u8 *payload;
-+	int ret;
-+
-+	if (!slot || !address) {
-+		puts("Recovery: missing boot slot or load buffer\n");
-+		return CMD_RET_FAILURE;
-+	}
-+	snprintf(name, sizeof(name), "boot_%c", slot);
-+	for (ret = blk_first_device(UCLASS_SCSI, &dev); !ret;
-+	     ret = blk_next_device(&dev)) {
-+		candidate = dev_get_uclass_plat(dev);
-+		if (part_get_info_by_name(candidate, name, &part) < 0)
-+			continue;
-+		if (desc) {
-+			printf("Recovery: multiple partitions named %s\n", name);
-+			return CMD_RET_FAILURE;
-+		}
-+		desc = candidate;
-+		found = part;
-+	}
-+	if (!desc || desc->blksz < SZ_512 || desc->blksz > KEBAB_BOOT_PAGE_SIZE ||
-+	    KEBAB_BOOT_PAGE_SIZE % desc->blksz ||
-+	    found.size < KEBAB_BOOT_PAGE_SIZE / desc->blksz ||
-+	    found.start >= desc->lba || found.size > desc->lba - found.start) {
-+		printf("Recovery: unavailable or invalid partition %s\n", name);
-+		return CMD_RET_FAILURE;
-+	}
-+
-+	header = memalign(ARCH_DMA_MINALIGN, KEBAB_BOOT_PAGE_SIZE);
-+	if (!header)
-+		return CMD_RET_FAILURE;
-+
-+	ret = blk_dread(desc, found.start, KEBAB_BOOT_PAGE_SIZE / desc->blksz, header) ==
-+		KEBAB_BOOT_PAGE_SIZE / desc->blksz &&
-+		!memcmp(header->magic, ANDR_BOOT_MAGIC, ANDR_BOOT_MAGIC_SIZE) &&
-+		header->header_version == 2 && header->page_size == KEBAB_BOOT_PAGE_SIZE &&
-+		header->header_size == sizeof(*header) && !header->second_size &&
-+		!header->recovery_dtbo_size && header->dtb_size;
-+	kernel_size = ret ? header->kernel_size : 0;
-+	size = ret ? header->ramdisk_size : 0;
-+	free(header);
-+
-+	if (!kernel_size || size < SZ_4K || size > KEBAB_RECOVERY_LIMIT ||
-+	    size > CONFIG_FASTBOOT_BUF_SIZE) {
-+		printf("Recovery: invalid Android boot image in %s\n", name);
-+		return CMD_RET_FAILURE;
-+	}
-+
-+	offset = (KEBAB_BOOT_PAGE_SIZE + ALIGN((u64)kernel_size, KEBAB_BOOT_PAGE_SIZE)) /
-+		 desc->blksz;
-+	blocks = DIV_ROUND_UP(size, desc->blksz);
-+	if (offset >= found.size || blocks > found.size - offset) {
-+		printf("Recovery: ramdisk exceeds %s\n", name);
-+		return CMD_RET_FAILURE;
-+	}
-+
-+	payload = map_sysmem(address, blocks * desc->blksz);
-+	chunk = KEBAB_READ_CHUNK / desc->blksz;
-+	ret = CMD_RET_FAILURE;
-+	for (done = 0; done < blocks; done += count) {
-+		count = min(blocks - done, chunk);
-+		if (blk_dread(desc, found.start + offset + done, count,
-+			      payload + done * desc->blksz) != count) {
-+			printf("Recovery: failed to read the ramdisk in %s\n", name);
-+			goto out;
-+		}
-+	}
-+	if (efi_check_pe(payload, size, NULL) == EFI_SUCCESS &&
-+	    !env_set_hex("kebab_slot_uki_size", size))
-+		ret = CMD_RET_SUCCESS;
-+	else
-+		printf("Recovery: could not load a UKI from %s\n", name);
-+out:
-+	unmap_sysmem(payload);
-+	return ret;
-+}
-+
-+U_BOOT_CMD(kebab_recovery, 1, 0, do_kebab_recovery,
-+	   "load the booted slot's recovery UKI into fastboot_addr_r", "");

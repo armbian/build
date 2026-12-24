@@ -99,7 +99,8 @@ function post_customize_image__lckfb_taishanpi_3m_board_services() {
 	# app on the vendor kernel, where the MIPI camera works
 	if [[ "${BUILD_DESKTOP}" == "yes" && "${DESKTOP_ENVIRONMENT}" == "gnome" ]]; then
 		local apps=(gnome-calls callaudiod chatty)
-		[[ "${BRANCH}" == vendor* ]] && apps+=(gnome-snapshot)
+		# Bookworm has no gnome-snapshot
+		[[ "${BRANCH}" == vendor* && "${RELEASE}" != bookworm ]] && apps+=(gnome-snapshot)
 		chroot_sdcard_apt_get_install "${apps[@]}"
 	fi
 }
@@ -107,8 +108,9 @@ function post_customize_image__lckfb_taishanpi_3m_board_services() {
 # MIPI cameras on the vendor kernel: the Rockchip 3A server for picture
 # quality, and rk-pw-camera so desktop apps (GNOME Snapshot, browsers) can
 # use the ISP, whose multi-planar API PipeWire does not support. Both come
-# from the Armbian repository; skip quietly if a package is not there yet.
-function post_customize_image__lckfb_taishanpi_3m_camera() {
+# from the Armbian repository, so this runs once that repository is
+# enabled; skip quietly if a package is not there yet.
+function post_armbian_repo_customize_image__lckfb_taishanpi_3m_camera() {
 	[[ "${BRANCH}" == vendor* ]] || return 0
 	local pkgs=(camera-engine-rkaiq-rk3576)
 	[[ "${BUILD_DESKTOP}" == "yes" ]] && pkgs+=(rk-pw-camera)

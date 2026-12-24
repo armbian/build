@@ -18,9 +18,6 @@ PACKAGE_LIST_BOARD="i2c-tools"
 function post_family_config__tspi_use_radxa_vendor() {
 	display_alert "$BOARD" "Mainline U-Boot overrides for $BOARD - $BRANCH" "info"
 
-	# The NPU (rocket RK356x patches) is only in edge: enable its overlay there by default.
-	[[ "${BRANCH}" == edge ]] && declare -g DEFAULT_OVERLAYS="${DEFAULT_OVERLAYS:+${DEFAULT_OVERLAYS} }npu"
-
 	BOOTDELAY=1
 	BOOTSOURCE="https://github.com/u-boot/u-boot"
 	BOOTBRANCH="tag:v2025.04"
@@ -33,6 +30,19 @@ function post_family_config__tspi_use_radxa_vendor() {
 	function write_uboot_platform() {
 		dd "if=$1/u-boot-rockchip.bin" "of=$2" bs=32k seek=1 conv=notrunc status=none
 	}
+}
+
+# Enable the NPU overlay by default on each kernel that has it. The overlay
+# comes with the RK356x rocket patches, in the kernel patch directory.
+# 900: KERNELPATCHDIR gets its default value in an earlier late_family_config hook.
+function late_family_config__900_lckfb_taishanpi_1m_npu_overlay() {
+	local patch_dir
+	for patch_dir in ${KERNELPATCHDIR}; do
+		[[ -f "${SRC}/patch/kernel/${patch_dir}/overlay/${OVERLAY_PREFIX_BOARD}-npu.dtso" ]] || continue
+		display_alert "$BOARD" "Enabling the NPU overlay by default" "info"
+		declare -g DEFAULT_OVERLAYS="${DEFAULT_OVERLAYS:+${DEFAULT_OVERLAYS} }npu"
+		return 0
+	done
 }
 
 # Board support files (packages/bsp/lckfb-tspi-1m): screen autodetect,
