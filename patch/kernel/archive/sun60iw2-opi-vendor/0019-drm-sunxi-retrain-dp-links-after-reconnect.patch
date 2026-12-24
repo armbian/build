@@ -1,0 +1,145 @@
+From 59b15d9e15527b37f32ed18b2e344863237884b7 Mon Sep 17 00:00:00 2001
+From: Feng Zhang <feng@radxa.com>
+Date: Fri, 16 Oct 2026 19:09:39 +0800
+Subject: fix(drm): retrain DP links after reconnect
+
+DP unplug stops the hardware stream while its DRM CRTC can stay active.
+A same-mode commit after reconnect can then skip encoder enable and
+leave the sink untrained despite valid EDID and DRM ownership.
+
+Track stopped links and require a full active modeset from the connector
+check, before affected connectors and planes are added. Preserve retrain
+requests across failed enables and disconnects during hardware enable.
+Bypass software-only boot takeover when training is pending and complete
+that takeover after successful hardware recovery.
+
+Port to the Allwinner 1.5.0 BSP: clear the retrain flag at the start of
+sunxi_edp_encoder_atomic_enable(), and pick the bridge connector there
+the same way the encoder atomic_check does.
+
+Upstream: radxa/allwinner-bsp 59b15d9
+
+Signed-off-by: Feng Zhang <feng@radxa.com>
+---
+diff --git a/bsp/drivers/drm/sunxi_drm_edp.c b/bsp/drivers/drm/sunxi_drm_edp.c
+index 9c760a7..4dd23fe 100644
+--- a/bsp/drivers/drm/sunxi_drm_edp.c
++++ b/bsp/drivers/drm/sunxi_drm_edp.c
+@@ -166,6 +166,7 @@ struct sunxi_drm_edp {
+ 	/*end FIXME*/
+ 	bool use_debug_para;
+ 	bool is_enabled;
++	bool link_retrain_pending;
+ 
+ 	bool sw_enable;
+ 	bool boot_enabled;
+@@ -4050,6 +4051,31 @@ static void drm_edp_connector_state_reset(struct drm_connector *connector)
+ 	estate->color_depth = DISP_DATA_8BITS;
+ }
+ 
++static int sunxi_edp_connector_atomic_check(struct drm_connector *connector,
++					    struct drm_atomic_state *state)
++{
++	struct sunxi_drm_edp *drm_edp = drm_connector_to_sunxi_drm_edp(connector);
++	struct drm_connector_state *conn_state;
++	struct drm_crtc_state *crtc_state;
++
++	if (!READ_ONCE(drm_edp->link_retrain_pending))
++		return 0;
++
++	conn_state = drm_atomic_get_new_connector_state(state, connector);
++	if (!conn_state->crtc)
++		return 0;
++
++	crtc_state = drm_atomic_get_crtc_state(state, conn_state->crtc);
++	if (IS_ERR(crtc_state))
++		return PTR_ERR(crtc_state);
++
++	/* HPD can stop the hardware stream while the CRTC remains active. */
++	if (crtc_state->active)
++		crtc_state->connectors_changed = true;
++
++	return 0;
++}
++
+ static const struct drm_connector_funcs sunxi_edp_connector_funcs = {
+ 	.detect = drm_edp_connector_detect,
+ 	.fill_modes = drm_helper_probe_single_connector_modes,
+@@ -4065,6 +4091,7 @@ static const struct drm_connector_helper_funcs
+ 	sunxi_edp_connector_helper_funcs = {
+ 		.get_modes = sunxi_edp_connector_get_modes,
+ 		.mode_valid = sunxi_edp_connector_mode_valid,
++		.atomic_check = sunxi_edp_connector_atomic_check,
+ 	};
+ 
+ static bool sunxi_edp_fifo_check(void *data)
+@@ -4199,6 +4226,18 @@ static void sunxi_edp_encoder_atomic_enable(struct drm_encoder *encoder,
+ 	struct sunxi_crtc_state *scrtc_state = to_sunxi_crtc_state(crtc_state);
+ 	struct edp_tx_core *edp_core = &drm_edp->edp_core;
+ 	struct disp_output_config disp_cfg;
++	struct drm_connector *connector = &drm_edp->sdrm.connector;
++	struct sunxi_bridge_priv *priv;
++
++	if (drm_edp->sdrm.bridge) {
++		priv = (struct sunxi_bridge_priv *)drm_edp->sdrm.bridge->driver_private;
++		connector = &priv->connector;
++	}
++
++	/* A disconnect during hardware enable must remain pending. */
++	if (!drm_edp->sw_enable &&
++	    drm_edp->desc->connector_type == DRM_MODE_CONNECTOR_DisplayPort)
++		WRITE_ONCE(drm_edp->link_retrain_pending, false);
+ 
+ 	if (IS_ERR_OR_NULL(drm_edp->sdrm.bridge))
+ 		_sunxi_edp_connector_check(drm_edp);
+@@ -4252,6 +4291,12 @@ static void sunxi_edp_encoder_atomic_enable(struct drm_encoder *encoder,
+ 
+ 	DRM_DEBUG_DRIVER("%s finish, sw = %d\n", __FUNCTION__, drm_edp->sw_enable);
+ 
++	/* Hardware recovery also completes any pending bootloader handoff. */
++	if (!drm_edp->sw_enable &&
++	    drm_edp->desc->connector_type == DRM_MODE_CONNECTOR_DisplayPort &&
++	    sunxi_drm_check_if_need_sw_enable(connector))
++		sunxi_drm_signal_sw_enable_done(crtc);
++
+ 	/* ensure edp audio always enable after video, avoid display-audio async issue */
+ 	extcon_set_state_sync(drm_edp->extcon_edp, EXTCON_JACK_VIDEO_OUT, EDP_HPD_PLUGIN);
+ /* #if IS_ENABLED (CONFIG_DRM_FBDEV_EMULATION) */
+@@ -4264,6 +4309,8 @@ static void sunxi_edp_encoder_atomic_enable(struct drm_encoder *encoder,
+ FAIL:
+ 	DRM_DEBUG_DRIVER("%s fail!\n", __FUNCTION__);
+ 	drm_edp->is_enabled = false;
++	if (drm_edp->desc->connector_type == DRM_MODE_CONNECTOR_DisplayPort)
++		WRITE_ONCE(drm_edp->link_retrain_pending, true);
+ }
+ 
+ static int sunxi_edp_encoder_atomic_check(struct drm_encoder *encoder,
+@@ -4314,7 +4361,8 @@ static int sunxi_edp_encoder_atomic_check(struct drm_encoder *encoder,
+ 			connector = &priv->connector;
+ 		} else
+ 			connector = conn_state->connector;
+-		drm_edp->sw_enable = sunxi_drm_check_if_need_sw_enable(connector);
++		drm_edp->sw_enable = sunxi_drm_check_if_need_sw_enable(connector) &&
++				     !READ_ONCE(drm_edp->link_retrain_pending);
+ 		scrtc_state->sw_enable = drm_edp->sw_enable;
+ 	}
+ 
+@@ -4995,6 +5043,7 @@ static s32 drm_dp_output_plugout(struct sunxi_drm_edp *drm_edp)
+ 	struct edp_tx_core *edp_core;
+ 	struct edid *edid;
+ 	struct sunxi_edp_hw_desc *edp_hw = &drm_edp->edp_hw;
++	s32 ret;
+ 
+ 	edp_core = &drm_edp->edp_core;
+ 	edid = edp_core->edid;
+@@ -5009,7 +5058,9 @@ static s32 drm_dp_output_plugout(struct sunxi_drm_edp *drm_edp)
+ 
+ 	sink_cap_reset(drm_edp);
+ 
+-	return edp_hw_link_stop(edp_hw);
++	ret = edp_hw_link_stop(edp_hw);
++	WRITE_ONCE(drm_edp->link_retrain_pending, true);
++	return ret;
+ }
+ 
+ static s32 drm_dp_output_runtime_suspend(struct sunxi_drm_edp *drm_edp)
