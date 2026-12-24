@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jianfeng Liu <liujianfeng1994@gmail.com>
+Date: Thu, 24 Dec 2026 22:10:55 +0800
+Subject: [PATCH] arm: qcom: set Elish Wi-Fi and Bluetooth addresses from persist
+
+Use the Android addresses for both Elish panels. Leave each radio
+unchanged if its record is missing or invalid. Keep boot independent
+of the optional addresses.
+---
+diff --git a/arch/arm/mach-snapdragon/elish.c b/arch/arm/mach-snapdragon/elish.c
+index ba64d8ea856..f518e68c8e9 100644
+--- a/arch/arm/mach-snapdragon/elish.c
++++ b/arch/arm/mach-snapdragon/elish.c
+@@ -1,6 +1,14 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ 
++#include <blk.h>
++#include <dm/device.h>
++#include <ext4fs.h>
++#include <hexdump.h>
++#include <linux/kernel.h>
+ #include <linux/libfdt.h>
++#include <log.h>
++#include <net-common.h>
++#include <part.h>
+ 
+ #include "elish.h"
+ 
+@@ -62,6 +70,68 @@
+ 	}
+ }
+ 
++static bool elish_read_persist(struct blk_desc *desc, struct disk_partition *part,
++			       const char *path, void *buf, loff_t len)
++{
++	loff_t size, nread;
++	bool ok;
++
++	if (ext4fs_probe(desc, part))
++		return false;
++
++	ok = !ext4fs_open(path, &size) && size == len &&
++	     !ext4fs_read(buf, 0, len, &nread) && nread == len;
++	ext4fs_close();
++
++	return ok;
++}
++
++static void elish_fixup_radio_addresses(void *fdt)
++{
++	static const char key[] = "wlan0=";
++	char wlan[sizeof(key) - 1 + 2 * ETH_ALEN];
++	struct disk_partition part;
++	struct blk_desc *desc;
++	struct udevice *dev;
++	u8 addr[ETH_ALEN];
++	int i, node, ret;
++
++	/* The preboot SCSI scan exposes persist on UFS LUN 0. */
++	for (ret = blk_first_device(UCLASS_SCSI, &dev); !ret;
++	     ret = blk_next_device(&dev)) {
++		desc = dev_get_uclass_plat(dev);
++		if (!desc->lun && device_get_uclass_id(dev->parent->parent) == UCLASS_UFS)
++			break;
++	}
++	if (ret || part_get_info_by_name(desc, "persist", &part) < 0 ||
++	    !part.size || part.start >= desc->lba || part.size > desc->lba - part.start)
++		return;
++
++	node = fdt_node_offset_by_compatible(fdt, -1, "pci17cb,1101");
++	if (node >= 0 &&
++	    elish_read_persist(desc, &part, "/wlan/wlan_mac.bin", wlan, sizeof(wlan)) &&
++	    !memcmp(wlan, key, sizeof(key) - 1) &&
++	    !hex2bin(addr, wlan + sizeof(key) - 1, sizeof(addr)) &&
++	    is_valid_ethaddr(addr)) {
++		ret = fdt_setprop(fdt, node, "local-mac-address", addr, sizeof(addr));
++		if (ret)
++			log_warning("Elish: cannot set Wi-Fi address (%d)\n", ret);
++	}
++
++	node = fdt_node_offset_by_compatible(fdt, -1, "qcom,qca6390-bt");
++	if (node >= 0 &&
++	    elish_read_persist(desc, &part, "/bluetooth/.bt_nv.bin", addr, sizeof(addr)) &&
++	    !is_zero_ethaddr(addr) && !is_broadcast_ethaddr(addr)) {
++		/* Android stores display order. Linux expects the low byte first. */
++		for (i = 0; i < ETH_ALEN / 2; i++)
++			swap(addr[i], addr[ETH_ALEN - 1 - i]);
++
++		ret = fdt_setprop(fdt, node, "local-bd-address", addr, sizeof(addr));
++		if (ret)
++			log_warning("Elish: cannot set Bluetooth address (%d)\n", ret);
++	}
++}
++
+ int qcom_elish_fixup_fdt(void *fdt, enum qcom_elish_panel panel)
+ {
+ 	static const char boe[] = "xiaomi,elish-boe\0xiaomi,elish\0qcom,sm8250";
+@@ -73,6 +143,8 @@
+ 
+ 	if (fdt_node_check_compatible(fdt, 0, "xiaomi,elish"))
+ 		return 0;
++
++	elish_fixup_radio_addresses(fdt);
+ 
+ 	switch (panel) {
+ 	case QCOM_ELISH_PANEL_BOE:
