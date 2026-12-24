@@ -13,7 +13,7 @@ case $BRANCH in
 		BOOTSOURCE=$MAINLINE_UBOOT_SOURCE
 		BOOTDIR=$MAINLINE_UBOOT_DIR
 		BOOTBRANCH='tag:v2026.07'
-		BOOTPATCHDIR="${BOOTBRANCH#tag:}/board_${BOARD:?}"
+		BOOTPATCHDIR="${BOOTBRANCH#tag:}/board_${BOARD:?} storage-64bit-lba"
 		BOOTSCRIPT='boot-mvebu.cmd:boot.cmd'
 
 		UBOOT_TARGET_MAP="
