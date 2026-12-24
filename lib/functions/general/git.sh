@@ -50,9 +50,10 @@ function improved_git_fetch() {
 	# --no-auto-maintenance requires a recent git version, not available on focal-like host OSs
 	# git's upload-pack sends a keepalive every 5 seconds while it packs; 30 seconds of silence means the remote is gone.
 	# The runner git proxy (git_cdn) sends nothing until its pack is complete: minutes for a large repository.
+	# With GITPROXY_ADDRESS set, docker.sh sends github.com URLs to that proxy too.
 	declare low_speed_time=30 arg
 	for arg in "$@"; do
-		[[ -n "${GITPROXY_ADDRESS:-}" && "${arg}" == "${GITPROXY_ADDRESS%/}/"* ]] && low_speed_time=900
+		[[ -n "${GITPROXY_ADDRESS:-}" && ("${arg}" == "${GITPROXY_ADDRESS%/}/"* || "${arg}" == https://github.com/*) ]] && low_speed_time=900
 	done
 	improved_git -c http.lowSpeedLimit=1 -c http.lowSpeedTime="${low_speed_time}" fetch "${verbose_params[@]}" --recurse-submodules=no "$@"
 }
@@ -207,7 +208,7 @@ function fetch_from_repo() {
 	declare -a remote_urls=()
 	declare one_url
 	while read -r one_url; do
-		# Mirror first. Keep GitHub as fallback: a slow or cold mirror must not fail the build.
+		# Mirror first, then GitHub. With GITPROXY_ADDRESS, docker.sh sends the GitHub URL through the proxy too.
 		if [[ "${one_url}" == https://github.com/* && "${GITHUB_SOURCE}" != "https://github.com" ]]; then
 			remote_urls+=("${GITHUB_SOURCE}/${one_url#https://github.com/}")
 		fi

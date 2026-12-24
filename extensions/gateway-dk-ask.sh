@@ -80,14 +80,23 @@ function post_family_config__ask_fetch_repo() {
 	}
 	# For local file:// repos in Docker, safe.directory is needed (container runs as root)
 	# Use env vars instead of git config --global to avoid persistent side effects
+	# Add the entries after the existing ones: docker.sh sets the git proxy rewrite there.
+	local git_config_count="${GIT_CONFIG_COUNT:-}" n="${GIT_CONFIG_COUNT:-0}"
 	if [[ "${ASK_REPO}" == file://* ]]; then
 		local local_path="${ASK_REPO#file://}"
-		export GIT_CONFIG_COUNT=2
-		export GIT_CONFIG_KEY_0="safe.directory" GIT_CONFIG_VALUE_0="${local_path}"
-		export GIT_CONFIG_KEY_1="safe.directory" GIT_CONFIG_VALUE_1="${local_path}/.git"
+		export "GIT_CONFIG_KEY_${n}=safe.directory" "GIT_CONFIG_VALUE_${n}=${local_path}"
+		export "GIT_CONFIG_KEY_$((n + 1))=safe.directory" "GIT_CONFIG_VALUE_$((n + 1))=${local_path}/.git"
+		export GIT_CONFIG_COUNT=$((n + 2))
 	fi
 	fetch_from_repo "${ASK_REPO}" "ask-repo" "${ASK_BRANCH}"
-	unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1 2> /dev/null
+	if [[ "${ASK_REPO}" == file://* ]]; then
+		unset "GIT_CONFIG_KEY_${n}" "GIT_CONFIG_VALUE_${n}" "GIT_CONFIG_KEY_$((n + 1))" "GIT_CONFIG_VALUE_$((n + 1))"
+		if [[ -n "${git_config_count}" ]]; then
+			export GIT_CONFIG_COUNT="${git_config_count}"
+		else
+			unset GIT_CONFIG_COUNT
+		fi
+	fi
 	declare -g ASK_CACHE_DIR="${SRC}/cache/sources/ask-repo"
 }
 
