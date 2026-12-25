@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Darmur <2484663+Darmur@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 12:00:00 +0100
+Subject: media: coda: wait until the GPU has read a frame
+
+Userspace can give a frame back while the GPU still reads it. The decoder
+then writes the next picture into it, and wrong blocks show up on the
+display. V4L2 does not check the fences of exported buffers.
+
+On the S5P6818, wait for these fences before each decoder run.
+
+Signed-off-by: Darmur <2484663+Darmur@users.noreply.github.com>
+---
+ .../media/platform/chips-media/coda/coda-common.c | 90 ++++++++++++++++++-
+ drivers/media/platform/chips-media/coda/coda.h    |  1 +
+ 2 files changed, 90 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/chips-media/coda/coda-common.c b/drivers/media/platform/chips-media/coda/coda-common.c
+index cc1edb7..1e68216 100644
+--- a/drivers/media/platform/chips-media/coda/coda-common.c
++++ b/drivers/media/platform/chips-media/coda/coda-common.c
+@@ -10,6 +10,8 @@
+ #include <linux/clk.h>
+ #include <linux/debugfs.h>
+ #include <linux/delay.h>
++#include <linux/dma-buf.h>
++#include <linux/dma-resv.h>
+ #include <linux/firmware.h>
+ #include <linux/gcd.h>
+ #include <linux/genalloc.h>
+@@ -1525,12 +1527,59 @@ static void coda_device_run(void *m2m_priv)
+ 	queue_work(dev->workqueue, &ctx->pic_run_work);
+ }
+ 
++struct coda_buffer {
++	struct v4l2_m2m_buffer m2m_buf;
++	struct dma_buf *dmabuf[O_ACCMODE + 1];	/* one export per access mode */
++};
++
++static struct coda_buffer *to_coda_buffer(struct vb2_buffer *vb)
++{
++	return container_of(to_vb2_v4l2_buffer(vb), struct coda_buffer,
++			    m2m_buf.vb);
++}
++
++/* A GPU may still read the frame that userspace gave back. */
++static bool coda_dmabuf_idle(struct dma_buf *dmabuf)
++{
++	return !dmabuf ||
++	       dma_resv_wait_timeout(dmabuf->resv, dma_resv_usage_rw(true),
++				     false, msecs_to_jiffies(1000));
++}
++
++static bool coda_dst_buf_idle(struct coda_ctx *ctx)
++{
++	struct vb2_v4l2_buffer *vbuf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
++	struct coda_buffer *buf;
++	int i;
++
++	if (!vbuf)
++		return true;
++
++	if (!coda_dmabuf_idle(vbuf->vb2_buf.planes[0].dbuf))
++		return false;
++
++	buf = to_coda_buffer(&vbuf->vb2_buf);
++	for (i = 0; i < ARRAY_SIZE(buf->dmabuf); i++)
++		/* pairs with the release in coda_dst_get_dmabuf() */
++		if (!coda_dmabuf_idle(smp_load_acquire(&buf->dmabuf[i])))
++			return false;
++
++	return true;
++}
++
+ static void coda_pic_run_work(struct work_struct *work)
+ {
+ 	struct coda_ctx *ctx = container_of(work, struct coda_ctx, pic_run_work);
+ 	struct coda_dev *dev = ctx->dev;
+ 	int ret;
+ 
++	if (dev->devtype->nexell && ctx->inst_type == CODA_INST_DECODER &&
++	    !coda_dst_buf_idle(ctx)) {
++		/* do not touch the frame, the job runs again */
++		dev_warn_ratelimited(dev->dev, "output buffer still busy\n");
++		goto finish;
++	}
++
+ 	mutex_lock(&ctx->buffer_mutex);
+ 	mutex_lock(&dev->coda_mutex);
+ 
+@@ -1562,6 +1611,7 @@ out:
+ 	mutex_unlock(&dev->coda_mutex);
+ 	mutex_unlock(&ctx->buffer_mutex);
+ 
++finish:
+ 	v4l2_m2m_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx);
+ }
+ 
+@@ -2166,9 +2216,22 @@ static void coda_stop_streaming(struct vb2_queue *q)
+ 		ctx->bit_stream_param &= ~CODA_BIT_STREAM_END_FLAG;
+ }
+ 
++static void coda_buf_cleanup(struct vb2_buffer *vb)
++{
++	struct coda_buffer *buf = to_coda_buffer(vb);
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(buf->dmabuf); i++) {
++		if (buf->dmabuf[i])
++			dma_buf_put(buf->dmabuf[i]);
++		buf->dmabuf[i] = NULL;
++	}
++}
++
+ static const struct vb2_ops coda_qops = {
+ 	.queue_setup		= coda_queue_setup,
+ 	.buf_prepare		= coda_buf_prepare,
++	.buf_cleanup		= coda_buf_cleanup,
+ 	.buf_queue		= coda_buf_queue,
+ 	.start_streaming	= coda_start_streaming,
+ 	.stop_streaming		= coda_stop_streaming,
+@@ -2526,11 +2589,29 @@ static int coda_ctrls_setup(struct coda_ctx *ctx)
+ 	return v4l2_ctrl_handler_setup(&ctx->ctrls);
+ }
+ 
++static struct dma_buf *coda_dst_get_dmabuf(struct vb2_buffer *vb,
++					   void *buf_priv, unsigned long flags)
++{
++	struct dma_buf **slot = &to_coda_buffer(vb)->dmabuf[flags & O_ACCMODE];
++	struct dma_buf *dmabuf = *slot;
++
++	if (!dmabuf) {
++		dmabuf = vb2_dma_contig_memops.get_dmabuf(vb, buf_priv, flags);
++		if (!dmabuf)
++			return NULL;
++		/* pairs with the acquire in coda_dst_buf_idle() */
++		smp_store_release(slot, dmabuf);
++	}
++	get_dma_buf(dmabuf);
++
++	return dmabuf;
++}
++
+ static int coda_queue_init(struct coda_ctx *ctx, struct vb2_queue *vq)
+ {
+ 	vq->drv_priv = ctx;
+ 	vq->ops = &coda_qops;
+-	vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	vq->buf_struct_size = sizeof(struct coda_buffer);
+ 	vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+ 	vq->lock = &ctx->dev->dev_mutex;
+ 	/* One way to indicate end-of-stream for coda is to set the
+@@ -2574,6 +2655,7 @@ int coda_encoder_queue_init(void *priv, struct vb2_queue *src_vq,
+ int coda_decoder_queue_init(void *priv, struct vb2_queue *src_vq,
+ 			    struct vb2_queue *dst_vq)
+ {
++	struct coda_dev *dev = ((struct coda_ctx *)priv)->dev;
+ 	int ret;
+ 
+ 	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+@@ -2588,6 +2670,8 @@ int coda_decoder_queue_init(void *priv, struct vb2_queue *src_vq,
+ 	dst_vq->io_modes = VB2_DMABUF | VB2_MMAP;
+ 	dst_vq->dma_attrs = DMA_ATTR_NO_KERNEL_MAPPING;
+ 	dst_vq->mem_ops = &vb2_dma_contig_memops;
++	if (dev->devtype->nexell)
++		dst_vq->mem_ops = &dev->dst_memops;
+ 
+ 	return coda_queue_init(priv, dst_vq);
+ }
+@@ -3173,6 +3257,9 @@ static int coda_probe(struct platform_device *pdev)
+ 
+ 	dev->devtype = of_device_get_match_data(&pdev->dev);
+ 
++	dev->dst_memops = vb2_dma_contig_memops;
++	dev->dst_memops.get_dmabuf = coda_dst_get_dmabuf;
++
+ 	dev->dev = &pdev->dev;
+ 	dev->clk_per = devm_clk_get(&pdev->dev, "per");
+ 	if (IS_ERR(dev->clk_per)) {
+@@ -3375,5 +3462,6 @@ static struct platform_driver coda_driver = {
+ module_platform_driver(coda_driver);
+ 
+ MODULE_LICENSE("GPL");
++MODULE_IMPORT_NS("DMA_BUF");
+ MODULE_AUTHOR("Javier Martin <javier.martin@vista-silicon.com>");
+ MODULE_DESCRIPTION("Coda multi-standard codec V4L2 driver");
+diff --git a/drivers/media/platform/chips-media/coda/coda.h b/drivers/media/platform/chips-media/coda/coda.h
+index 7fbb0cb..609237b 100644
+--- a/drivers/media/platform/chips-media/coda/coda.h
++++ b/drivers/media/platform/chips-media/coda/coda.h
+@@ -81,6 +81,7 @@ struct coda_dev {
+ 	struct video_device	vfd[6];
+ 	struct device		*dev;
+ 	const struct coda_devtype *devtype;
++	struct vb2_mem_ops	dst_memops;
+ 	int			firmware;
+ 	struct vdoa_data	*vdoa;
+ 
