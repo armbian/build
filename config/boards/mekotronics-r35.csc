@@ -9,7 +9,7 @@ declare -g BOOT_FDT_FILE="rockchip/rk3539-mekotronics-r35.dtb"
 declare -g IMAGE_PARTITION_TABLE="msdos"
 declare -g SERIALCON="ttyS0:1500000" # uart0; the board DT drops the vendor fiq-debugger (no ttyFIQ0)
 
-# Mainline U-Boot v2026.10 + Kwiboo's RK3538/RK3539 support (patch/u-boot/v2026.10/board_mekotronics-r35), board DT
+# Mainline U-Boot v2027.01 + Kwiboo's RK3538/RK3539 support (patch/u-boot/v2027.01/board_mekotronics-r35), board DT
 # in dt_uboot/, defconfig in defconfig/. BL31-only (no OP-TEE); DDR blob as ROCKCHIP_TPL. MaskROM: the button behind the
 # audio jack (SARADC ch1 download key) held at power-on; RAMBOOT with EXT=rkusbboot (usb471/usb472 images).
 declare -g BOOTCONFIG="mekotronics-r35-rk3539_defconfig"
@@ -29,8 +29,8 @@ function post_family_config__mekotronics_r35_use_mainline_uboot_with_boot_merger
 	display_alert "$BOARD" "mainline u-boot overrides for $BOARD / $BRANCH" "info"
 	declare -g BOOTDELAY=1
 	declare -g BOOTSOURCE="https://github.com/u-boot/u-boot.git"
-	declare -g BOOTBRANCH="tag:v2026.10"
-	declare -g BOOTPATCHDIR="v2026.10"
+	declare -g BOOTBRANCH="tag:v2027.01-rc5"
+	declare -g BOOTPATCHDIR="v2027.01"
 	declare -g BOOTDIR="u-boot-${BOARD}"
 
 	declare -g UBOOT_TARGET_MAP="BL31=${RKBIN_DIR}/${BL31_BLOB} ROCKCHIP_TPL=${RKBIN_DIR}/${DDR_BLOB};;u-boot-rockchip.bin u-boot-rockchip-idblock.bin u-boot-rockchip-loader.bin u-boot-rockchip-usb471.bin u-boot-rockchip-usb472.bin"
