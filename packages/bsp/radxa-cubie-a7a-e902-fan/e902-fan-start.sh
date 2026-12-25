@@ -1,6 +1,6 @@
 #!/bin/sh
 # Wait for remoteproc0, start the E902 fan firmware once, and confirm it
-# actually owns the core. When the Linux PWM fan overlay disables the E902,
+# actually owns the core. If the E902 node is disabled in the device tree,
 # exit cleanly so the co-processor never competes for PL9.
 set -e
 
