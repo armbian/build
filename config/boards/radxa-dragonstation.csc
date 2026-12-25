@@ -24,7 +24,8 @@ function post_family_tweaks_bsp__radxa_dragonstation_download_firmware() {
 
 	run_host_command_logged mkdir -pv "${fw_dest}/qcom/sc8280xp" "${fw_dest}/aeonsemi"
 
-	for fw in qccdsp8280.mbn qcdxkmsuc8280.mbn qcslpi8280.mbn qcvss8280.mbn; do
+	# qupv3fw.elf: the I2C bus of the fan controller does not start without it
+	for fw in qccdsp8280.mbn qcdxkmsuc8280.mbn qcslpi8280.mbn qcvss8280.mbn qupv3fw.elf; do
 		run_host_command_logged wget -q --show-progress "${fw_base_url}/radxa-firmware-sc8280xp/lib/firmware/qcom/sc8280xp/${fw}" -O "${fw_dest}/qcom/sc8280xp/${fw}"
 	done
 
@@ -47,8 +48,116 @@ function post_family_tweaks_bsp__radxa_dragonstation_firmware_in_initrd() {
 		          /lib/firmware/qcom/sc8280xp/radxa/dragon-q8b/* ; do
 			add_firmware "${f#/lib/firmware/}"
 		done
+		add_firmware "qcom/sc8280xp/qupv3fw.elf"
 		# GPU zap shader (DTS uses the x13s subpath, shipped by armbian-firmware-full)
 		add_firmware "qcom/sc8280xp/LENOVO/21BX/qcdxkmsuc8280.mbn"
 	FIRMWARE_HOOK
 	run_host_command_logged chmod -v +x "${file_added_to_bsp_destination}"
+}
+
+## Fan control. The device tree has no cooling maps for the EMC2303 fans.
+function post_family_tweaks_bsp__radxa_dragonstation_fan_control() {
+	display_alert "Adding to bsp-cli" "${BOARD}: fan control service" "info"
+	declare file_added_to_bsp_destination
+	add_file_from_stdin_to_bsp_destination "/usr/bin/dragonstation-fan" <<- 'FAN_SCRIPT'
+		#!/bin/bash
+		# Fan control for the Radxa DragonStation 6 (EMC2303: pwm1 = CPU fan, pwm2/pwm3 = SSD fans).
+		# The kernel has no cooling maps for these fans. Without this service the fans stay off.
+
+		MIN=102 MAX=255 # 40 % .. 100 %
+
+		hwmon=""
+		find_hwmon() {
+			local h
+			for h in /sys/class/hwmon/hwmon*; do
+				[[ "$(cat "${h}/name" 2> /dev/null)" == "emc2305" ]] && hwmon="${h}" && return 0
+			done
+			return 1
+		}
+
+		set_pwm() { echo "$2" > "${hwmon}/pwm$1" 2> /dev/null; }
+
+		full_speed() { find_hwmon && for n in 1 2 3; do set_pwm "${n}" "${MAX}"; done; }
+
+		# curve <temp m°C> <low m°C> <high m°C>: MIN below low, MAX above high, linear between
+		curve() {
+			local t=$1 lo=$2 hi=$3
+			((t <= lo)) && echo "${MIN}" && return
+			((t >= hi)) && echo "${MAX}" && return
+			echo $((MIN + (MAX - MIN) * (t - lo) / (hi - lo)))
+		}
+
+		# highest temperature (m°C) of the thermal zones whose type matches $1; empty if none is readable
+		max_zone() {
+			local z t max=""
+			for z in /sys/class/thermal/thermal_zone*; do
+				[[ "$(cat "${z}/type" 2> /dev/null)" == $1 ]] || continue
+				t=$(cat "${z}/temp" 2> /dev/null) || continue
+				[[ "${t}" =~ ^[0-9]+$ ]] || continue
+				[[ -z "${max}" || "${t}" -gt "${max}" ]] && max="${t}"
+			done
+			echo "${max}"
+		}
+
+		# highest NVMe composite temperature (m°C); "none" without drives, empty if a drive is unreadable
+		max_nvme() {
+			local h t max="none"
+			for h in /sys/class/hwmon/hwmon*; do
+				[[ "$(cat "${h}/name" 2> /dev/null)" == "nvme" ]] || continue
+				t=$(cat "${h}/temp1_input" 2> /dev/null)
+				[[ "${t}" =~ ^[0-9]+$ ]] || { echo ""; return; }
+				[[ "${max}" == "none" || "${t}" -gt "${max}" ]] && max="${t}"
+			done
+			echo "${max}"
+		}
+
+		trap 'full_speed; exit 0' TERM INT
+
+		[[ "$1" == "--failsafe" ]] && { full_speed; exit 0; }
+
+		while true; do
+			if find_hwmon; then
+				cpu=$(max_zone "cpu*-thermal") gpu=$(max_zone "gpuss-*-thermal")
+				if [[ -n "${cpu}" && -n "${gpu}" ]]; then
+					a=$(curve "${cpu}" 42000 60000) b=$(curve "${gpu}" 35000 55000)
+					set_pwm 1 $((a > b ? a : b))
+				else
+					set_pwm 1 "${MAX}"
+				fi
+				ssd=$(max_nvme)
+				case "${ssd}" in
+					none) p="${MIN}" ;;
+					"") p="${MAX}" ;;
+					*) p=$(curve "${ssd}" 40000 60000) ;;
+				esac
+				set_pwm 2 "${p}"
+				set_pwm 3 "${p}"
+			fi
+			sleep 2 &
+			wait $!
+		done
+	FAN_SCRIPT
+	run_host_command_logged chmod -v +x "${file_added_to_bsp_destination}"
+
+	add_file_from_stdin_to_bsp_destination "/usr/lib/systemd/system/dragonstation-fan.service" <<- 'FAN_UNIT'
+		[Unit]
+		Description=Radxa DragonStation fan control
+		ConditionPathExists=/sys/firmware/devicetree/base/soc@0/geniqup@8c0000/i2c@888000/fan-controller@2c
+
+		[Service]
+		Type=simple
+		ExecStartPre=-/usr/bin/dragonstation-fan --failsafe
+		ExecStart=/usr/bin/dragonstation-fan
+		ExecStopPost=-/usr/bin/dragonstation-fan --failsafe
+		Restart=always
+		RestartSec=1
+
+		[Install]
+		WantedBy=multi-user.target
+	FAN_UNIT
+}
+
+function post_family_tweaks__radxa_dragonstation_enable_fan_control() {
+	display_alert "Enabling fan control service" "${BOARD}" "info"
+	chroot_sdcard systemctl --no-reload enable dragonstation-fan.service
 }
