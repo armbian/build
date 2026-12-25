@@ -31,8 +31,6 @@ function post_family_config__seeed_vendor_next_uboot() {
 
 	# family RKBIN_DIR is the armbian mirror; v5 blobs come from official rkbin
 	declare -g RKBIN_DIR="$SRC/cache/sources/rkbin-tools-official"
-	# 6.12 kernel ships vendor wifi in-tree; harness copies would collide
-	declare -g EXTRAWIFI="no"
 
 	# SPL loads the FIT from sector 0x4000; the postprocess hook builds the pieces
 	local secure_tee_make_var=""
