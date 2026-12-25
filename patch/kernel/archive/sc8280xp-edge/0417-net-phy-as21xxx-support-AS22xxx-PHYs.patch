@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Junhao Xie <bigfoot@radxa.com>
+Date: Wed, 10 Jun 2026 17:57:59 +0800
+Subject: [PATCH] net: phy: as21xxx: support AS22xxx PHYs
+
+AS22xxx keeps its PHY ID before and after firmware boot and reports link
+completion through a vendor AN state register. The AS21xxx identification
+and status paths therefore cannot handle these PHYs.
+
+Add a dedicated driver entry, load optional host firmware over MDIO and
+wait for the firmware IPC channel. Read the AS22xxx link state and speed
+while reusing the firmware transport and LED operations.
+
+[sophon: Adapt the firmware and status paths to current PHY APIs, retain
+optional host MDIO downloads, and fix the AS22xxx 10M speed encoding.]
+
+Signed-off-by: Junhao Xie <bigfoot@radxa.com>
+Signed-off-by: Xilin Wu <sophon@radxa.com>
+(cherry picked from commit ed818b3b87eb9797c4ff6a0ecbd3bb7522b8aec2)
+---
+ drivers/net/phy/Kconfig   |   4 +-
+ drivers/net/phy/as21xxx.c | 207 +++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 208 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/net/phy/Kconfig b/drivers/net/phy/Kconfig
+index b4ef927fd4a6..556034b50776 100644
+--- a/drivers/net/phy/Kconfig
++++ b/drivers/net/phy/Kconfig
+@@ -79,9 +79,9 @@ config SFP
+ comment "MII PHY device drivers"
+ 
+ config AS21XXX_PHY
+-	tristate "Aeonsemi AS21xxx PHYs"
++	tristate "Aeonsemi AS21xxx and AS22xxx PHYs"
+ 	help
+-	  Currently supports the Aeonsemi AS21xxx PHY.
++	  Supports the Aeonsemi AS21xxx and AS22xxx Ethernet PHYs.
+ 
+ 	  These are C45 PHYs 10G that require all a generic firmware.
+ 
+diff --git a/drivers/net/phy/as21xxx.c b/drivers/net/phy/as21xxx.c
+index d5738117eca6..640ddae574ef 100644
+--- a/drivers/net/phy/as21xxx.c
++++ b/drivers/net/phy/as21xxx.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/firmware.h>
++#include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/phy.h>
+@@ -21,6 +22,9 @@
+ 							 BIT(_n))
+ 
+ #define VEND1_FW_START_ADDR		0x100
++#define AS22XXX_AN_STATES1		0x8005
++#define AS22XXX_AN_STATES1_ARB_MASK	GENMASK(15, 12)
++#define AS22XXX_LINK_GOOD		9
+ 
+ #define VEND1_GLB_REG_MDIO_INDIRECT_ADDRCMD 0x101
+ #define VEND1_GLB_REG_MDIO_INDIRECT_LOAD 0x102
+@@ -48,6 +52,7 @@
+ #define   VEND1_SPEED_1000		FIELD_PREP_CONST(VEND1_SPEED_MASK, 0x10)
+ #define   VEND1_SPEED_100		FIELD_PREP_CONST(VEND1_SPEED_MASK, 0x20)
+ #define   VEND1_SPEED_10		FIELD_PREP_CONST(VEND1_SPEED_MASK, 0x0)
++#define AS22XXX_VEND1_SPEED_10	FIELD_PREP_CONST(VEND1_SPEED_MASK, 0x40)
+ 
+ #define VEND1_IPC_CMD			0x5801
+ #define   AEON_IPC_CMD_PARITY		BIT(15)
+@@ -139,6 +144,7 @@
+ #define PHY_ID_AS21510PB1		0x75009472
+ #define PHY_ID_AS21210JB1		0x75009482
+ #define PHY_ID_AS21210PB1		0x75009492
++#define PHY_ID_AS22XXX			0x750094a1
+ #define PHY_VENDOR_AEONSEMI		0x75009400
+ 
+ #define AEON_MAX_LEDS			5
+@@ -768,6 +774,145 @@ static int as21xxx_read_status(struct phy_device *phydev)
+ 	return 0;
+ }
+ 
++static int as22xxx_read_link(struct phy_device *phydev, int *bmcr)
++{
++	int status = 0;
++	bool link_up;
++
++	*bmcr = phy_read_mmd(phydev, MDIO_MMD_AN,
++			     AS21XXX_MDIO_AN_C22 + MII_BMCR);
++	if (*bmcr < 0)
++		return *bmcr;
++
++	if (*bmcr & BMCR_ANRESTART)
++		goto done;
++
++	status = phy_read_mmd(phydev, MDIO_MMD_AN, AS22XXX_AN_STATES1);
++	if (status < 0)
++		return status;
++
++done:
++	link_up = FIELD_GET(AS22XXX_AN_STATES1_ARB_MASK, status) ==
++		  AS22XXX_LINK_GOOD;
++	phydev->link = link_up;
++	phydev->autoneg_complete = link_up;
++
++	if (phydev->autoneg == AUTONEG_ENABLE && !phydev->autoneg_complete)
++		phydev->link = 0;
++
++	return 0;
++}
++
++static int as22xxx_read_lpa(struct phy_device *phydev)
++{
++	int lpa, ret;
++
++	if (phydev->autoneg == AUTONEG_ENABLE && !phydev->autoneg_complete) {
++		mii_stat1000_mod_linkmode_lpa_t(phydev->lp_advertising, 0);
++		mii_lpa_mod_linkmode_lpa_t(phydev->lp_advertising, 0);
++		return 0;
++	}
++
++	ret = as21xxx_read_c22_lpa(phydev);
++	if (ret)
++		return ret;
++
++	lpa = phy_read_mmd(phydev, MDIO_MMD_AN,
++			   AS21XXX_MDIO_AN_C22 + MII_LPA);
++	if (lpa < 0)
++		return lpa;
++
++	mii_lpa_mod_linkmode_lpa_t(phydev->lp_advertising, lpa);
++
++	lpa = phy_read_mmd(phydev, MDIO_MMD_AN, MDIO_AN_10GBT_STAT);
++	if (lpa < 0)
++		return lpa;
++
++	mii_10gbt_stat_mod_linkmode_lpa_t(phydev->lp_advertising, lpa);
++
++	return 0;
++}
++
++static int as22xxx_read_speed(struct phy_device *phydev, int bmcr)
++{
++	int speed;
++
++	speed = phy_read_mmd(phydev, MDIO_MMD_VEND1, VEND1_SPEED_STATUS);
++	if (speed < 0)
++		return speed;
++
++	speed &= VEND1_SPEED_MASK;
++	if (speed == VEND1_SPEED_10000) {
++		phydev->speed = SPEED_10000;
++		phydev->duplex = DUPLEX_FULL;
++	} else if (speed == VEND1_SPEED_5000) {
++		phydev->speed = SPEED_5000;
++		phydev->duplex = DUPLEX_FULL;
++	} else if (speed == VEND1_SPEED_2500) {
++		phydev->speed = SPEED_2500;
++		phydev->duplex = DUPLEX_FULL;
++	} else if (speed == VEND1_SPEED_1000) {
++		phydev->speed = SPEED_1000;
++		if (bmcr & BMCR_FULLDPLX)
++			phydev->duplex = DUPLEX_FULL;
++		else
++			phydev->duplex = DUPLEX_HALF;
++	} else if (speed == VEND1_SPEED_100) {
++		phydev->speed = SPEED_100;
++		if (bmcr & BMCR_FULLDPLX)
++			phydev->duplex = DUPLEX_FULL;
++		else
++			phydev->duplex = DUPLEX_HALF;
++	} else if (speed == AS22XXX_VEND1_SPEED_10) {
++		phydev->speed = SPEED_10;
++		phydev->duplex = DUPLEX_FULL;
++	} else {
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int as22xxx_read_status(struct phy_device *phydev)
++{
++	int bmcr, old_link = phydev->link;
++	int ret;
++
++	ret = as22xxx_read_link(phydev, &bmcr);
++	if (ret)
++		return ret;
++
++	if (phydev->autoneg == AUTONEG_ENABLE && old_link && phydev->link)
++		return 0;
++
++	phydev->speed = SPEED_UNKNOWN;
++	phydev->duplex = DUPLEX_UNKNOWN;
++	phydev->pause = 0;
++	phydev->asym_pause = 0;
++
++	if (phydev->autoneg == AUTONEG_ENABLE) {
++		ret = genphy_c45_read_lpa(phydev);
++		if (ret)
++			return ret;
++
++		ret = as22xxx_read_lpa(phydev);
++		if (ret)
++			return ret;
++
++		if (phydev->autoneg_complete) {
++			ret = as22xxx_read_speed(phydev, bmcr);
++			if (ret)
++				return ret;
++			phy_resolve_aneg_linkmode(phydev);
++		}
++	} else {
++		linkmode_zero(phydev->lp_advertising);
++		return as22xxx_read_speed(phydev, bmcr);
++	}
++
++	return 0;
++}
++
+ static int as21xxx_led_brightness_set(struct phy_device *phydev,
+ 				      u8 index, enum led_brightness value)
+ {
+@@ -943,6 +1088,54 @@ static int as21xxx_match_phy_device(struct phy_device *phydev,
+ 	return ret;
+ }
+ 
++static int as22xxx_probe(struct phy_device *phydev)
++{
++	struct as21xxx_priv *priv;
++	int ret;
++
++	/* Gen2 keeps its generic PHY ID before and after firmware load and may
++	 * expose only PMA/PMD initially. Force the MMD bitmap used by generic C45
++	 * helpers, then load firmware from probe and wait for IPC to come alive.
++	 */
++	phydev->c45_ids.mmds_present |= MDIO_DEVS_PMAPMD | MDIO_DEVS_PCS |
++					MDIO_DEVS_AN;
++
++	priv = devm_kzalloc(&phydev->mdio.dev,
++			    sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++	phydev->priv = priv;
++
++	ret = devm_mutex_init(&phydev->mdio.dev,
++			      &priv->ipc_lock);
++	if (ret)
++		return ret;
++
++	if (of_property_present(phydev->mdio.dev.of_node, "firmware-name")) {
++		ret = aeon_firmware_load(phydev);
++		if (ret)
++			return ret;
++	}
++
++	ret = read_poll_timeout(aeon_ipc_sync_parity, ret, !ret,
++				0, 10000000, false, phydev, priv);
++	if (ret) {
++		phydev_err(phydev, "timed out waiting for firmware boot\n");
++		return ret;
++	}
++
++	ret = aeon_ipc_get_fw_version(phydev);
++	if (ret)
++		return ret;
++
++	ret = phy_set_bits_mmd(phydev, MDIO_MMD_VEND1, VEND1_PTP_CLK,
++			       VEND1_PTP_CLK_EN);
++	if (ret)
++		return ret;
++
++	return 0;
++}
++
+ static struct phy_driver as21xxx_drivers[] = {
+ 	{
+ 		/* PHY expose in C45 as 0x7500 0x9410
+@@ -1074,6 +1267,17 @@ static struct phy_driver as21xxx_drivers[] = {
+ 		.led_hw_control_get = as21xxx_led_hw_control_get,
+ 		.led_polarity_set = as21xxx_led_polarity_set,
+ 	},
++	{
++		PHY_ID_MATCH_EXACT(PHY_ID_AS22XXX),
++		.name		= "Aeonsemi AS22XXX",
++		.probe		= as22xxx_probe,
++		.read_status	= as22xxx_read_status,
++		.led_brightness_set = as21xxx_led_brightness_set,
++		.led_hw_is_supported = as21xxx_led_hw_is_supported,
++		.led_hw_control_set = as21xxx_led_hw_control_set,
++		.led_hw_control_get = as21xxx_led_hw_control_get,
++		.led_polarity_set = as21xxx_led_polarity_set,
++	},
+ };
+ module_phy_driver(as21xxx_drivers);
+ 
+@@ -1083,6 +1287,7 @@ static struct mdio_device_id __maybe_unused as21xxx_tbl[] = {
+ };
+ MODULE_DEVICE_TABLE(mdio, as21xxx_tbl);
+ 
+-MODULE_DESCRIPTION("Aeonsemi AS21xxx PHY driver");
++MODULE_FIRMWARE("as21x1x_fw.bin");
++MODULE_DESCRIPTION("Aeonsemi AS21xxx/AS22xxx PHY driver");
+ MODULE_AUTHOR("Christian Marangi <ansuelsmth@gmail.com>");
+ MODULE_LICENSE("GPL");
