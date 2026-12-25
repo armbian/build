@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Darmur <2484663+Darmur@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 12:00:00 +0100
+Subject: pmdomain: nexell: add S5P6818 video codec power domain
+
+The Coda960 video codec has its own power switch. Two asynchronous bus
+bridges connect it to the system and need a handshake when the power
+changes. The sequence is the same as in the vendor kernel.
+
+Signed-off-by: Darmur <2484663+Darmur@users.noreply.github.com>
+---
+ drivers/pmdomain/Kconfig                 |   1 +
+ drivers/pmdomain/Makefile                |   1 +
+ drivers/pmdomain/nexell/Kconfig          |   4 +
+ drivers/pmdomain/nexell/Makefile         |   2 +
+ drivers/pmdomain/nexell/s5p6818-vpu-pd.c | 158 +++++++++++++++++++++++
+ 5 files changed, 166 insertions(+)
+ create mode 100644 drivers/pmdomain/nexell/Kconfig
+ create mode 100644 drivers/pmdomain/nexell/Makefile
+ create mode 100644 drivers/pmdomain/nexell/s5p6818-vpu-pd.c
+
+diff --git a/drivers/pmdomain/Kconfig b/drivers/pmdomain/Kconfig
+index 23076ae..4fb9b93 100644
+--- a/drivers/pmdomain/Kconfig
++++ b/drivers/pmdomain/Kconfig
+@@ -9,6 +9,7 @@ source "drivers/pmdomain/bcm/Kconfig"
+ source "drivers/pmdomain/imx/Kconfig"
+ source "drivers/pmdomain/marvell/Kconfig"
+ source "drivers/pmdomain/mediatek/Kconfig"
++source "drivers/pmdomain/nexell/Kconfig"
+ source "drivers/pmdomain/qcom/Kconfig"
+ source "drivers/pmdomain/renesas/Kconfig"
+ source "drivers/pmdomain/rockchip/Kconfig"
+diff --git a/drivers/pmdomain/Makefile b/drivers/pmdomain/Makefile
+index ebc802f..63eeaba 100644
+--- a/drivers/pmdomain/Makefile
++++ b/drivers/pmdomain/Makefile
+@@ -7,6 +7,7 @@ obj-y					+= bcm/
+ obj-y					+= imx/
+ obj-y					+= marvell/
+ obj-y					+= mediatek/
++obj-y					+= nexell/
+ obj-y					+= qcom/
+ obj-y					+= renesas/
+ obj-y					+= rockchip/
+diff --git a/drivers/pmdomain/nexell/Kconfig b/drivers/pmdomain/nexell/Kconfig
+new file mode 100644
+index 0000000..4894278
+--- /dev/null
++++ b/drivers/pmdomain/nexell/Kconfig
+@@ -0,0 +1,4 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config NEXELL_VPU_PM_DOMAIN
++	def_bool ARCH_NEXELL
++	depends on PM_GENERIC_DOMAINS && OF
+diff --git a/drivers/pmdomain/nexell/Makefile b/drivers/pmdomain/nexell/Makefile
+new file mode 100644
+index 0000000..4783958
+--- /dev/null
++++ b/drivers/pmdomain/nexell/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_NEXELL_VPU_PM_DOMAIN)	+= s5p6818-vpu-pd.o
+diff --git a/drivers/pmdomain/nexell/s5p6818-vpu-pd.c b/drivers/pmdomain/nexell/s5p6818-vpu-pd.c
+new file mode 100644
+index 0000000..1389670
+--- /dev/null
++++ b/drivers/pmdomain/nexell/s5p6818-vpu-pd.c
+@@ -0,0 +1,158 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Nexell S5P6818 video codec power domain */
++
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/reset.h>
++
++/* power control, one bit per domain */
++#define PMU_NISOLATE		0x0
++#define PMU_NPRECHARGE		0x4
++#define PMU_NPOWERUP		0x8
++#define PMU_VPU			BIT(1)
++
++/* the two asynchronous bus bridges */
++#define BRIDGE_REQ		0x14
++#define BRIDGE_REQ_ON		(BIT(3) | BIT(4))
++#define BRIDGE_STATUS		0x10c
++#define BRIDGE_ACK		(BIT(14) | BIT(16))
++#define BRIDGE_ACTIVE		(BIT(15) | BIT(17))
++
++#define BRIDGE_TIMEOUT_US	10000
++
++struct vpu_pd {
++	struct generic_pm_domain genpd;
++	void __iomem *pmu;
++	void __iomem *bridge;
++	struct clk *clk;
++	struct reset_control *resets;
++};
++
++static void vpu_pd_update(void __iomem *reg, u32 mask, u32 val)
++{
++	writel((readl(reg) & ~mask) | val, reg);
++}
++
++static void vpu_pd_cut_power(struct vpu_pd *pd)
++{
++	reset_control_assert(pd->resets);
++	clk_disable_unprepare(pd->clk);
++	vpu_pd_update(pd->pmu + PMU_NISOLATE, PMU_VPU, 0);
++	vpu_pd_update(pd->pmu + PMU_NPRECHARGE, PMU_VPU, PMU_VPU);
++	vpu_pd_update(pd->pmu + PMU_NPOWERUP, PMU_VPU, PMU_VPU);
++}
++
++static int vpu_pd_power_on(struct generic_pm_domain *genpd)
++{
++	struct vpu_pd *pd = container_of(genpd, struct vpu_pd, genpd);
++	u32 val;
++	int ret;
++
++	ret = clk_prepare_enable(pd->clk);
++	if (ret)
++		return ret;
++
++	reset_control_assert(pd->resets);
++	vpu_pd_update(pd->pmu + PMU_NPRECHARGE, PMU_VPU, 0);
++	vpu_pd_update(pd->pmu + PMU_NPOWERUP, PMU_VPU, 0);
++	vpu_pd_update(pd->pmu + PMU_NISOLATE, PMU_VPU, PMU_VPU);
++	usleep_range(1000, 2000);
++
++	vpu_pd_update(pd->bridge + BRIDGE_REQ, BRIDGE_REQ_ON, BRIDGE_REQ_ON);
++	ret = readl_poll_timeout(pd->bridge + BRIDGE_STATUS, val,
++				 (val & BRIDGE_ACK) == BRIDGE_ACK,
++				 10, BRIDGE_TIMEOUT_US);
++	if (!ret)
++		ret = reset_control_deassert(pd->resets);
++	if (ret)
++		vpu_pd_cut_power(pd);
++
++	return ret;
++}
++
++static int vpu_pd_power_off(struct generic_pm_domain *genpd)
++{
++	struct vpu_pd *pd = container_of(genpd, struct vpu_pd, genpd);
++	u32 val;
++	int ret;
++
++	ret = readl_poll_timeout(pd->bridge + BRIDGE_STATUS, val,
++				 (val & BRIDGE_ACTIVE) == BRIDGE_ACTIVE,
++				 10, BRIDGE_TIMEOUT_US);
++	if (ret)
++		return ret;
++
++	vpu_pd_update(pd->bridge + BRIDGE_REQ, BRIDGE_REQ_ON, 0);
++	ret = readl_poll_timeout(pd->bridge + BRIDGE_STATUS, val,
++				 !(val & BRIDGE_ACK), 10, BRIDGE_TIMEOUT_US);
++	if (ret) {
++		vpu_pd_update(pd->bridge + BRIDGE_REQ, BRIDGE_REQ_ON,
++			      BRIDGE_REQ_ON);
++		return ret;
++	}
++
++	vpu_pd_cut_power(pd);
++
++	return 0;
++}
++
++static int vpu_pd_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct vpu_pd *pd;
++	int ret;
++
++	pd = devm_kzalloc(dev, sizeof(*pd), GFP_KERNEL);
++	if (!pd)
++		return -ENOMEM;
++
++	pd->pmu = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(pd->pmu))
++		return PTR_ERR(pd->pmu);
++
++	pd->bridge = devm_platform_ioremap_resource(pdev, 1);
++	if (IS_ERR(pd->bridge))
++		return PTR_ERR(pd->bridge);
++
++	pd->clk = devm_clk_get(dev, NULL);
++	if (IS_ERR(pd->clk))
++		return dev_err_probe(dev, PTR_ERR(pd->clk), "no clock\n");
++
++	pd->resets = devm_reset_control_array_get_exclusive(dev);
++	if (IS_ERR(pd->resets))
++		return dev_err_probe(dev, PTR_ERR(pd->resets), "no resets\n");
++
++	pd->genpd.name = "vpu";
++	pd->genpd.power_on = vpu_pd_power_on;
++	pd->genpd.power_off = vpu_pd_power_off;
++
++	ret = pm_genpd_init(&pd->genpd, NULL, true);
++	if (ret)
++		return ret;
++
++	ret = of_genpd_add_provider_simple(dev->of_node, &pd->genpd);
++	if (ret)
++		pm_genpd_remove(&pd->genpd);
++
++	return ret;
++}
++
++static const struct of_device_id vpu_pd_of_match[] = {
++	{ .compatible = "nexell,s5p6818-vpu-pd" },
++	{ }
++};
++
++static struct platform_driver vpu_pd_driver = {
++	.probe = vpu_pd_probe,
++	.driver = {
++		.name = "s5p6818-vpu-pd",
++		.of_match_table = vpu_pd_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(vpu_pd_driver);
