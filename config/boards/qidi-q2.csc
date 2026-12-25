@@ -13,7 +13,7 @@ BOOT_SOC="rk3308"
 BOOTCONFIG="qidi-q2-rk3308_defconfig"
 BOOT_FDT_FILE="rockchip/rk3308-qidi-q2.dtb"
 
-KERNEL_TARGET="current"
+KERNEL_TARGET="current,edge"
 KERNEL_TEST_TARGET="current"
 
 DEFAULT_CONSOLE="both"
