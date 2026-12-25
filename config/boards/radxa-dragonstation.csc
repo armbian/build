@@ -4,7 +4,7 @@ declare -g BOARD_VENDOR="radxa"
 declare -g BOARD_MAINTAINER=""
 declare -g INTRODUCED="2026"
 declare -g BOARDFAMILY="sc8280xp"
-declare -g KERNEL_TARGET="vendor,edge"
+declare -g KERNEL_TARGET="vendor,current"
 declare -g KERNEL_TEST_TARGET="vendor"
 
 # radxa-edk2-spinor and qcom-fastrpc stay off: Radxa publishes no EDK2 package and no DSP libraries for this board.
