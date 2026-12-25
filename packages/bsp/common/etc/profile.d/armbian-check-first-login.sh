@@ -35,10 +35,21 @@ if [ -w /root/ -a -f /root/.not_logged_in_yet ]; then
 				# A console login (root autologin at first boot) must not stay open after
 				# the setup. If the wizard stops without a result, continue the setup here.
 				# Ctrl-C must not leave a root shell open.
+				# The question can get another key or an empty line, for example on a serial
+				# console with boot messages. So the setup can still continue here later.
 				echo "This console logs out when the setup is complete."
+				echo "To continue the setup here instead, type y and press Enter."
 				trap '' INT
 				while [ -f /root/.not_logged_in_yet ] && systemctl -q is-active armbian-firstrun-gui.service; do
-					sleep 1
+					# sh has no read with a timeout
+					reply=$(bash -c 'read -r -t 1 reply; rc=$?; echo "$reply"; exit $rc')
+					case "$?:$reply" in
+						*:[yY]*)
+							flock -n /run/armbian-firstlogin.lock systemctl stop armbian-firstrun-gui.service && break
+							echo "The setup on the screen applies its answers."
+							;;
+						1:*) sleep 1 ;; # the terminal is gone
+					esac
 				done
 				trap - INT
 				if [ -f /root/.not_logged_in_yet ]; then
