@@ -55,6 +55,37 @@ function post_family_tweaks_bsp__radxa_dragonstation_firmware_in_initrd() {
 	run_host_command_logged chmod -v +x "${file_added_to_bsp_destination}"
 }
 
+## Audio topology for the HDMI and DisplayPort outputs, from the Radxa audioreach-topology package
+function post_family_tweaks_bsp__radxa_dragonstation_audio_topology() {
+	declare tplg_ver="1.0.4-5"
+	declare tplg_sha256="c67a5ed388f953fe9cf1d1922f7fbbe1241edbede24cfcb467e5774d9f41062b"
+	declare tplg_deb="firmware-qcom-audioreach_${tplg_ver}_all.deb"
+	declare tplg_dir="lib/firmware/qcom/sc8280xp"
+	declare tplg_file="SC8280XP-Radxa-DragonStation-6-tplg.bin"
+	display_alert "Adding audio topology" "${BOARD}: radxa-pkg/audioreach-topology ${tplg_ver}" "info"
+
+	declare tplg_tmp
+	tplg_tmp="$(mktemp -d)"
+	run_host_command_logged wget -q -O "${tplg_tmp}/${tplg_deb}" "https://github.com/radxa-pkg/audioreach-topology/releases/download/${tplg_ver}/${tplg_deb}"
+	echo "${tplg_sha256}  ${tplg_tmp}/${tplg_deb}" | sha256sum -c - > /dev/null || exit_with_error "${BOARD}: checksum mismatch for ${tplg_deb}"
+	run_host_command_logged dpkg-deb -x "${tplg_tmp}/${tplg_deb}" "${tplg_tmp}/x"
+	run_host_command_logged mkdir -pv "${destination}/${tplg_dir}/radxa/dragonstation-6"
+	run_host_command_logged cp -v "${tplg_tmp}/x/${tplg_dir}/radxa/dragonstation-6/${tplg_file}" "${destination}/${tplg_dir}/radxa/dragonstation-6/"
+	run_host_command_logged ln -sfv "radxa/dragonstation-6/${tplg_file}" "${destination}/${tplg_dir}/${tplg_file}"
+	run_host_command_logged rm -rf "${tplg_tmp}"
+}
+
+function post_family_tweaks__radxa-dragonstation_install_alsa_ucm_conf() {
+	# The Radxa backport holds the DragonStation 6 UCM profile. Upstream does not have it.
+	declare alsa_ucm_ver="1.2.16.1-radxa-5"
+	display_alert "Installing alsa-ucm-conf" "${BOARD}: Radxa ALSA UCM backport ${alsa_ucm_ver}" "info"
+	declare alsa_ucm_url="https://github.com/radxa-pkg/alsa-ucm-conf/releases/download/${alsa_ucm_ver}/alsa-ucm-conf_${alsa_ucm_ver}_all.deb"
+	declare alsa_ucm_deb="/tmp/alsa-ucm-conf_${alsa_ucm_ver}_all.deb"
+	run_host_command_logged wget -O "${SDCARD}${alsa_ucm_deb}" "${alsa_ucm_url}"
+	chroot_sdcard dpkg -i "${alsa_ucm_deb}"
+	run_host_command_logged rm -f "${SDCARD}${alsa_ucm_deb}"
+}
+
 ## Fan control. The device tree has no cooling maps for the EMC2303 fans.
 function post_family_tweaks_bsp__radxa_dragonstation_fan_control() {
 	display_alert "Adding to bsp-cli" "${BOARD}: fan control service" "info"
