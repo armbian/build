@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xilin Wu <sophon@radxa.com>
+Date: Tue, 8 Dec 2026 10:09:22 +0800
+Subject: [PATCH] net: stmmac: Restore RX buffer addresses on resume
+
+stmmac_resume() resets the RX ring indices and re-arms every descriptor
+through stmmac_clear_descriptors(), which only sets the OWN bit.
+Descriptors that the DMA wrote back after the queues were stopped in
+stmmac_suspend(), or that were not refilled yet, keep their write-back
+status words in the buffer address fields. When the DMA reaches them, it
+writes the next frame to that address.
+
+On a Toshiba TC956x (Qualcomm QPS615), such an address falls outside the
+regions the eMAC is allowed to access. The RX DMA channel stops with a
+fatal bus error, the MTL queue fills up and the MAC sends PAUSE frames
+until the interface is reopened. With 2000 frames/s arriving during
+s2idle cycles with the interface up, runs of re-armed write-back
+descriptors (des0 to des2 zero, des3 0xb027006e) were found after two of
+about six resumes, and the DMA stopped on them a few seconds later.
+
+Rewrite the buffer addresses of all RX descriptors from the buffer pool
+before they are re-armed, allocating the buffers that were not refilled,
+and reset the adapter if that fails. With this change, no such
+descriptors were found after 55 further resumes under the same load.
+
+Commit 9c63faaa931e ("net: stmmac: re-init rx buffers when mac resume
+back") addressed the same problem by reallocating all RX buffers and was
+reverted by commit 00423969d806 ("Revert "net: stmmac: re-init rx
+buffers when mac resume back"") after a regression on Jetson TX2. The
+buffers are kept here.
+
+Fixes: ae79a639bb3d ("stmmac: fix resource management when resume")
+Signed-off-by: Xilin Wu <sophon@radxa.com>
+(cherry picked from commit ceaf09078eba051a5c74bd73672c9c2e0f70095e)
+---
+ .../net/ethernet/stmicro/stmmac/stmmac_main.c | 61 +++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+
+diff --git a/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c b/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
+index 92622bfa35b3..6cb8a0747f6d 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
++++ b/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
+@@ -8410,6 +8410,63 @@ static void stmmac_reset_queues_param(struct stmmac_priv *priv)
+ 		stmmac_reset_tx_queue(priv, queue);
+ }
+ 
++/**
++ * stmmac_rx_rearm_descriptors - point every RX descriptor at its buffer again
++ * @priv: driver private structure
++ * Description: descriptors that the DMA wrote back before suspend, but that
++ * were not refilled yet, still hold receive status instead of buffer
++ * addresses. Rewrite all of them from the buffer pool before they are given
++ * back to the DMA, allocating any buffer that is missing.
++ * Return: 0 on success, -ENOMEM if a buffer could not be allocated.
++ */
++static int stmmac_rx_rearm_descriptors(struct stmmac_priv *priv)
++{
++	u32 rx_count = priv->plat->rx_queues_to_use;
++	bool buf2 = stmmac_rx_check_buf2_cap(priv);
++	gfp_t gfp = GFP_KERNEL | __GFP_NOWARN;
++	u32 queue;
++	int i;
++
++	if (priv->dma_cap.host_dma_width <= 32)
++		gfp |= GFP_DMA32;
++
++	for (queue = 0; queue < rx_count; queue++) {
++		struct stmmac_rx_queue *rx_q = &priv->dma_conf.rx_queue[queue];
++
++		if (rx_q->xsk_pool)
++			continue;
++
++		for (i = 0; i < priv->dma_conf.dma_rx_size; i++) {
++			struct stmmac_rx_buffer *buf = &rx_q->buf_pool[i];
++			struct dma_desc *p = stmmac_get_rx_desc(priv, rx_q, i);
++
++			if (!buf->page) {
++				buf->page = page_pool_alloc_pages(rx_q->page_pool,
++								  gfp);
++				if (!buf->page)
++					return -ENOMEM;
++				buf->page_offset = stmmac_rx_offset(priv);
++			}
++
++			if (buf2 && !buf->sec_page) {
++				buf->sec_page = page_pool_alloc_pages(rx_q->page_pool,
++								      gfp);
++				if (!buf->sec_page)
++					return -ENOMEM;
++				buf->sec_addr = page_pool_get_dma_addr(buf->sec_page);
++			}
++
++			buf->addr = page_pool_get_dma_addr(buf->page) +
++				    buf->page_offset;
++			stmmac_set_desc_addr(priv, p, buf->addr);
++			stmmac_set_desc_sec_addr(priv, p, buf->sec_addr, buf2);
++			stmmac_refill_desc3(priv, rx_q, p);
++		}
++	}
++
++	return 0;
++}
++
+ /**
+  * stmmac_resume - resume callback
+  * @dev: device pointer
+@@ -8467,6 +8524,10 @@ int stmmac_resume(struct device *dev)
+ 	stmmac_reset_queues_param(priv);
+ 
+ 	stmmac_free_tx_skbufs(priv);
++	if (stmmac_rx_rearm_descriptors(priv)) {
++		netdev_err(priv->dev, "%s: no RX buffers, resetting\n", __func__);
++		stmmac_global_err(priv);
++	}
+ 	stmmac_clear_descriptors(priv, &priv->dma_conf);
+ 
+ 	ret = stmmac_hw_setup(ndev);
