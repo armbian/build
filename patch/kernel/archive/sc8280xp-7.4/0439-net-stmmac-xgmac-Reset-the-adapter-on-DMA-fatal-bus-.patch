@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xilin Wu <sophon@radxa.com>
+Date: Tue, 8 Dec 2026 10:09:23 +0800
+Subject: [PATCH] net: stmmac: xgmac: Reset the adapter on DMA fatal bus errors
+
+The XGMAC DMA stops a channel when it receives an error response on the
+system bus and reports it with the FBE status bit. dwxgmac2 never
+enables that interrupt, so the error goes unnoticed: a stopped RX channel
+leaves the link up while the MTL queue fills up and the MAC sends PAUSE
+frames indefinitely. Even with the interrupt enabled, the error is
+reported as tx_hard_error, which only restarts a TX channel, and the
+per-channel RX MSI handler ignores the returned status.
+
+Enable the fatal bus error interrupt, report it as a new dma_fatal_error
+status and run the global error recovery for it from the shared and the
+per-channel interrupt handlers. Recovering from a bus error requires a
+DMA software reset, which the adapter reset performs.
+
+Fixes: d6ddfacd95c7 ("net: stmmac: Add DMA related callbacks for XGMAC2")
+Fixes: 8532f613bc78 ("net: stmmac: introduce MSI Interrupt routines for mac, safety, RX & TX")
+Signed-off-by: Xilin Wu <sophon@radxa.com>
+(cherry picked from commit d6d852f5b4f012bc370734fdfc7f0e40989690ee)
+---
+ drivers/net/ethernet/stmicro/stmmac/common.h   |  1 +
+ drivers/net/ethernet/stmicro/stmmac/dwxgmac2.h |  3 ++-
+ .../net/ethernet/stmicro/stmmac/dwxgmac2_dma.c |  5 ++++-
+ .../net/ethernet/stmicro/stmmac/stmmac_main.c  | 18 +++++++++++++++++-
+ 4 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/net/ethernet/stmicro/stmmac/common.h b/drivers/net/ethernet/stmicro/stmmac/common.h
+index a2ce64f62eb9..ebcd49790034 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/common.h
++++ b/drivers/net/ethernet/stmicro/stmmac/common.h
+@@ -377,6 +377,7 @@ enum dma_irq_status {
+ 	tx_hard_error_bump_tc = 0x2,
+ 	handle_rx = 0x4,
+ 	handle_tx = 0x8,
++	dma_fatal_error = 0x10,
+ };
+ 
+ enum dma_irq_dir {
+diff --git a/drivers/net/ethernet/stmicro/stmmac/dwxgmac2.h b/drivers/net/ethernet/stmicro/stmmac/dwxgmac2.h
+index 1b32d14c3744..07e9d32036b2 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/dwxgmac2.h
++++ b/drivers/net/ethernet/stmicro/stmmac/dwxgmac2.h
+@@ -379,11 +379,12 @@
+ #define XGMAC_DMA_CH_INT_EN(x)		(0x00003138 + (0x80 * (x)))
+ #define XGMAC_NIE			BIT(15)
+ #define XGMAC_AIE			BIT(14)
++#define XGMAC_FBEE			BIT(12)
+ #define XGMAC_RBUE			BIT(7)
+ #define XGMAC_RIE			BIT(6)
+ #define XGMAC_TBUE			BIT(2)
+ #define XGMAC_TIE			BIT(0)
+-#define XGMAC_DMA_INT_DEFAULT_EN	(XGMAC_NIE | XGMAC_AIE | \
++#define XGMAC_DMA_INT_DEFAULT_EN	(XGMAC_NIE | XGMAC_AIE | XGMAC_FBEE | \
+ 					XGMAC_RIE | XGMAC_TIE)
+ #define XGMAC_DMA_INT_DEFAULT_RX	(XGMAC_RIE)
+ #define XGMAC_DMA_INT_DEFAULT_TX	(XGMAC_TIE)
+diff --git a/drivers/net/ethernet/stmicro/stmmac/dwxgmac2_dma.c b/drivers/net/ethernet/stmicro/stmmac/dwxgmac2_dma.c
+index a17098e1d587..219844f38c03 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/dwxgmac2_dma.c
++++ b/drivers/net/ethernet/stmicro/stmmac/dwxgmac2_dma.c
+@@ -354,7 +354,10 @@ static int dwxgmac2_dma_interrupt(struct stmmac_priv *priv,
+ 		}
+ 		if (unlikely(intr_status & XGMAC_FBE)) {
+ 			x->fatal_bus_error_irq++;
+-			ret |= tx_hard_error;
++			dev_err_ratelimited(priv->device,
++					    "DMA channel %u fatal bus error, status %#x\n",
++					    chan, readl(ioaddr + XGMAC_DMA_CH_STATUS(chan)));
++			ret |= dma_fatal_error;
+ 		}
+ 	}
+ 
+diff --git a/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c b/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
+index 6cb8a0747f6d..ca239dd02e7d 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
++++ b/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
+@@ -3187,6 +3187,13 @@ static void stmmac_dma_interrupt(struct stmmac_priv *priv)
+ 		status[chan] = stmmac_napi_check(priv, chan,
+ 						 DMA_DIR_RXTX);
+ 
++	for (chan = 0; chan < channels_to_check; chan++) {
++		if (unlikely(status[chan] & dma_fatal_error)) {
++			stmmac_global_err(priv);
++			return;
++		}
++	}
++
+ 	for (chan = 0; chan < tx_channel_count; chan++) {
+ 		if (unlikely(status[chan] & tx_hard_error_bump_tc)) {
+ 			/* Try to bump up the dma threshold on this failure */
+@@ -6485,6 +6492,11 @@ static irqreturn_t stmmac_msi_intr_tx(int irq, void *data)
+ 
+ 	status = stmmac_napi_check(priv, chan, DMA_DIR_TX);
+ 
++	if (unlikely(status & dma_fatal_error)) {
++		stmmac_global_err(priv);
++		return IRQ_HANDLED;
++	}
++
+ 	if (unlikely(status & tx_hard_error_bump_tc)) {
+ 		/* Try to bump up the dma threshold on this failure */
+ 		stmmac_bump_dma_threshold(priv, chan);
+@@ -6501,11 +6513,15 @@ static irqreturn_t stmmac_msi_intr_rx(int irq, void *data)
+ 	struct stmmac_dma_conf *dma_conf;
+ 	int chan = rx_q->queue_index;
+ 	struct stmmac_priv *priv;
++	int status;
+ 
+ 	dma_conf = container_of(rx_q, struct stmmac_dma_conf, rx_queue[chan]);
+ 	priv = container_of(dma_conf, struct stmmac_priv, dma_conf);
+ 
+-	stmmac_napi_check(priv, chan, DMA_DIR_RX);
++	status = stmmac_napi_check(priv, chan, DMA_DIR_RX);
++
++	if (unlikely(status & dma_fatal_error))
++		stmmac_global_err(priv);
+ 
+ 	return IRQ_HANDLED;
+ }

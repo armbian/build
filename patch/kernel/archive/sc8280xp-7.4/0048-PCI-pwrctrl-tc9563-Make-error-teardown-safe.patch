@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xilin Wu <sophon@radxa.com>
+Date: Tue, 21 Apr 2026 20:50:20 +0800
+Subject: PCI/pwrctrl: tc9563: Make error teardown safe
+
+When tc9563_pwrctrl_power_on() fails after enabling the supplies, it
+powers the device off before returning the error. The PCIe host init
+error path then destroys the pwrctrl device, and
+tc9563_pwrctrl_remove() calls tc9563_pwrctrl_power_off() again. That
+triggers regulator core "unbalanced disables" warnings.
+
+Track whether the device is currently powered so power_off() only
+disables the supplies once. Also move the dummy I2C client and adapter
+reference cleanup to devm-managed helpers so remove() only needs to
+handle the power transition.
+
+Fixes: b921aa3f8dec ("PCI/pwrctrl: Switch to pwrctrl create, power on/off, destroy APIs")
+Signed-off-by: Xilin Wu <sophon@radxa.com>
+(cherry picked from commit 626bbd70d9d1cd6523742e80ec5dc434498a77d6)
+[SuperKali: ported from radxa/kernel linux-7.0.11]
+[SuperKali: adapted to Linux 7.3]
+Signed-off-by: SuperKali <hello@superkali.me>
+---
+ drivers/pci/pwrctrl/pci-pwrctrl-tc9563.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/pci/pwrctrl/pci-pwrctrl-tc9563.c b/drivers/pci/pwrctrl/pci-pwrctrl-tc9563.c
+index 4091a2f30aa7..f5ea598cc21d 100644
+--- a/drivers/pci/pwrctrl/pci-pwrctrl-tc9563.c
++++ b/drivers/pci/pwrctrl/pci-pwrctrl-tc9563.c
+@@ -104,6 +104,7 @@ struct tc9563_pwrctrl {
+ 	struct gpio_desc *reset_gpio;
+ 	struct i2c_adapter *adapter;
+ 	struct regmap *regmap;
++	bool powered_on;
+ };
+ 
+ /*
+@@ -525,9 +526,13 @@ static int tc9563_pwrctrl_power_off(struct pci_pwrctrl *pwrctrl)
+ 	struct tc9563_pwrctrl *tc9563 = container_of(pwrctrl,
+ 					    struct tc9563_pwrctrl, pwrctrl);
+ 
++	if (!tc9563->powered_on)
++		return 0;
++
+ 	gpiod_set_value_cansleep(tc9563->reset_gpio, 1);
+ 
+ 	regulator_bulk_disable(ARRAY_SIZE(tc9563->supplies), tc9563->supplies);
++	tc9563->powered_on = false;
+ 
+ 	return 0;
+ }
+@@ -540,6 +545,9 @@ static int tc9563_pwrctrl_power_on(struct pci_pwrctrl *pwrctrl)
+ 	struct tc9563_pwrctrl_cfg *cfg;
+ 	int ret, i;
+ 
++	if (tc9563->powered_on)
++		return 0;
++
+ 	ret = tc9563_pwrctrl_parse_reset_line(tc9563);
+ 	if (ret)
+ 		return ret;
+@@ -549,6 +557,7 @@ static int tc9563_pwrctrl_power_on(struct pci_pwrctrl *pwrctrl)
+ 	if (ret < 0)
+ 		return dev_err_probe(dev, ret, "cannot enable regulators\n");
+ 
++	tc9563->powered_on = true;
+ 	gpiod_set_value_cansleep(tc9563->reset_gpio, 0);
+ 
+ 	fsleep(TC9563_OSC_STAB_DELAY_US);
+-- 
+Armbian
+
