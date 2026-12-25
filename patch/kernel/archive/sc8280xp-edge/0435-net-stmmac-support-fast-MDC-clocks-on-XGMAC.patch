@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xilin Wu <sophon@radxa.com>
+Date: Wed, 11 Nov 2026 15:53:49 +0800
+Subject: [PATCH] net: stmmac: support fast MDC clocks on XGMAC
+
+XGMAC selects the fast MDC divisors with a separate Clock Range Select
+bit. Passing the existing STMMAC_CSR_I_* selectors currently loses that
+bit when the clock range is masked to three bits.
+
+Translate these selectors to CRS and the three-bit divisor field. Poll
+fast XGMAC transfers briefly before sleeping, since a 100 us polling
+interval dominates short transactions such as PHY firmware downloads.
+Keep the existing sleeping timeout as a fallback.
+
+Signed-off-by: Xilin Wu <sophon@radxa.com>
+(cherry picked from commit 39a010ae2327799341f7b873fbd6079904ce1f6f)
+---
+ .../net/ethernet/stmicro/stmmac/stmmac_mdio.c | 21 ++++++++++++++++++-
+ 1 file changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/ethernet/stmicro/stmmac/stmmac_mdio.c b/drivers/net/ethernet/stmicro/stmmac/stmmac_mdio.c
+index afe98ff5bdcb..234f269ad506 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/stmmac_mdio.c
++++ b/drivers/net/ethernet/stmicro/stmmac/stmmac_mdio.c
+@@ -44,11 +44,23 @@
+ #define MII_XGMAC_C22P_MASK		GENMASK(MII_XGMAC_MAX_C22ADDR, 0)
+ #define MII_XGMAC_PA_SHIFT		16
+ #define MII_XGMAC_DA_SHIFT		21
++#define MII_XGMAC_CRS			BIT(31)
+ 
+ static int stmmac_mdio_wait(void __iomem *reg, u32 mask)
+ {
+ 	u32 v;
+ 
++	if (mask == MII_XGMAC_BUSY) {
++		v = readl(reg);
++		if (!(v & mask))
++			return 0;
++
++		/* Fast XGMAC MDIO transfers usually finish within 20 us. */
++		if ((v & MII_XGMAC_CRS) &&
++		    !readl_poll_timeout_atomic(reg, v, !(v & mask), 1, 20))
++			return 0;
++	}
++
+ 	if (readl_poll_timeout(reg, v, !(v & mask), 100, 10000))
+ 		return -EBUSY;
+ 
+@@ -577,6 +589,13 @@ static void stmmac_mdio_bus_config(struct stmmac_priv *priv)
+ 	else
+ 		value = stmmac_clk_csr_set(priv);
+ 
++	priv->gmii_address_bus_config = 0;
++	if (priv->plat->core_type == DWMAC_CORE_XGMAC &&
++	    value >= STMMAC_CSR_I_4 && value <= STMMAC_CSR_I_18) {
++		priv->gmii_address_bus_config = MII_XGMAC_CRS;
++		value -= STMMAC_CSR_I_4;
++	}
++
+ 	value <<= __ffs(priv->hw->mii.clk_csr_mask);
+ 
+ 	if (value & ~priv->hw->mii.clk_csr_mask)
+@@ -584,7 +603,7 @@ static void stmmac_mdio_bus_config(struct stmmac_priv *priv)
+ 			 "clk_csr value out of range (0x%08x exceeds mask 0x%08x), truncating\n",
+ 			 value, priv->hw->mii.clk_csr_mask);
+ 
+-	priv->gmii_address_bus_config = value & priv->hw->mii.clk_csr_mask;
++	priv->gmii_address_bus_config |= value & priv->hw->mii.clk_csr_mask;
+ }
+ 
+ /**

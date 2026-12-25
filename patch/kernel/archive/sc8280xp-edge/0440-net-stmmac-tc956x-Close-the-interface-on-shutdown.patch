@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xilin Wu <sophon@radxa.com>
+Date: Tue, 15 Dec 2026 15:17:35 +0800
+Subject: [PATCH] net: stmmac: tc956x: Close the interface on shutdown
+
+Commit 16666ba802cc ("net: stmmac: tc956x: Add shutdown callback to
+suspend the MAC") suspends the MAC on shutdown so that the PHY state
+machine stops polling MDIO before the PCIe link goes down. That does not
+hold when MAC Wake-on-LAN is enabled: stmmac_suspend() then calls
+phylink_suspend() with mac_wol set, which keeps the PHY link up and
+leaves the state machine running. The PCIe host controller takes the
+link down later in the shutdown sequence, and the next MDIO access from
+phy_state_machine() faults:
+
+  qcom-pcie 1c10000.pcie: Timeout waiting for L2 entry! LTSSM: 0x11
+  SError Interrupt on CPU4, code 0x00000000be000011 -- SError
+  Workqueue: events_power_efficient phy_state_machine
+  Call trace:
+   ...
+   stmmac_mdio_wait+0xfc/0x120 [stmmac]
+   stmmac_xgmac2_mdio_write+0x64/0x160 [stmmac]
+   stmmac_xgmac2_mdio_write_c22+0x88/0xb0 [stmmac]
+   __mdiobus_write+0x4c/0x1b8
+   mmd_phy_read+0x3c/0xb0
+   __phy_read_mmd+0x68/0x88
+   phy_read_mmd+0x44/0x78
+   qca808x_read_status+0x28/0x110
+   phy_check_link_status+0x40/0x100
+   _phy_state_machine+0x228/0x328
+   phy_state_machine+0x34/0xa0
+
+Depending on timing the board may also reset silently instead.
+
+MAC Wake-on-LAN is enabled not only by "ethtool -s ethX wol u", but
+also when magic packet wake-up is set while the interface is down:
+phylink can only hand modes to the PHY once it is attached, which stmmac
+does on open, so "wol g" then lands on the MAC. A Dragon Q8B running a
+distribution that sets "wol g" early panicked like this on every
+power-off.
+
+MAC Wake-on-LAN cannot work after shutdown anyway, as the PCIe link it
+would signal on is gone. Close the interface instead, like macb and
+axienet do, so that phylink stops and disconnects the PHY, then put the
+MAC back into reset as remove() does.
+
+Fixes: 16666ba802cc ("net: stmmac: tc956x: Add shutdown callback to suspend the MAC")
+Signed-off-by: Xilin Wu <sophon@radxa.com>
+(cherry picked from commit 2fdca236309a7abed199bc4788c4dff04496dddf)
+---
+ .../ethernet/stmicro/stmmac/dwmac-tc956x.c    | 24 +++++++++++++++----
+ 1 file changed, 19 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/net/ethernet/stmicro/stmmac/dwmac-tc956x.c b/drivers/net/ethernet/stmicro/stmmac/dwmac-tc956x.c
+index 239cb7d88d24..ce61a2786f8c 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/dwmac-tc956x.c
++++ b/drivers/net/ethernet/stmicro/stmmac/dwmac-tc956x.c
+@@ -18,6 +18,7 @@
+ #include <linux/phy.h>
+ #include <linux/property.h>
+ #include <linux/regmap.h>
++#include <linux/rtnetlink.h>
+ #include <linux/stmmac.h>
+ #include <linux/types.h>
+ #include <linux/units.h>
+@@ -969,12 +970,25 @@ static void tc956x_dwmac_remove(struct auxiliary_device *adev)
+  */
+ static void tc956x_dwmac_shutdown(struct auxiliary_device *adev)
+ {
+-	struct device *dev = &adev->dev;
+-	int ret;
++	struct net_device *ndev = dev_get_drvdata(&adev->dev);
++	struct stmmac_priv *priv = netdev_priv(ndev);
+ 
+-	ret = stmmac_suspend(dev);
+-	if (ret)
+-		dev_warn(dev, "failed to suspend MAC during shutdown: %d\n", ret);
++	/*
++	 * The MAC, its MDIO bus and the PHY behind it are only reachable
++	 * through the PCIe link, which the host controller takes down later
++	 * in the shutdown sequence. Close the interface so that phylink stops
++	 * and disconnects the PHY and nothing touches the device afterwards.
++	 * stmmac_suspend() is not enough: with MAC Wake-on-LAN enabled it
++	 * leaves the PHY state machine running, and its MDIO polling then
++	 * faults on the dead link.
++	 */
++	rtnl_lock();
++	if (netif_running(ndev))
++		dev_close(ndev);
++	netif_device_detach(ndev);
++	rtnl_unlock();
++
++	tc956x_mac_disable(priv->plat->bsp_priv);
+ }
+ 
+ static const struct auxiliary_device_id tc956x_dwmac_ids[] = {
