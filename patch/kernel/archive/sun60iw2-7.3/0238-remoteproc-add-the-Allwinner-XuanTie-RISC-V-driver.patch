@@ -1,0 +1,930 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Juan Sanchez <juanesf91@gmail.com>
+Date: Sun, 20 Dec 2026 00:00:00 -0300
+Subject: [PATCH] remoteproc: add the Allwinner XuanTie RISC-V driver
+
+Use the driver from the tcmichals A733 E902 tree. Translate the E902
+view of SRAM A2 to the host address.
+
+Boards: Radxa Cubie A7A.
+Signed-off-by: Juan Sanchez <juanesf91@gmail.com>
+Assisted-by: OpenCode (Hy4 Flash Free) <noreply@opencode.ai>
+---
+diff --git a/drivers/remoteproc/Kconfig b/drivers/remoteproc/Kconfig
+index 5b56b2d..6db42e2 100644
+--- a/drivers/remoteproc/Kconfig
++++ b/drivers/remoteproc/Kconfig
+@@ -390,6 +390,13 @@
+ 
+ 	  It's safe to say N if not interested in using RPU r5f cores.
+ 
++config SUNXI_REMOTEPROC
++	tristate "Allwinner XuanTie RISC-V remoteproc support"
++	depends on (ARCH_SUNXI || COMPILE_TEST) && MAILBOX
++	help
++	  Support the XuanTie E906 and E902 RISC-V co-processors through the
++	  remoteproc framework on Allwinner sun55i and sun60i SoCs.
++
+ endif # REMOTEPROC
+ 
+ endmenu
+diff --git a/drivers/remoteproc/Makefile b/drivers/remoteproc/Makefile
+index 689686d..02acefa 100644
+--- a/drivers/remoteproc/Makefile
++++ b/drivers/remoteproc/Makefile
+@@ -41,3 +41,4 @@
+ obj-$(CONFIG_TI_K3_M4_REMOTEPROC)	+= ti_k3_m4_remoteproc.o ti_k3_common.o
+ obj-$(CONFIG_TI_K3_R5_REMOTEPROC)	+= ti_k3_r5_remoteproc.o ti_k3_common.o
+ obj-$(CONFIG_XLNX_R5_REMOTEPROC)	+= xlnx_r5_remoteproc.o
++obj-$(CONFIG_SUNXI_REMOTEPROC)		+= sunxi_rproc.o
+diff --git a/drivers/remoteproc/sunxi_rproc.c b/drivers/remoteproc/sunxi_rproc.c
+new file mode 100644
+index 0000000..a49e9b9
+--- /dev/null
++++ b/drivers/remoteproc/sunxi_rproc.c
+@@ -0,0 +1,752 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Allwinner XuanTie E906 RISC-V Remote Processor Driver
++ *
++ * Copyright (C) 2024-2026 Allwinner Technology Co., Ltd.
++ * Copyright (C) 2026 Tim Michals <tcmichals@gmail.com>
++ * Based on vendor sunxi-rproc driver by Allwinner Technology Co., Ltd.
++ *
++ * CCU-integrated remoteproc driver for XuanTie RISC-V co-processors on
++ * Allwinner SoCs (T527/A527/A523: E906), running from on-chip SRAM and DRAM.
++ */
++
++#include <kunit/visibility.h>
++#include <linux/clk.h>
++#include <linux/err.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/mailbox_client.h>
++#include <linux/mutex.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/pm_runtime.h>
++#include <linux/remoteproc.h>
++#include <linux/reset.h>
++#include <linux/slab.h>
++
++#include "remoteproc_internal.h"
++#include "sunxi_rproc.h"
++
++#define DRIVER_NAME "sunxi-rproc"
++
++static const struct sunxi_rproc_att sun55i_rproc_att[] = {
++	/* dev addr (remote)    , sys addr (host PA)    , size                   , flags */
++	/* E906 view of SRAM space 0 and space 1 */
++	{ E906_SRAM_SPACE0_DA,     SUN55I_SRAM_SPACE0_SYS, SUN55I_SRAM_SPACE0_SIZE, ATT_IOMEM },
++	{ E906_SRAM_SPACE1_DA,     SUN55I_SRAM_SPACE1_SYS, SUN55I_SRAM_SPACE1_SIZE, ATT_IOMEM },
++
++	/* Host addresses, used for vrings and buffers Linux allocates in SRAM */
++	{ SUN55I_SRAM_SPACE0_SYS,  SUN55I_SRAM_SPACE0_SYS, SUN55I_SRAM_SPACE0_SIZE, ATT_IOMEM },
++	{ SUN55I_SRAM_SPACE1_SYS,  SUN55I_SRAM_SPACE1_SYS, SUN55I_SRAM_SPACE1_SIZE, ATT_IOMEM },
++};
++
++static const struct sunxi_rproc_att sun60i_rproc_att[] = {
++	/* E902 view of system SRAM A2 (host 0x00044000) */
++	{ 0x40004000,              SUN60I_SRAM_A2_SYS + 0x4000,
++	  SUN60I_SRAM_A2_SIZE - 0x4000, ATT_IOMEM },
++	/* Host-side SRAM A2 addresses used for vrings and buffers */
++	{ SUN60I_SRAM_A2_SYS,      SUN60I_SRAM_A2_SYS,     SUN60I_SRAM_A2_SIZE,     ATT_IOMEM },
++};
++
++VISIBLE_IF_KUNIT
++const struct sunxi_rproc_cfg sun55i_riscv_cfg = {
++	.name = "XuanTie E906 RISC-V",
++	.att = sun55i_rproc_att,
++	.att_size = ARRAY_SIZE(sun55i_rproc_att),
++	.boot_reg_offset = E906_STA_ADD_REG,
++};
++EXPORT_SYMBOL_IF_KUNIT(sun55i_riscv_cfg);
++
++VISIBLE_IF_KUNIT
++const struct sunxi_rproc_cfg sun60i_e902_cfg = {
++	.name = "XuanTie E902 RISC-V",
++	.att = sun60i_rproc_att,
++	.att_size = ARRAY_SIZE(sun60i_rproc_att),
++	.boot_reg_offset = E902_STA_ADD_REG,
++};
++EXPORT_SYMBOL_IF_KUNIT(sun60i_e902_cfg);
++
++static void sunxi_rproc_vq_work(struct work_struct *work)
++{
++	struct sunxi_rproc *priv = container_of(work, struct sunxi_rproc, vq_work);
++
++	/*
++	 * Hold vq_lock across the notification so teardown can drain this work
++	 * before the virtqueues are deleted.
++	 */
++	mutex_lock(&priv->vq_lock);
++	if (READ_ONCE(priv->vq_enabled)) {
++		rproc_vq_interrupt(priv->rproc, 0);
++		rproc_vq_interrupt(priv->rproc, 1);
++	}
++	mutex_unlock(&priv->vq_lock);
++}
++
++/*
++ * Mailbox rx callbacks run in atomic context, but the virtio/rpmsg receive
++ * path takes mutexes, so the vring notifications are handled from a work item.
++ */
++VISIBLE_IF_KUNIT
++void sunxi_rproc_mb_rx_callback(struct mbox_client *cl, void *data)
++{
++	struct sunxi_rproc *priv = container_of(cl, struct sunxi_rproc, cl);
++
++	if (READ_ONCE(priv->vq_enabled))
++		queue_work(priv->workqueue, &priv->vq_work);
++}
++EXPORT_SYMBOL_IF_KUNIT(sunxi_rproc_mb_rx_callback);
++
++static int sunxi_rproc_vq_subdev_start(struct rproc_subdev *subdev)
++{
++	struct sunxi_rproc *priv = container_of(subdev, struct sunxi_rproc, vq_subdev);
++
++	mutex_lock(&priv->vq_lock);
++	WRITE_ONCE(priv->vq_enabled, true);
++	mutex_unlock(&priv->vq_lock);
++
++	return 0;
++}
++
++static void sunxi_rproc_vq_subdev_stop(struct rproc_subdev *subdev, bool crashed)
++{
++	struct sunxi_rproc *priv = container_of(subdev, struct sunxi_rproc, vq_subdev);
++
++	/*
++	 * Registered last so this stop runs before rproc_vdev_do_stop() removes
++	 * the virtio devices and their vrings. Block new notifications and drain
++	 * any in-flight worker before returning.
++	 */
++	mutex_lock(&priv->vq_lock);
++	WRITE_ONCE(priv->vq_enabled, false);
++	mutex_unlock(&priv->vq_lock);
++
++	cancel_work_sync(&priv->vq_work);
++}
++
++static irqreturn_t sunxi_rproc_crash_handler(int irq, void *data)
++{
++	struct sunxi_rproc *priv = data;
++
++	dev_err(priv->dev, "crash event from %s core\n", priv->cfg->name);
++
++	/* Stays masked until the next start(); recovery runs stop() first */
++	if (test_and_clear_bit(SUNXI_RPROC_CRASH_IRQ_ARMED, &priv->flags))
++		disable_irq_nosync(irq);
++
++	rproc_report_crash(priv->rproc, RPROC_FATAL_ERROR);
++
++	return IRQ_HANDLED;
++}
++
++VISIBLE_IF_KUNIT
++int sunxi_rproc_prepare(struct rproc *rproc)
++{
++	struct sunxi_rproc *priv = rproc->priv;
++	struct rproc_mem_entry *mem[SUNXI_RPROC_MAX_RMEM];
++	unsigned int i;
++	u32 remap_val;
++	int ret;
++
++	for (i = 0; i < priv->num_rmem; i++) {
++		const struct sunxi_rproc_rmem *rmem = &priv->rmem[i];
++
++		mem[i] = rproc_mem_entry_init(priv->dev, rmem->va, (dma_addr_t)rmem->phys,
++					      rmem->size, (u32)rmem->phys, NULL, NULL,
++					      "%s", rmem->name);
++		if (!mem[i]) {
++			while (i--)
++				kfree(mem[i]);
++			return -ENOMEM;
++		}
++		mem[i]->is_iomem = rmem->is_iomem;
++	}
++
++	/* 0. Power up the RISC-V and SRAM power domains */
++	ret = pm_runtime_resume_and_get(priv->dev);
++	if (ret) {
++		dev_err(priv->dev, "failed to power up: %d\n", ret);
++		goto err_free_mem;
++	}
++
++	/* 1. Deassert the configuration, SRAM and debug resets (core stays in reset) */
++	ret = reset_control_deassert(priv->rst_cfg);
++	if (ret) {
++		dev_err(priv->dev, "failed to deassert cfg reset: %d\n", ret);
++		goto err_pm_put;
++	}
++
++	if (priv->rst_sram) {
++		ret = reset_control_deassert(priv->rst_sram);
++		if (ret) {
++			dev_err(priv->dev, "failed to deassert sram reset: %d\n", ret);
++			goto err_assert_cfg;
++		}
++	}
++
++	if (priv->rst_debug) {
++		ret = reset_control_deassert(priv->rst_debug);
++		if (ret) {
++			dev_err(priv->dev, "failed to deassert debug reset: %d\n", ret);
++			goto err_assert_sram;
++		}
++	}
++
++	/* 2. Enable interconnect bus and SRAM clocks */
++	ret = clk_prepare_enable(priv->clk_bus);
++	if (ret) {
++		dev_err(priv->dev, "failed to enable bus clock: %d\n", ret);
++		goto err_assert_debug;
++	}
++
++	if (priv->clk_sram) {
++		ret = clk_prepare_enable(priv->clk_sram);
++		if (ret) {
++			dev_err(priv->dev, "failed to enable sram clock: %d\n", ret);
++			goto err_disable_bus;
++		}
++	}
++
++	/* 3. Enable core clock */
++	ret = clk_prepare_enable(priv->clk_core);
++	if (ret) {
++		dev_err(priv->dev, "failed to enable core clock: %d\n", ret);
++		goto err_disable_sram_clk;
++	}
++
++	/* 4. Switch SRAM A3_2 (SRAM space 1) to the RISC-V core: REMAP bit 1 */
++	if (priv->remap_va) {
++		remap_val = readl(priv->remap_va) | SUNXI_REMAP_SRAMA3_2_BIT;
++		writel(remap_val, priv->remap_va);
++		readl(priv->remap_va);
++	}
++
++	/*
++	 * 5. Cleanly clear Dedicated Local SRAM and Switchable SRAM.
++	 */
++	if (priv->r_sram_va)
++		memset_io(priv->r_sram_va, 0, priv->r_sram_size);
++	if (priv->r_sram1_va)
++		memset_io(priv->r_sram1_va, 0, priv->r_sram1_size);
++
++	/* rproc_resource_cleanup() frees rproc->carveouts after every run */
++	for (i = 0; i < priv->num_rmem; i++)
++		rproc_add_carveout(rproc, mem[i]);
++
++	return 0;
++
++err_disable_sram_clk:
++	if (priv->clk_sram)
++		clk_disable_unprepare(priv->clk_sram);
++err_disable_bus:
++	clk_disable_unprepare(priv->clk_bus);
++err_assert_debug:
++	if (priv->rst_debug)
++		reset_control_assert(priv->rst_debug);
++err_assert_sram:
++	if (priv->rst_sram)
++		reset_control_assert(priv->rst_sram);
++err_assert_cfg:
++	reset_control_assert(priv->rst_cfg);
++err_pm_put:
++	pm_runtime_put(priv->dev);
++err_free_mem:
++	for (i = 0; i < priv->num_rmem; i++)
++		kfree(mem[i]);
++	return ret;
++}
++EXPORT_SYMBOL_IF_KUNIT(sunxi_rproc_prepare);
++
++VISIBLE_IF_KUNIT
++int sunxi_rproc_unprepare(struct rproc *rproc)
++{
++	struct sunxi_rproc *priv = rproc->priv;
++
++	if (priv->remap_va) {
++		writel(readl(priv->remap_va) & ~SUNXI_REMAP_SRAMA3_2_BIT, priv->remap_va);
++		readl(priv->remap_va);
++	}
++
++	clk_disable_unprepare(priv->clk_core);
++	if (priv->clk_sram)
++		clk_disable_unprepare(priv->clk_sram);
++	clk_disable_unprepare(priv->clk_bus);
++
++	if (priv->rst_debug)
++		reset_control_assert(priv->rst_debug);
++	if (priv->rst_sram)
++		reset_control_assert(priv->rst_sram);
++	reset_control_assert(priv->rst_cfg);
++
++	pm_runtime_put(priv->dev);
++
++	return 0;
++}
++EXPORT_SYMBOL_IF_KUNIT(sunxi_rproc_unprepare);
++
++VISIBLE_IF_KUNIT
++int sunxi_rproc_start(struct rproc *rproc)
++{
++	struct sunxi_rproc *priv = rproc->priv;
++	const struct sunxi_rproc_cfg *cfg = priv->cfg;
++	int ret;
++
++	dev_dbg(priv->dev, "Starting %s core at entry 0x%llx\n",
++		cfg->name, (u64)rproc->bootaddr);
++
++	if (rproc->bootaddr > U32_MAX)
++		return -EINVAL;
++
++	/* Program the reset vector and flush it before releasing the core */
++	writel((u32)rproc->bootaddr, priv->cfg_va + cfg->boot_reg_offset);
++	readl(priv->cfg_va + cfg->boot_reg_offset);
++
++	ret = reset_control_deassert(priv->rst_core);
++	if (ret) {
++		dev_err(priv->dev, "failed to release core reset: %d\n", ret);
++		return ret;
++	}
++
++	if (priv->crash_irq > 0 &&
++	    !test_and_set_bit(SUNXI_RPROC_CRASH_IRQ_ARMED, &priv->flags))
++		enable_irq(priv->crash_irq);
++
++	return 0;
++}
++EXPORT_SYMBOL_IF_KUNIT(sunxi_rproc_start);
++
++static int sunxi_rproc_stop(struct rproc *rproc)
++{
++	struct sunxi_rproc *priv = rproc->priv;
++	const struct sunxi_rproc_cfg *cfg = priv->cfg;
++
++	dev_dbg(priv->dev, "Halting %s core...\n", cfg->name);
++
++	/* Assert reset so the core stops executing */
++	reset_control_assert(priv->rst_core);
++
++	if (priv->crash_irq > 0 &&
++	    test_and_clear_bit(SUNXI_RPROC_CRASH_IRQ_ARMED, &priv->flags))
++		disable_irq(priv->crash_irq);
++
++	return 0;
++}
++
++/*
++ * Kick payloads must outlive sunxi_rproc_kick(): with txdone_poll the mailbox
++ * core queues the message *pointer* when a previous request is still active
++ * and reads it later from the poll timer. Use immutable static storage, one
++ * entry per vring, so nothing is rewritten while queued.
++ */
++static const u32 sunxi_rproc_kick_msg[2] = { 0, 1 };
++
++VISIBLE_IF_KUNIT
++void sunxi_rproc_kick(struct rproc *rproc, int vqid)
++{
++	struct sunxi_rproc *priv = rproc->priv;
++	int ret;
++
++	if (!priv->mbox_chan)
++		return;
++
++	ret = mbox_send_message(priv->mbox_chan,
++				(void *)&sunxi_rproc_kick_msg[vqid & 1]);
++	if (ret < 0)
++		dev_err_ratelimited(priv->dev, "failed to send mailbox kick: %d\n", ret);
++}
++EXPORT_SYMBOL_IF_KUNIT(sunxi_rproc_kick);
++
++static int sunxi_rproc_da_to_sys(struct sunxi_rproc *priv, u64 da,
++				 size_t len, u64 *sys, bool *is_iomem)
++{
++	const struct sunxi_rproc_cfg *cfg = priv->cfg;
++	size_t i;
++
++	if (cfg->att) {
++		for (i = 0; i < cfg->att_size; i++) {
++			const struct sunxi_rproc_att *att = &cfg->att[i];
++
++			if (da >= att->da && (da + len) <= (att->da + att->size)) {
++				*sys = att->sa + (da - att->da);
++				if (is_iomem)
++					*is_iomem = !!(att->flags & ATT_IOMEM);
++				return 0;
++			}
++		}
++	}
++
++	return -ENOENT;
++}
++
++VISIBLE_IF_KUNIT
++void *sunxi_rproc_da_to_va(struct rproc *rproc, u64 da, size_t len, bool *is_iomem)
++{
++	struct sunxi_rproc *priv = rproc->priv;
++	u64 sys;
++
++	/*
++	 * Reject zero length and any da+len combination that overflows u64.
++	 * A crafted ELF with da near U64_MAX could wrap da+len to a small value,
++	 * bypassing upper-bound checks and allowing arbitrary kernel memory
++	 * to be mapped during firmware loading.
++	 */
++	if (len == 0 || da > U64_MAX - len)
++		return NULL;
++
++	/*
++	 * 1. Translate core-local device addresses (DA) to system bus
++	 * addresses (Host PA) using the SoC address translation table (ATT).
++	 * If the DA matches an ATT entry, sys is a system bus address.
++	 * If none of the driver's mapped windows cover it, return NULL
++	 * rather than falling through to compare DA against Host PAs.
++	 */
++	if (sunxi_rproc_da_to_sys(priv, da, len, &sys, is_iomem) == 0) {
++		if (priv->r_sram_va && sys >= priv->r_sram_phys &&
++		    (sys + len) <= (priv->r_sram_phys + priv->r_sram_size))
++			return (__force void *)(priv->r_sram_va + (sys - priv->r_sram_phys));
++
++		if (priv->r_sram1_va && sys >= priv->r_sram1_phys &&
++		    (sys + len) <= (priv->r_sram1_phys + priv->r_sram1_size))
++			return (__force void *)(priv->r_sram1_va + (sys - priv->r_sram1_phys));
++
++		return NULL;
++	}
++
++	/*
++	 * Everything else (DRAM firmware, trace, vrings and buffers) is a
++	 * registered carveout: rproc_da_to_va() looks it up after this returns NULL.
++	 */
++	return NULL;
++}
++EXPORT_SYMBOL_IF_KUNIT(sunxi_rproc_da_to_va);
++
++static int sunxi_rproc_parse_fw(struct rproc *rproc, const struct firmware *fw)
++{
++	int ret;
++
++	ret = rproc_elf_load_rsc_table(rproc, fw);
++	if (ret == -EINVAL) {
++		dev_dbg(rproc->dev.parent, "no resource table found in ELF\n");
++		return 0;
++	}
++	return ret;
++}
++
++VISIBLE_IF_KUNIT
++const struct rproc_ops sunxi_rproc_ops = {
++	.prepare        = sunxi_rproc_prepare,
++	.unprepare      = sunxi_rproc_unprepare,
++	.start          = sunxi_rproc_start,
++	.stop           = sunxi_rproc_stop,
++	.kick           = sunxi_rproc_kick,
++	.da_to_va       = sunxi_rproc_da_to_va,
++	.get_boot_addr  = rproc_elf_get_boot_addr,
++	.load           = rproc_elf_load_segments,
++	.parse_fw       = sunxi_rproc_parse_fw,
++	.find_loaded_rsc_table = rproc_elf_find_loaded_rsc_table,
++	.sanity_check   = rproc_elf_sanity_check,
++	.coredump       = rproc_coredump,
++};
++EXPORT_SYMBOL_IF_KUNIT(sunxi_rproc_ops);
++
++static int sunxi_rproc_register_mem(struct platform_device *pdev, struct rproc *rproc)
++{
++	struct device *dev = &pdev->dev;
++	struct sunxi_rproc *priv = rproc->priv;
++	struct resource *res;
++
++	priv->cfg_va = devm_platform_ioremap_resource_byname(pdev, "cfg");
++	if (IS_ERR(priv->cfg_va))
++		return dev_err_probe(dev, PTR_ERR(priv->cfg_va), "failed to map 'cfg'\n");
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "r_sram");
++	if (!res)
++		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "sram");
++	if (!res)
++		return dev_err_probe(dev, -EINVAL, "missing sram resource\n");
++	priv->r_sram_va = devm_ioremap_resource_wc(dev, res);
++	if (IS_ERR(priv->r_sram_va))
++		return dev_err_probe(dev, PTR_ERR(priv->r_sram_va), "failed to map sram\n");
++	priv->r_sram_phys = res->start;
++	priv->r_sram_size = resource_size(res);
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "r_sram1");
++	if (res) {
++		priv->r_sram1_va = devm_ioremap_resource_wc(dev, res);
++		if (IS_ERR(priv->r_sram1_va))
++			return dev_err_probe(dev, PTR_ERR(priv->r_sram1_va), "failed to map 'r_sram1'\n");
++		priv->r_sram1_phys = res->start;
++		priv->r_sram1_size = resource_size(res);
++	}
++
++	/*
++	 * The remap register sits in the PRCM block and is shared with the DSP,
++	 * so map it without claiming the region.
++	 */
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "remap");
++	if (res) {
++		priv->remap_va = devm_ioremap(dev, res->start, resource_size(res));
++		if (!priv->remap_va)
++			return dev_err_probe(dev, -ENOMEM, "failed to map 'remap'\n");
++	}
++
++	return 0;
++}
++
++static int sunxi_rproc_parse_memory_regions(struct sunxi_rproc *priv)
++{
++	struct device *dev = priv->dev;
++	struct device_node *np = dev->of_node;
++	int i, count;
++
++	count = of_reserved_mem_region_count(np);
++	if (count <= 0)
++		return 0;
++	if (count > SUNXI_RPROC_MAX_RMEM)
++		return dev_err_probe(dev, -EINVAL, "too many memory-region entries (%d)\n",
++				     count);
++
++	/* memory-region[0] is the default DMA pool for vrings and vdev buffers */
++	if (!of_reserved_mem_device_init(dev))
++		priv->has_reserved_mem = true;
++
++	for (i = 0; i < count; i++) {
++		struct sunxi_rproc_rmem *rmem = &priv->rmem[i];
++		struct resource res;
++		int ret;
++
++		ret = of_reserved_mem_region_to_resource(np, i, &res);
++		if (ret)
++			return dev_err_probe(dev, ret, "invalid memory-region %d\n", i);
++
++		if (of_property_read_string_index(np, "memory-region-names", i, &rmem->name))
++			rmem->name = devm_kasprintf(dev, GFP_KERNEL, "rmem%d", i);
++		if (!rmem->name)
++			return -ENOMEM;
++
++		rmem->phys = res.start;
++		rmem->size = resource_size(&res);
++
++		/* A pool placed on the core's SRAM reuses the existing mapping */
++		if (priv->r_sram1_va && rmem->phys == priv->r_sram1_phys &&
++		    rmem->size <= priv->r_sram1_size) {
++			rmem->va = (__force void *)priv->r_sram1_va;
++			rmem->is_iomem = true;
++		} else if (priv->r_sram_va && rmem->phys == priv->r_sram_phys &&
++			   rmem->size <= priv->r_sram_size) {
++			rmem->va = (__force void *)priv->r_sram_va;
++			rmem->is_iomem = true;
++		} else {
++			/* Same attribute as the DMA pool, so no WB/WC alias */
++			rmem->va = devm_memremap(dev, rmem->phys, rmem->size, MEMREMAP_WC);
++			if (IS_ERR(rmem->va))
++				return dev_err_probe(dev, PTR_ERR(rmem->va),
++						     "failed to map %s\n", rmem->name);
++		}
++
++		priv->num_rmem++;
++	}
++
++	return 0;
++}
++
++static void sunxi_rproc_free_mbox(struct sunxi_rproc *priv)
++{
++	if (priv->mbox_chan)
++		mbox_free_channel(priv->mbox_chan);
++	priv->mbox_chan = NULL;
++
++	/* No rx callback can queue the work any more once the channel is freed */
++	cancel_work_sync(&priv->vq_work);
++}
++
++static int sunxi_rproc_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	const char *fw_name = "riscv-firmware.elf";
++	struct sunxi_rproc *priv;
++	struct rproc *rproc;
++	int crash_irq;
++	int ret;
++
++	of_property_read_string(dev->of_node, "firmware-name", &fw_name);
++
++	rproc = devm_rproc_alloc(dev, dev_name(dev), &sunxi_rproc_ops,
++				 fw_name, sizeof(*priv));
++	if (!rproc)
++		return -ENOMEM;
++
++	ret = dma_set_coherent_mask(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to set 32-bit DMA coherent mask\n");
++
++	priv = rproc->priv;
++	mutex_init(&priv->vq_lock);
++	priv->rproc = rproc;
++	priv->dev = dev;
++	priv->cfg = of_device_get_match_data(dev);
++	if (!priv->cfg)
++		return -ENODEV;
++
++	/*
++	 * The core and its SRAM sit in two PPU power domains. With more than one
++	 * domain the driver core does not attach them, so do it here; runtime PM
++	 * of this device then powers both, from prepare() to unprepare().
++	 */
++	ret = devm_pm_domain_attach_list(dev, NULL, &priv->pd_list);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "failed to attach power domains\n");
++
++	ret = devm_pm_runtime_enable(dev);
++	if (ret)
++		return ret;
++
++	/* 1. Clocks */
++	priv->clk_bus = devm_clk_get(dev, "bus");
++	if (IS_ERR(priv->clk_bus))
++		return dev_err_probe(dev, PTR_ERR(priv->clk_bus), "failed to get 'bus' clock\n");
++
++	priv->clk_core = devm_clk_get(dev, "core");
++	if (IS_ERR(priv->clk_core))
++		return dev_err_probe(dev, PTR_ERR(priv->clk_core), "failed to get 'core' clock\n");
++
++	priv->clk_sram = devm_clk_get_optional(dev, "sram");
++	if (IS_ERR(priv->clk_sram))
++		return dev_err_probe(dev, PTR_ERR(priv->clk_sram), "failed to get 'sram' clock\n");
++
++	/* 2. Resets */
++	priv->rst_cfg = devm_reset_control_get_optional_exclusive(dev, "cfg");
++	if (IS_ERR(priv->rst_cfg))
++		return dev_err_probe(dev, PTR_ERR(priv->rst_cfg), "failed to get 'cfg' reset\n");
++
++	priv->rst_core = devm_reset_control_get_exclusive(dev, "core");
++	if (IS_ERR(priv->rst_core))
++		return dev_err_probe(dev, PTR_ERR(priv->rst_core), "failed to get 'core' reset\n");
++
++	priv->rst_sram = devm_reset_control_get_optional_exclusive(dev, "sram");
++	if (IS_ERR(priv->rst_sram))
++		return dev_err_probe(dev, PTR_ERR(priv->rst_sram), "failed to get 'sram' reset\n");
++
++	priv->rst_debug = devm_reset_control_get_optional_exclusive(dev, "debug");
++	if (IS_ERR(priv->rst_debug))
++		return dev_err_probe(dev, PTR_ERR(priv->rst_debug),
++				     "failed to get 'debug' reset\n");
++
++	/* 3. Memory Windows (TCM, SRAM, CFG) */
++	ret = sunxi_rproc_register_mem(pdev, rproc);
++	if (ret)
++		return ret;
++
++	/* 4. Dynamic Reserved Memory Carveouts & DMA Pools from Device Tree */
++	ret = sunxi_rproc_parse_memory_regions(priv);
++	if (ret)
++		goto err_mem_release;
++
++	/* 5. Optional Hardware Crash Notification IRQ */
++	crash_irq = platform_get_irq_byname_optional(pdev, "crash");
++	if (crash_irq > 0) {
++		ret = devm_request_threaded_irq(dev, crash_irq, NULL,
++						sunxi_rproc_crash_handler,
++						IRQF_ONESHOT | IRQF_NO_AUTOEN,
++						"sunxi-rproc-crash",
++						priv);
++		if (ret)
++			dev_warn(dev, "failed to request crash IRQ %d: %d\n", crash_irq, ret);
++		else
++			priv->crash_irq = crash_irq;
++	}
++
++	/* 6. Mailbox IPC Client (optional: allows standalone mode if omitted) */
++	INIT_WORK(&priv->vq_work, sunxi_rproc_vq_work);
++	priv->vq_subdev.start = sunxi_rproc_vq_subdev_start;
++	priv->vq_subdev.stop = sunxi_rproc_vq_subdev_stop;
++
++	if (dev->of_node && of_property_present(dev->of_node, "mboxes")) {
++		priv->workqueue = devm_alloc_ordered_workqueue(dev, "%s", WQ_HIGHPRI,
++							       dev_name(dev));
++		if (!priv->workqueue) {
++			ret = -ENOMEM;
++			goto err_mem_release;
++		}
++
++		priv->cl.dev = dev;
++		priv->cl.rx_callback = sunxi_rproc_mb_rx_callback;
++		priv->cl.tx_block = false;
++		priv->cl.knows_txdone = false;
++
++		/* One channel carries kicks to the core and notifications from it */
++		priv->mbox_chan = mbox_request_channel(&priv->cl, 0);
++		if (IS_ERR(priv->mbox_chan)) {
++			ret = dev_err_probe(dev, PTR_ERR(priv->mbox_chan),
++					    "failed to request mailbox\n");
++			priv->mbox_chan = NULL;
++			goto err_mem_release;
++		}
++	} else {
++		dev_dbg(dev, "no mboxes configured; operating in standalone mode\n");
++	}
++
++	platform_set_drvdata(pdev, rproc);
++
++	ret = rproc_add(rproc);
++	if (ret) {
++		dev_err(dev, "failed to register rproc device: %d\n", ret);
++		goto err_mbox_release;
++	}
++	rproc_add_subdev(rproc, &priv->vq_subdev);
++
++	return 0;
++
++err_mbox_release:
++	sunxi_rproc_free_mbox(priv);
++err_mem_release:
++	if (priv->has_reserved_mem)
++		of_reserved_mem_device_release(dev);
++	return ret;
++}
++
++static void sunxi_rproc_remove(struct platform_device *pdev)
++{
++	struct rproc *rproc = platform_get_drvdata(pdev);
++	struct sunxi_rproc *priv = rproc->priv;
++
++	/*
++	 * rproc_del() stops the core and removes the virtio devices, which may
++	 * still kick, so the mailbox must outlive it.
++	 */
++	rproc_del(rproc);
++	rproc_remove_subdev(rproc, &priv->vq_subdev);
++
++	sunxi_rproc_free_mbox(priv);
++
++	if (priv->has_reserved_mem)
++		of_reserved_mem_device_release(&pdev->dev);
++}
++
++static const struct of_device_id sunxi_rproc_of_match[] = {
++	/*
++	 * A523, A527, and T527 are the same silicon die (sun55i family).
++	 * Use a single compatible string per upstream DT binding policy.
++	 */
++	{ .compatible = "allwinner,sun55i-a523-rproc", .data = &sun55i_riscv_cfg },
++	{ .compatible = "allwinner,sun60i-a733-rproc", .data = &sun60i_e902_cfg },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, sunxi_rproc_of_match);
++
++static struct platform_driver sunxi_rproc_driver = {
++	.probe = sunxi_rproc_probe,
++	.remove = sunxi_rproc_remove,
++	.driver = {
++		.name = DRIVER_NAME,
++		.of_match_table = sunxi_rproc_of_match,
++	},
++};
++module_platform_driver(sunxi_rproc_driver);
++
++MODULE_AUTHOR("Allwinner Technology Co., Ltd.");
++MODULE_AUTHOR("Tim Michals <tcmichals@gmail.com>");
++MODULE_DESCRIPTION("Allwinner XuanTie E906 RISC-V Remoteproc Driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/remoteproc/sunxi_rproc.h b/drivers/remoteproc/sunxi_rproc.h
+new file mode 100644
+index 0000000..4214165
+--- /dev/null
++++ b/drivers/remoteproc/sunxi_rproc.h
+@@ -0,0 +1,127 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _SUNXI_RPROC_H_
++#define _SUNXI_RPROC_H_
++
++#include <linux/clk.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/mailbox_client.h>
++#include <linux/mutex.h>
++#include <linux/pm_domain.h>
++#include <linux/remoteproc.h>
++#include <linux/reset.h>
++#include <linux/workqueue.h>
++
++/*
++ * XuanTie E906 view of its two SRAM spaces (Allwinner sun55iw3 vendor DT
++ * "memory-mappings"). DRAM is seen 1:1 from 0x40040000 up, and 0x20000 is
++ * the HiFi4 DSP RAM (also 1:1); neither goes through this table.
++ */
++#define E906_SRAM_SPACE0_DA		0x3ffc0000UL
++#define E906_SRAM_SPACE1_DA		0x40000000UL
++
++/* Allwinner A523/A527/T527 System Bus (Host Physical) Addresses & Window Sizes */
++#define SUN55I_SRAM_SPACE0_SYS		0x07280000UL
++#define SUN55I_SRAM_SPACE0_SIZE		0x00040000UL /* 256 KB */
++#define SUN55I_SRAM_SPACE1_SYS		0x072c0000UL
++#define SUN55I_SRAM_SPACE1_SIZE		0x00040000UL /* 256 KB */
++
++/* Allwinner A733 (sun60i) System Bus (Host Physical) Addresses & Window Sizes */
++#define SUN60I_SRAM_A2_SYS		0x00040000UL
++#define SUN60I_SRAM_A2_SIZE		0x00034000UL /* 208 KB (0x00040000 - 0x00073FFF) */
++
++/* Address Translation Table flags */
++#define ATT_IOMEM			BIT(30)
++
++struct sunxi_rproc_att {
++	u64 da;
++	u64 sa;
++	size_t size;
++	int flags;
++};
++
++/* XuanTie CFG Block Register Offsets */
++#define E906_CTRL_REG			0x0000
++#define E906_STA_ADD_REG		0x0204
++#define E902_STA_ADD_REG		0x0204
++
++/* Remap Control Register (offset 0x364 in PRCM_R_CCU / MCU_CCU) */
++/* Bit 0: 0 = local RAM for MCU; 1 = share for system */
++#define SUNXI_REMAP_MCU_RAM_BIT		BIT(0)
++/* Bit 1: 0 = SRAMA3_2 not shared; 1 = share for MCU_SYS */
++#define SUNXI_REMAP_SRAMA3_2_BIT	BIT(1)
++
++#define SUNXI_RPROC_MAX_RMEM		3
++#define SUNXI_RPROC_CRASH_IRQ_ARMED	0
++
++struct sunxi_rproc_rmem {
++	const char *name;
++	void *va;
++	phys_addr_t phys;
++	size_t size;
++	bool is_iomem;
++};
++
++struct sunxi_rproc_cfg {
++	const char *name;
++	const struct sunxi_rproc_att *att;
++	size_t att_size;
++	u32 boot_reg_offset;
++};
++
++struct sunxi_rproc {
++	struct rproc *rproc;
++	struct device *dev;
++	const struct sunxi_rproc_cfg *cfg;
++
++	/* CCU Clocks & Resets */
++	struct clk *clk_bus;
++	struct clk *clk_core;
++	struct clk *clk_sram;
++	struct reset_control *rst_cfg;
++	struct reset_control *rst_core;
++	struct reset_control *rst_sram;
++	struct reset_control *rst_debug;
++
++	/* Hardware Memory Windows (Dedicated SRAM, Switchable SRAM, Remap) */
++	void __iomem *cfg_va;
++
++	void __iomem *remap_va;
++
++	void __iomem *r_sram_va;
++	phys_addr_t r_sram_phys;
++	size_t r_sram_size;
++
++	void __iomem *r_sram1_va;
++	phys_addr_t r_sram1_phys;
++	size_t r_sram1_size;
++
++	/* Reserved Memory & Mailbox State */
++	struct sunxi_rproc_rmem rmem[SUNXI_RPROC_MAX_RMEM];
++	unsigned int num_rmem;
++	unsigned long flags;
++	bool has_reserved_mem;
++	int crash_irq;
++	struct mbox_client cl;
++	struct mbox_chan *mbox_chan;
++	struct workqueue_struct *workqueue;
++	struct mutex vq_lock;
++	bool vq_enabled;
++	struct work_struct vq_work;
++	struct rproc_subdev vq_subdev;
++	struct dev_pm_domain_list *pd_list;
++};
++
++#if IS_ENABLED(CONFIG_KUNIT)
++extern const struct sunxi_rproc_cfg sun55i_riscv_cfg;
++extern const struct rproc_ops sunxi_rproc_ops;
++
++int sunxi_rproc_prepare(struct rproc *rproc);
++int sunxi_rproc_unprepare(struct rproc *rproc);
++int sunxi_rproc_start(struct rproc *rproc);
++void sunxi_rproc_kick(struct rproc *rproc, int vqid);
++void sunxi_rproc_mb_rx_callback(struct mbox_client *cl, void *data);
++void *sunxi_rproc_da_to_va(struct rproc *rproc, u64 da, size_t len, bool *is_iomem);
++#endif
++
++#endif /* _SUNXI_RPROC_H_ */
