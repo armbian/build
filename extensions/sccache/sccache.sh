@@ -19,8 +19,9 @@
 # Enable explicitly via ENABLE_EXTENSIONS=sccache; the legacy USE_CCACHE
 # toggle enables no backend.
 #
-# Mutually exclusive with extensions/ccache.sh: each backend registers in
-# COMPILE_CACHE_BACKENDS and core rejects more than one.
+# Mutually exclusive with extensions/ccache.sh: core rejects a second backend.
+
+register_compile_cache_backend "sccache"
 
 declare -g SCCACHE_VERSION=${SCCACHE_VERSION:-0.23.0} # https://github.com/mozilla/sccache/releases
 
@@ -254,8 +255,6 @@ function _ext_sccache_host_triple() {
 # extension config to settle, early enough for ${CCACHE} substitution
 # inside run_*_make_internal to see the exported value.
 function compile_prepare_vars__sccache() {
-	COMPILE_CACHE_BACKENDS+=("sccache")
-
 	# Core prefixes ${CCACHE} to the compiler for kernel, u-boot, ATF and Crust.
 	export CCACHE="sccache"
 	if [[ -n "${__ext_sccache_bin_dir}" ]]; then
