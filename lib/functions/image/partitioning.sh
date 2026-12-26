@@ -326,6 +326,8 @@ function prepare_partitions() {
 
 	# stage: create fs, mount partitions, create fstab
 	rm -f "${SDCARD}/etc/fstab"
+	# This stage runs with the build umask (002). Files in the rootfs must not be group-writable.
+	run_host_command_logged install -m 644 /dev/null "${SDCARD}/etc/fstab"
 
 	declare root_part_uuid="uninitialized"
 
@@ -549,6 +551,7 @@ function prepare_partitions() {
 				run_host_command_logged mkimage -C none -A arm -T script -d "${SDCARD}/boot/boot.cmd" "${SDCARD}/boot/${BOOTSCRIPT_OUTPUT}"
 				;;
 		esac
+		run_host_command_logged chmod 644 "${SDCARD}/boot/${BOOTSCRIPT_OUTPUT}"
 	fi
 
 	# complement extlinux config if it exists; remove armbianEnv in this case.
