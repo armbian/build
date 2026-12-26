@@ -358,7 +358,7 @@ function post_family_tweaks_bsp__cubie_a7a_e902_fan() {
 	local tool_dir="${SRC}/cache/xpack-riscv-none-elf-gcc-15.2.0-1"
 	local tool_bin="${tool_dir}/bin/riscv-none-elf-"
 	local fw_dir="${SRC}/packages/bsp/radxa-cubie-a7a-e902-fan"
-	local build_dir="${SRC}/cache/e902-fan-build"
+	local build_dir="${WORKDIR}/e902-fan-build"
 	local tool_suffix tool_archive tool_url expected_sha
 
 	case "$(uname -m)" in
