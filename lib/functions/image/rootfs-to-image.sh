@@ -80,6 +80,18 @@ function create_image_from_sdcard_rootfs() {
 		run_host_command_logged rsync -aHWXh --info=progress0,stats1 "$SDCARD/boot" "$MOUNT" # ext4
 	fi
 
+	# A tool that cannot read the root (btrfs, LUKS) writes armbian-preset.conf to the boot partition.
+	# This file tells it that the image reads the preset there at boot (armbian-boot-preset).
+	if [[ -f "${SDCARD}/usr/lib/armbian/armbian-boot-preset" ]]; then
+		declare boot_dir
+		for boot_dir in "${MOUNT}/boot" "${MOUNT}/boot/efi" "${MOUNT}/boot/firmware"; do
+			if mountpoint -q "${boot_dir}"; then
+				display_alert "Boot preset marker" "${boot_dir#"${MOUNT}"}/armbian-preset.supported" "debug"
+				echo "1" > "${boot_dir}/armbian-preset.supported"
+			fi
+		done
+	fi
+
 	call_extension_method "pre_update_initramfs" "config_pre_update_initramfs" <<- 'PRE_UPDATE_INITRAMFS'
 		*allow config to hack into the initramfs create process*
 		Called after rsync has synced both `/root` and `/root` on the target, but before calling `update_initramfs`.
