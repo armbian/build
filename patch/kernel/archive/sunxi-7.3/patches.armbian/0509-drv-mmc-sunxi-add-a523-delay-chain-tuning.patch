@@ -11,14 +11,18 @@ DDR50 keeps using the 2x timing mode and its phase settings: the
 sampling scan finds no working delay at all in DDR mode, while the
 phase table works, and both were checked on a Cubie A5E.
 
+On the Cubie A5E, restore reliable SDIO writes after tuning.
+The host can report an end-bit error after the card accepts a write.
+Keep this workaround local to the onboard SDIO host.
+
 Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
 Signed-off-by: Shivam Maurya <54358380+shvmm@users.noreply.github.com>
 ---
- drivers/mmc/host/sunxi-mmc.c | 175 +++++++++++++++++++++++++++++++++--
- 1 file changed, 168 insertions(+), 7 deletions(-)
+ drivers/mmc/host/sunxi-mmc.c | 204 +++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 197 insertions(+), 7 deletions(-)
 
 diff --git a/drivers/mmc/host/sunxi-mmc.c b/drivers/mmc/host/sunxi-mmc.c
-index 86bb4bc..e0bb326 100644
+index 86bb4bc..8354f36 100644
 --- a/drivers/mmc/host/sunxi-mmc.c
 +++ b/drivers/mmc/host/sunxi-mmc.c
 @@ -71,6 +71,7 @@
@@ -52,17 +56,18 @@ index 86bb4bc..e0bb326 100644
  
  	/* does the IP block support autocalibration? */
  	bool can_calibrate;
-@@ -323,6 +333,9 @@ struct sunxi_mmc_host {
+@@ -323,6 +333,10 @@ struct sunxi_mmc_host {
  	/* vqmmc */
  	bool		vqmmc_enabled;
  
 +	u32		sample_delay;
 +	bool		tuning;
++	bool		cycle_sdio_timing;
 +
  	/* timings */
  	bool		use_new_timings;
  };
-@@ -489,7 +502,11 @@ static void sunxi_mmc_send_manual_stop(struct sunxi_mmc_host *host,
+@@ -489,7 +503,11 @@ static void sunxi_mmc_send_manual_stop(struct sunxi_mmc_host *host,
  			   1, 1000000);
  
  	if (!(ri & SDXC_COMMAND_DONE) || (ri & SDXC_INTERRUPT_ERROR_BIT)) {
@@ -75,7 +80,7 @@ index 86bb4bc..e0bb326 100644
  		if (req->stop)
  			req->stop->error = -ETIMEDOUT;
  	} else {
-@@ -659,7 +676,11 @@ static irqreturn_t sunxi_mmc_handle_manual_stop(int irq, void *dev_id)
+@@ -659,7 +677,11 @@ static irqreturn_t sunxi_mmc_handle_manual_stop(int irq, void *dev_id)
  		return IRQ_HANDLED;
  	}
  
@@ -88,7 +93,7 @@ index 86bb4bc..e0bb326 100644
  
  	/*
  	 * We will never have more than one outstanding request,
-@@ -813,6 +834,71 @@ static void sunxi_mmc_set_timing_phase(struct sunxi_mmc_host *host,
+@@ -813,6 +835,71 @@ static void sunxi_mmc_set_timing_phase(struct sunxi_mmc_host *host,
  	mmc_writel(host, REG_SD_NTSR, rval);
  }
  
@@ -160,7 +165,7 @@ index 86bb4bc..e0bb326 100644
  static int sunxi_mmc_clk_set_rate(struct sunxi_mmc_host *host,
  				  struct mmc_ios *ios)
  {
-@@ -889,7 +975,10 @@ static int sunxi_mmc_clk_set_rate(struct sunxi_mmc_host *host,
+@@ -889,7 +976,10 @@ static int sunxi_mmc_clk_set_rate(struct sunxi_mmc_host *host,
  	if (host->use_new_timings) {
  		/* Don't touch the delay bits */
  		rval = mmc_readl(host, REG_SD_NTSR);
@@ -172,7 +177,7 @@ index 86bb4bc..e0bb326 100644
  		mmc_writel(host, REG_SD_NTSR, rval);
  	}
  
-@@ -900,9 +989,13 @@ static int sunxi_mmc_clk_set_rate(struct sunxi_mmc_host *host,
+@@ -900,9 +990,13 @@ static int sunxi_mmc_clk_set_rate(struct sunxi_mmc_host *host,
  
  	sunxi_mmc_set_timing_phase(host, ios, rate);
  
@@ -189,7 +194,7 @@ index 86bb4bc..e0bb326 100644
  
  	/*
  	 * FIXME:
-@@ -1146,6 +1239,7 @@ static void sunxi_mmc_request(struct mmc_host *mmc, struct mmc_request *mrq)
+@@ -1146,6 +1240,7 @@ static void sunxi_mmc_request(struct mmc_host *mmc, struct mmc_request *mrq)
  	if (data) {
  		mmc_writel(host, REG_BLKSZ, data->blksz);
  		mmc_writel(host, REG_BCNTR, data->blksz * data->blocks);
@@ -197,7 +202,7 @@ index 86bb4bc..e0bb326 100644
  		sunxi_mmc_start_dma(host, data);
  	}
  
-@@ -1165,6 +1259,59 @@ static int sunxi_mmc_card_busy(struct mmc_host *mmc)
+@@ -1165,6 +1260,82 @@ static int sunxi_mmc_card_busy(struct mmc_host *mmc)
  	return !!(mmc_readl(host, REG_STAS) & SDXC_CARD_DATA_BUSY);
  }
  
@@ -212,11 +217,29 @@ index 86bb4bc..e0bb326 100644
 +	return true;
 +}
 +
++/*
++ * The A5E can report end-bit errors after CMD19 even when the card
++ * accepts the first CMD53 write. Cycle the timing selector while idle
++ * and restore 1x mode before the next request. Keep the selected tap.
++ */
++static void sunxi_mmc_cycle_sdio_timing(struct sunxi_mmc_host *host)
++{
++	u32 ntsr = mmc_readl(host, REG_SD_NTSR);
++
++	mmc_writel(host, REG_SD_NTSR, ntsr | SDXC_2X_TIMING_MODE);
++	mmc_readl(host, REG_SD_NTSR);
++	mmc_writel(host, REG_SD_NTSR, ntsr);
++	mmc_readl(host, REG_SD_NTSR);
++}
++
 +static int sunxi_mmc_execute_tuning(struct mmc_host *mmc, u32 opcode)
 +{
 +	struct sunxi_mmc_host *host = mmc_priv(mmc);
 +	unsigned int delay, start = 0, len = 0, best_start = 0, best_len = 0;
 +	u32 old_delay = host->sample_delay;
++
++	if (!sunxi_mmc_timing_needs_tuning(host, &mmc->ios))
++		return 0;
 +
 +	host->tuning = true;
 +
@@ -251,13 +274,18 @@ index 86bb4bc..e0bb326 100644
 +		host->sample_delay, best_len);
 +	sunxi_mmc_set_sample_delay(host, host->sample_delay);
 +
++	if (host->cycle_sdio_timing &&
++	    (mmc->ios.timing == MMC_TIMING_UHS_SDR50 ||
++	     mmc->ios.timing == MMC_TIMING_UHS_SDR104))
++		sunxi_mmc_cycle_sdio_timing(host);
++
 +	return 0;
 +}
 +
  static const struct mmc_host_ops sunxi_mmc_ops = {
  	.request	 = sunxi_mmc_request,
  	.set_ios	 = sunxi_mmc_set_ios,
-@@ -1176,6 +1323,18 @@ static const struct mmc_host_ops sunxi_mmc_ops = {
+@@ -1176,6 +1347,18 @@ static const struct mmc_host_ops sunxi_mmc_ops = {
  	.card_busy	 = sunxi_mmc_card_busy,
  };
  
@@ -276,7 +304,7 @@ index 86bb4bc..e0bb326 100644
  static const struct sunxi_mmc_clk_delay sunxi_mmc_clk_delays[] = {
  	[SDXC_CLK_400K]		= { .output = 180, .sample = 180 },
  	[SDXC_CLK_25M]		= { .output = 180, .sample =  75 },
-@@ -1281,6 +1440,7 @@ static const struct sunxi_mmc_cfg sun55i_a523_cfg = {
+@@ -1281,6 +1464,7 @@ static const struct sunxi_mmc_cfg sun55i_a523_cfg = {
  	.mask_data0 = true,
  	.needs_new_timings = true,
  	.timings = sun55i_a523_timings,
@@ -284,11 +312,16 @@ index 86bb4bc..e0bb326 100644
  };
  
  static const struct sunxi_mmc_cfg sun50i_a100_emmc_cfg = {
-@@ -1508,7 +1668,8 @@ static int sunxi_mmc_probe(struct platform_device *pdev)
+@@ -1508,7 +1692,13 @@ static int sunxi_mmc_probe(struct platform_device *pdev)
  		host->use_new_timings = true;
  	}
  
 -	mmc->ops		= &sunxi_mmc_ops;
++	host->cycle_sdio_timing = host->cfg == &sun55i_a523_cfg &&
++		device_property_read_bool(&pdev->dev, "non-removable") &&
++		device_property_read_bool(&pdev->dev, "cap-sdio-irq") &&
++		of_machine_is_compatible("radxa,cubie-a5e");
++
 +	mmc->ops		= host->cfg->can_tune ? &sunxi_mmc_tuning_ops :
 +							&sunxi_mmc_ops;
  	mmc->max_blk_count	= 8192;
