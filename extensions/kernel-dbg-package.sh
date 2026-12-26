@@ -5,7 +5,7 @@
 # This file is a part of the Armbian Build Framework
 # https://github.com/armbian/build/
 
-# @description Builds `linux-image-<BRANCH>-<LINUXFAMILY>-dbg` with the unstripped vmlinux, for crash, drgn and gdb on kdump vmcores and the live kernel. With `KERNEL_DBG_MODULES` (`all`, or module names such as `dwmac_meson stmmac`) also `linux-modules-<BRANCH>-<LINUXFAMILY>-dbg` with debug info of those modules. Each debug package installs only next to the exact kernel build it came from.
+# @description Builds `linux-image-<BRANCH>-<LINUXFAMILY>-dbg` with the unstripped vmlinux, for crash, drgn and gdb on kdump vmcores and, except on 32-bit ARM, the live kernel. With `KERNEL_DBG_MODULES` (`all`, or module names such as `dwmac_meson stmmac`) also `linux-modules-<BRANCH>-<LINUXFAMILY>-dbg` with debug info of those modules. Each debug package installs only next to the exact kernel build it came from.
 
 # Usage: ENABLE_EXTENSIONS="kernel-dbg-package" [KERNEL_DBG_MODULES="all" | "mod1 mod2"]
 #
@@ -13,7 +13,11 @@
 # linux-image provides linux-image-<BRANCH>-<LINUXFAMILY>-build at that version.
 # The debug packages depend on it. Reversioning rewrites only the Version: field.
 # Some inputs move symbol addresses and leave the sources unchanged.
-# The version hashes them too: compiler, linker, KERNEL_EXTRA_CFLAGS, make-time hooks.
+# The version hashes them too: compiler, linker, pahole, KERNEL_EXTRA_CFLAGS, make-time hooks.
+#
+# The extension enables PROC_KCORE, DEBUG_KERNEL and KALLSYMS_ALL in the kernel.
+# It does not enable kexec or CRASH_DUMP, and kdump needs them to save a vmcore.
+# 32-bit ARM kernels have no /proc/kcore, so the tools cannot read the live kernel there.
 
 # The _T part names the toolchain in the version.
 enable_extension "kernel-version-toolchain"
@@ -56,6 +60,8 @@ function kernel_dbg_package_version_inputs() {
 	# --version carries the distro package revision that -dumpfullversion drops
 	echo "compiler=$("${compiler_bin}" --version 2> /dev/null | head -1 || true)"
 	echo "linker=$("${linker_bin}" --version 2> /dev/null | head -1 || true)"
+	# pahole generates .BTF. Its size moves the sections after it, such as .init.text and .data.
+	echo "pahole=$(pahole --version 2> /dev/null || true)"
 	echo "KERNEL_EXTRA_CFLAGS=${KERNEL_EXTRA_CFLAGS:-""}"
 	echo "KERNEL_DBG_MODULES=${KERNEL_DBG_MODULES:-""}"
 	# Make-time hooks can change compile flags.
@@ -141,6 +147,9 @@ function kernel_dbg_package_callback_image() {
 	if is_enabled CONFIG_DEBUG_INFO_SPLIT; then
 		exit_with_error "${EXTENSION}: CONFIG_DEBUG_INFO_SPLIT is not supported" "The DWARF lives in .dwo sidecar files, and the package does not ship them. Rebuild with CONFIG_DEBUG_INFO_SPLIT=n."
 	fi
+	if is_enabled CONFIG_DEBUG_INFO_REDUCED; then
+		exit_with_error "${EXTENSION}: CONFIG_DEBUG_INFO_REDUCED is not supported" "vmlinux lacks most structure types, and crash and drgn need them. Rebuild with CONFIG_DEBUG_INFO_REDUCED=n."
+	fi
 
 	# CONFIG_DEBUG_INFO=y records only the intent.
 	# KERNEL_EXTRA_CFLAGS or a make-params hook can pass -g0 through KCFLAGS.
@@ -173,7 +182,7 @@ function kernel_dbg_package_callback_image() {
 		Provides: linux-image-dbg, linux-image-armbian-dbg, linux-image-${BRANCH}-${LINUXFAMILY}-dbg-build (= ${artifact_version})
 		Description: Armbian Linux ${BRANCH} debug symbols (vmlinux) ${kernel_version_family}
 		 This package contains the unstripped vmlinux for ${kernel_version_family}.
-		 crash, drgn and gdb use it to analyze kdump vmcores and the live kernel.
+		 crash, drgn and gdb use it to analyze kdump vmcores and /proc/kcore.
 		 ${artifact_version_reason:-"${kernel_version_family}"}
 	CONTROL_FILE
 }
