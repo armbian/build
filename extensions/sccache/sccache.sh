@@ -22,7 +22,7 @@
 # Mutually exclusive with extensions/ccache.sh: each backend registers in
 # COMPILE_CACHE_BACKENDS and core rejects more than one.
 
-declare -g SCCACHE_VERSION=${SCCACHE_VERSION:-0.21.0} # https://github.com/mozilla/sccache/releases
+declare -g SCCACHE_VERSION=${SCCACHE_VERSION:-0.23.0} # https://github.com/mozilla/sccache/releases
 
 # Prefixes of what sccache reads (docs/Configuration.md, docs/Gcs.md): its own
 # settings, the S3, GCS, Azure, OSS and COS credentials, and the GitHub Actions cache runtime.
