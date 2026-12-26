@@ -1,0 +1,84 @@
+#!/bin/bash
+#
+# Copyright (c) Authors: https://www.armbian.com/authors
+#
+# This file is licensed under the terms of the GNU General Public
+# License version 2. This program is licensed "as is" without any
+# warranty of any kind, whether express or implied.
+
+# A first-login preset on the boot partition, for images with a root that a
+# writing tool cannot change (btrfs, LUKS). The boot partition is FAT or ext4.
+# Append it to /root/.not_logged_in_yet: its values win. Then remove it: it can
+# hold passwords, and FAT has no file permissions.
+
+. /usr/lib/armbian/armbian-common
+
+name=armbian-preset.conf
+marker=/root/.not_logged_in_yet
+
+# Append preset file $1 to the marker. A full root file system can cut the
+# copy: then keep both files as they are.
+add_preset() {
+	local tmp
+	tmp=$(mktemp "${marker}.XXXXXX") || exit 1
+	if ! { cat "${marker}" && echo && cat "$1"; } > "${tmp}"; then
+		rm -f "${tmp}"
+		echo "$1: copy failed, nothing changed" >&2
+		return 1
+	fi
+	atomic_write "${tmp}" "${marker}" 600 || exit 1
+	echo "$1: added to ${marker}"
+}
+
+rc=0
+for dir in /boot /boot/efi /boot/firmware; do
+	preset="${dir}/${name}"
+	[[ -f "${preset}" ]] || continue
+	if [[ ! -f "${marker}" ]]; then
+		echo "${preset}: the first login is done, file removed"
+	elif ! bash -n "${preset}" 2> /dev/null; then
+		echo "${preset}: not a valid preset, file removed"
+	elif ! add_preset "${preset}"; then
+		rc=1
+		continue
+	fi
+	# The file can hold passwords. FAT keeps the bytes of a removed file:
+	# overwrite them first. Report the file when it stays.
+	shred -n 0 -z -- "${preset}" 2> /dev/null
+	if ! rm -f "${preset}" || [[ -e "${preset}" ]]; then
+		echo "${preset}: cannot remove it, it can hold passwords. Remove it by hand." >&2
+		rc=1
+	fi
+done
+
+# A live ISO: the preset is on the EFI partition of the boot medium. Read it
+# only: each live boot needs it. A CD has no such partition.
+if [[ -f "${marker}" ]] && medium=$(findmnt -no SOURCE /run/live/medium 2> /dev/null); then
+	disk=$(lsblk -dno PKNAME "${medium}" 2> /dev/null)
+	disk=/dev/${disk:-${medium#/dev/}}
+	esp=""
+	for part in $(lsblk -lnpo NAME "${disk}" 2> /dev/null); do
+		[[ "$(blkid -o value -s TYPE "${part}" 2> /dev/null)" == vfat ]] && { esp=${part}; break; }
+	done
+	if [[ -n "${esp}" ]] && mnt=$(mktemp -d); then
+		# live-boot can hold the whole disk: then the kernel refuses the
+		# partition. A loop at the offset of the partition works.
+		sys=/sys/class/block/${esp##*/}
+		if mount -o ro "${esp}" "${mnt}" 2> /dev/null ||
+			mount -o "ro,loop,offset=$(($(< "${sys}/start") * 512)),sizelimit=$(($(< "${sys}/size") * 512))" \
+				"${disk}" "${mnt}" 2> /dev/null; then
+			preset="${mnt}/${name}"
+			if [[ -f "${preset}" ]]; then
+				if bash -n "${preset}" 2> /dev/null; then
+					add_preset "${preset}" || rc=1
+				else
+					echo "${esp}: ${name} is not a valid preset"
+				fi
+			fi
+			umount "${mnt}"
+		fi
+		rmdir "${mnt}"
+	fi
+fi
+sync
+exit "${rc}"
