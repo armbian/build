@@ -31,7 +31,7 @@ case "${BRANCH}" in
 		;;
 	cloud)
 		declare -g GRUB_CMDLINE_LINUX_DEFAULT="selinux=0 max_loop=32"
-		declare -g KERNEL_MAJOR_MINOR="6.18"
+		declare -g KERNEL_MAJOR_MINOR="7.3"
 		declare -g LINUXCONFIG="linux-uefi-${LINUXFAMILY}-cloud"
 		declare -g INSTALL_ARMBIAN_FIRMWARE="no"
 		declare -g EXTRAWIFI="no"
@@ -50,12 +50,16 @@ case "${BRANCH}" in
 		declare -g KERNEL_MAJOR_MINOR="6.12"
 		;;
 
-	current)
+	oldlts)
 		declare -g KERNEL_MAJOR_MINOR="6.18"
 		;;
 
-	edge)
+	current)
 		declare -g KERNEL_MAJOR_MINOR="7.3"
+		;;
+
+	edge)
+		declare -g KERNEL_MAJOR_MINOR="7.4"
 		;;
 
 	bleedingedge)
