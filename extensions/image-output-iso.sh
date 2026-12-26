@@ -583,6 +583,11 @@ function pre_umount_final_image__800_build_image_output_iso() {
 	cmd=(mkfs.vfat -n EFIBOOT "${efi_img}") && run_host_command_logged "${cmd[*]@Q}"
 	cmd=(mmd -i "${efi_img}" ::/EFI ::/EFI/BOOT) && run_host_command_logged "${cmd[*]@Q}"
 	cmd=(mcopy -i "${efi_img}" "${MOUNT}/tmp/${efi_boot_name}" "::/EFI/BOOT/${efi_boot_name}") && run_host_command_logged "${cmd[*]@Q}"
+	# The live session reads armbian-preset.conf from this partition. The marker tells a writing tool so.
+	if [[ -f "${MOUNT}/usr/lib/armbian/armbian-boot-preset" ]]; then
+		echo "1" > "${tmp_dir}/armbian-preset.supported"
+		cmd=(mcopy -i "${efi_img}" "${tmp_dir}/armbian-preset.supported" "::/armbian-preset.supported") && run_host_command_logged "${cmd[*]@Q}"
+	fi
 	rm -f "${MOUNT}/tmp/${efi_boot_name}"
 
 	# --- BIOS grub (amd64): El Torito core image + modules, cfg and assets in /boot/grub ---
