@@ -80,7 +80,7 @@ function post_family_tweaks__lenovo-y700-gen4_packages() {
 		url="${base_url}/${filename}"
 		deb="$(mktemp "${cache_dir}/${pkg}.XXXXXX.deb")"
 		run_host_command_logged curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 \
-			--proto '=https' --proto-redir '=https' \
+			--proto-redir '=https' \
 			--output "${deb}" "${url}"
 		install_deb_chroot "${deb}"
 		rm -f "${deb}" "${SDCARD}/root/$(basename "${deb}")"
