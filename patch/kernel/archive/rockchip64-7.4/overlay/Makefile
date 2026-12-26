@@ -46,6 +46,7 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3328-nanopi-neo3-pwm-fan.dtbo \
 	rockchip-rk3328-opp-1.4ghz.dtbo \
 	rockchip-rk3328-opp-1.5ghz.dtbo \
+	rockchip-rk3328-rockpi-e-v121-rtl8211f.dtbo \
 	rockchip-rk3328-spi-spidev.dtbo \
 	rockchip-rk3328-uart1.dtbo \
 	rockchip-rk3399-dwc3-0-host.dtbo \
