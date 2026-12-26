@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Panzhifeng-seeed <zhifeng.pan@seeed.cc>
+Date: Tue, 4 Nov 2026 00:00:00 +0800
+Subject: [PATCH] mmc: dw_mmc: fix the rk3576 SPL SD FIT load
+
+Board-verified on the reComputer RK3576 devkit (SPL FIT load from SD):
+
+- FIFO/PIO: the ~1MB u-boot read dies -- dwmci_fifo_ready()'s
+  FIFO_EMPTY-flag polling does not complete on rk3576 large reads.
+  Drain with a tight spin on the FIFO count, bailing on the transfer
+  timeout; the shipping 2017.09 driver's structure.
+- Both modes: a failed transfer left the CIU wedged (every retry
+  timed out, boot fell back to SPI). Reset the controller on the
+  data-error path, as 2017.09 does.
+
+The DMA path is untouched: the rk3576 SPL runs this controller in
+FIFO mode.
+
+Signed-off-by: Panzhifeng-seeed <zhifeng.pan@seeed.cc>
+---
+--- a/drivers/mmc/dw_mmc.c
++++ b/drivers/mmc/dw_mmc.c
+@@ -223,7 +223,8 @@
+ {
+ 	struct mmc *mmc = host->mmc;
+ 	int ret = 0;
+-	u32 timeout, mask, size, i, len = 0;
++	int reset_timeout = 100;
++	u32 timeout, status, ctrl, mask, size, i, len = 0;
+ 	u32 *buf = NULL;
+ 	ulong start = get_timer(0);
+ 
+@@ -245,6 +246,27 @@
+ 		/* Error during data transfer */
+ 		if (mask & (DWMCI_DATA_ERR | DWMCI_DATA_TOUT)) {
+ 			debug("%s: DATA ERROR!\n", __func__);
++			/*
++			 * It is necessary to wait for several cycles before
++			 * resetting the controller while data timeout or error.
++			 */
++			udelay(1);
++			dwmci_wait_reset(host, DWMCI_RESET_ALL);
++			dwmci_writel(host, DWMCI_CMD, DWMCI_CMD_PRV_DAT_WAIT |
++				     DWMCI_CMD_UPD_CLK | DWMCI_CMD_START);
++
++			do {
++				status = dwmci_readl(host, DWMCI_CMD);
++				if (reset_timeout-- < 0)
++					break;
++				udelay(100);
++			} while (status & DWMCI_CMD_START);
++
++			if (!host->fifo_mode) {
++				ctrl = dwmci_readl(host, DWMCI_BMOD);
++				ctrl |= DWMCI_BMOD_IDMAC_RESET;
++				dwmci_writel(host, DWMCI_BMOD, ctrl);
++			}
+ 			ret = -EINVAL;
+ 			break;
+ 		}
+@@ -256,20 +278,31 @@
+ 				dwmci_writel(host, DWMCI_RINTSTS,
+ 					     mask & (DWMCI_INTMSK_RXDR |
+ 						     DWMCI_INTMSK_DTO));
++				/* Spin on the FIFO count: waiting on the
++				 * empty flag between polls loses data. */
+ 				while (size) {
+-					ret = dwmci_fifo_ready(host,
+-							DWMCI_FIFO_EMPTY,
+-							&len);
+-					if (ret < 0)
+-						break;
+-
+-					len = (len >> DWMCI_FIFO_SHIFT) &
+-						    DWMCI_FIFO_MASK;
+-					len = min(size, len);
++					len = (dwmci_readl(host, DWMCI_STATUS) >>
++					       DWMCI_FIFO_SHIFT) &
++					       DWMCI_FIFO_MASK;
++					if (len > size)
++						len = size;
+ 					for (i = 0; i < len; i++)
+ 						*buf++ =
+ 						dwmci_readl(host, DWMCI_DATA);
+-					size = size > len ? (size - len) : 0;
++					size -= len;
++					if (len)
++						start = get_timer(0);
++
++					if (get_timer(start) > timeout) {
++						ret = -ETIMEDOUT;
++						break;
++					}
++				}
++				if (ret)
++					break;
++				if (!size && (mask & DWMCI_INTMSK_DTO)) {
++					ret = 0;
++					break;
+ 				}
+ 			} else if (data->flags == MMC_DATA_WRITE &&
+ 				   (mask & DWMCI_INTMSK_TXDR)) {
