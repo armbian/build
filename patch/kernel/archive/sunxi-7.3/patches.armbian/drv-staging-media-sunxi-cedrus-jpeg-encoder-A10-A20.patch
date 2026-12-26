@@ -1,0 +1,842 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "D.R.racer" <drracer@seznam.cz>
+Date: Sat, 26 Dec 2026 18:56:08 +0100
+Subject: [PATCH 2/2] media: cedrus: add a JPEG encoder for the A10/A20
+
+The A10/A20 video engine encodes baseline JPEG on its H.264 encoder
+block in JPEG mode. Add it as a second encoder node, cedrus-jpeg-enc,
+with the stateful encoder API (dev-encoder.rst) of the H.264 encoder,
+as a still-image encoder like the other JPEG encoders in the tree:
+G/S_PARM and ENUM_FRAMEINTERVALS are disabled.
+
+- OUTPUT takes linear NV12 in full-range BT.601 (JFIF; the VE does not
+  convert, so the OUTPUT colorimetry is set to that). The format is
+  whole macroblocks: the encoder reads whole macroblocks, and a height
+  ending inside one would read its last rows from the chroma plane. The
+  image size is the OUTPUT crop at the top-left corner, any size within
+  the last macroblock; the client fills the padding.
+- Sizes 16x16 to 4080x4096: the A20's ISP stride field limits the
+  width, as for H.264.
+- CAPTURE gives one baseline JFIF image (4:2:0) per buffer, MMAP or
+  DMABUF (an import needs a kernel mapping). The kernel writes the
+  headers (standard Huffman tables, which the VE has built in) and EOI;
+  V4L2_CID_JPEG_COMPRESSION_QUALITY (1-100, default 75) scales the
+  standard quantisation tables as libjpeg does (with the DC quantisers
+  rounded, below). The CAPTURE buffers are
+  coherent (no cache hints on that queue), so these CPU stores need no
+  cache maintenance; imported buffers are bracketed with CPU access
+  calls. EOI is stored at DQBUF, as CPU access to an imported buffer
+  may sleep.
+- sizeimage is at least 12 bits per pixel plus 4 KiB (camera frames at
+  quality 99 fit; noise at high qualities does not). A frame that does
+  not fit completes with
+  V4L2_BUF_FLAG_ERROR and the VE is reset; the next frame is
+  unaffected.
+- The VE is reset when a JPEG job follows a job of another codec or of
+  the decoder.
+
+The shared encoder code gets the hooks the JPEG codec needs: OUTPUT
+format and crop adjustments, buffer prepare/finish, and a coherent
+CAPTURE queue. While CAPTURE buffers are allocated, S_FMT(OUTPUT) keeps
+the CAPTURE sizeimage (for H.264 it did not change there anyway).
+
+What the hardware needs, found by testing:
+- The bit writer takes its position from the bit offset register when
+  the stream addresses are written, so the offset goes first; written
+  afterwards, the scan overwrites the header. The VE also mixes up a
+  partial last header word, so the header is padded to a multiple of 4
+  bytes with 0xff fill bytes before SOS.
+- The DC level shift is an integer bias, 0x400 / Qdc, subtracted after
+  quantisation: exact only if Qdc divides 1024. Both DC quantisers are
+  rounded down to a power of two (the DQT carries the value used).
+- The quantiser multiplies by a 16-bit reciprocal; for Q = 1 (0xffff)
+  its rounding term must be 1, or every level comes out one too low.
+- The quantiser adds 0.5 to the rounding term it is given, so even
+  quantisers round 1/(2Q) early. This only matters for Q <= 8 (quality
+  above ~85); the tables are not changed for it.
+
+The stream register sequence is the Allwinner library's.
+
+Compared with libjpeg-turbo (ISLOW) at the same tables: PSNR is within
+0.12 dB at qualities up to 90, from 16x16 to 4080x4096 and at odd
+sizes; for sizes of whole MCUs, the scans are the entropy coding
+libjpeg produces for the same coefficients, except that the VE pads
+the last byte with 0-bits. Above quality 90, the early rounding costs
+up to 3.3 dB at quality 99 on camera frames. A 1280x720 frame takes
+11 ms at quality 75.
+
+Tested on a Cubietruck (A20). The JPEG node is also enabled on the
+A10, where the same encoder passed our tests on 6.18; this port is
+not tested there yet.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/staging/media/sunxi/cedrus/Makefile   |   3 +-
+ drivers/staging/media/sunxi/cedrus/cedrus.c   |   4 +-
+ drivers/staging/media/sunxi/cedrus/cedrus.h   |   4 +-
+ .../staging/media/sunxi/cedrus/cedrus_enc.h   |  24 +
+ .../media/sunxi/cedrus/cedrus_enc_h264.c      |  39 +-
+ .../media/sunxi/cedrus/cedrus_enc_jpeg.c      | 507 ++++++++++++++++++
+ .../staging/media/sunxi/cedrus/cedrus_regs.h  |   4 +
+ 7 files changed, 578 insertions(+), 7 deletions(-)
+ create mode 100644 drivers/staging/media/sunxi/cedrus/cedrus_enc_jpeg.c
+
+diff --git a/drivers/staging/media/sunxi/cedrus/Makefile b/drivers/staging/media/sunxi/cedrus/Makefile
+index 7072002..d543351 100644
+--- a/drivers/staging/media/sunxi/cedrus/Makefile
++++ b/drivers/staging/media/sunxi/cedrus/Makefile
+@@ -3,4 +3,5 @@ obj-$(CONFIG_VIDEO_SUNXI_CEDRUS) += sunxi-cedrus.o
+ 
+ sunxi-cedrus-y = cedrus.o cedrus_video.o cedrus_hw.o cedrus_dec.o \
+ 		 cedrus_mpeg2.o cedrus_h264.o cedrus_h265.o \
+-		 cedrus_vp8.o cedrus_jpeg.o cedrus_enc_h264.o
++		 cedrus_vp8.o cedrus_jpeg.o cedrus_enc_h264.o \
++		 cedrus_enc_jpeg.o
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.c b/drivers/staging/media/sunxi/cedrus/cedrus.c
+index 8b33146..24075f2 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.c
+@@ -736,7 +736,8 @@ static const struct cedrus_variant sun4i_a10_cedrus_variant = {
+ 			  CEDRUS_CAPABILITY_JPEG_422_TILED |
+ 			  CEDRUS_CAPABILITY_H264_DEC |
+ 			  CEDRUS_CAPABILITY_VP8_DEC |
+-			  CEDRUS_CAPABILITY_H264_ENC,
++			  CEDRUS_CAPABILITY_H264_ENC |
++			  CEDRUS_CAPABILITY_JPEG_ENC,
+ 	.mod_rate	= 320000000,
+ 	.mod_rate_at_resume = true,
+ 	.dma_window	= SZ_256M,
+@@ -758,6 +759,7 @@ static const struct cedrus_variant sun7i_a20_cedrus_variant = {
+ 			  CEDRUS_CAPABILITY_H264_DEC |
+ 			  CEDRUS_CAPABILITY_VP8_DEC |
+ 			  CEDRUS_CAPABILITY_H264_ENC |
++			  CEDRUS_CAPABILITY_JPEG_ENC |
+ 			  CEDRUS_CAPABILITY_CACHE_HINTS,
+ 	.mod_rate	= 320000000,
+ 	.mod_rate_at_resume = true,
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.h b/drivers/staging/media/sunxi/cedrus/cedrus.h
+index 65a54a6..d4e4b19 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
+@@ -38,6 +38,7 @@
+ #define CEDRUS_CAPABILITY_CACHE_HINTS	BIT(7)
+ #define CEDRUS_CAPABILITY_JPEG_DEC	BIT(8)
+ #define CEDRUS_CAPABILITY_JPEG_422_TILED	BIT(9)
++#define CEDRUS_CAPABILITY_JPEG_ENC	BIT(10)
+ 
+ /* Largest JPEG frame the decoder accepts (limit from the original RFC). */
+ #define CEDRUS_JPEG_MAX_WIDTH		2048U
+@@ -237,6 +238,7 @@ enum cedrus_job_role {
+ 	CEDRUS_JOB_ROLE_NONE = -1,
+ 	CEDRUS_JOB_ROLE_DEC = 0,
+ 	CEDRUS_JOB_ROLE_ENC_H264 = 1,
++	CEDRUS_JOB_ROLE_ENC_JPEG = 2,
+ };
+ 
+ struct cedrus_enc_codec;
+@@ -254,7 +256,7 @@ struct cedrus_enc_node {
+ 	struct media_intf_devnode	*intf;
+ };
+ 
+-#define CEDRUS_ENC_NODES		1
++#define CEDRUS_ENC_NODES		2
+ 
+ struct cedrus_dev {
+ 	struct v4l2_device	v4l2_dev;
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc.h b/drivers/staging/media/sunxi/cedrus/cedrus_enc.h
+index 5cacf73..5596e28 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_enc.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc.h
+@@ -177,11 +177,18 @@ struct cedrus_enc_codec {
+ 	int		role;
+ 	/* A10/A20 MB information controls */
+ 	bool		mb_info;
++	/* Still images: no frame interval (G/S_PARM, ENUM_FRAMEINTERVALS) */
++	bool		still_image;
++	/* CAPTURE buffers stay coherent (no cache hints) */
++	bool		cap_coherent;
+ 
+ 	const struct v4l2_frmsize_stepwise *
+ 		(*frmsize)(struct cedrus_dev *dev);
+ 	/* CAPTURE sizeimage for a client request (0 for the default) */
+ 	u32	(*coded_size)(struct cedrus_ctx *ctx, u32 request);
++	/* Optional: adjust the OUTPUT format and the OUTPUT crop. */
++	void	(*src_fmt_adjust)(struct v4l2_pix_format *pix);
++	void	(*selection_adjust)(struct cedrus_ctx *ctx, struct v4l2_rect *r);
+ 
+ 	const struct v4l2_ctrl_config	*ctrl_configs;
+ 	unsigned int			ctrl_count;
+@@ -204,11 +211,25 @@ struct cedrus_enc_codec {
+ 	int	(*irq_status)(struct cedrus_ctx *ctx);
+ 	void	(*irq_clear)(struct cedrus_ctx *ctx);
+ 	void	(*irq_disable)(struct cedrus_ctx *ctx);
++
++	/* Optional, CAPTURE buffers only: vb2 buf_prepare and buf_finish */
++	int	(*buf_prepare)(struct cedrus_ctx *ctx, struct vb2_buffer *vb);
++	void	(*buf_finish)(struct cedrus_ctx *ctx, struct vb2_buffer *vb);
++};
++
++/* Baseline JPEG (A10/A20) */
++struct cedrus_enc_jpeg_context {
++	struct v4l2_ctrl	*quality;
++	u8			qt[2][64];
++	/* 623 bytes plus up to 3 fill bytes */
++	u8			header[640];
++	unsigned int		header_len;
+ };
+ 
+ struct cedrus_enc_ctx {
+ 	const struct cedrus_enc_codec	*codec;
+ 	struct cedrus_enc_h264_context	h264;
++	struct cedrus_enc_jpeg_context	jpeg;
+ 	struct cedrus_enc_h264_job	job;
+ 	struct v4l2_rect		selection;
+ 	struct v4l2_fract		timeperframe;
+@@ -234,6 +255,9 @@ struct cedrus_enc_ctx {
+ 	unsigned int			ctrls_count;
+ };
+ 
++extern const struct cedrus_enc_codec cedrus_enc_jpeg_codec;
++
++struct v4l2_ctrl *cedrus_enc_ctrl_find(struct cedrus_ctx *ctx, u32 id);
+ int cedrus_enc_register(struct cedrus_dev *dev);
+ void cedrus_enc_unregister(struct cedrus_dev *dev);
+ void cedrus_enc_device_run(struct cedrus_ctx *ctx);
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+index 29a34f0..7838a1c 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+@@ -44,7 +44,7 @@ static inline void cedrus_enc_coded_dma(struct cedrus_ctx *ctx,
+ 	*size = vb2_plane_size(vb, 0);
+ }
+ 
+-static struct v4l2_ctrl *cedrus_enc_ctrl_find(struct cedrus_ctx *ctx, u32 id)
++struct v4l2_ctrl *cedrus_enc_ctrl_find(struct cedrus_ctx *ctx, u32 id)
+ {
+ 	unsigned int i;
+ 
+@@ -2216,6 +2216,9 @@ static void cedrus_enc_prepare_src_fmt(struct cedrus_ctx *ctx,
+ 	pix->bytesperline = bytesperline;
+ 	pix->sizeimage = bytesperline * height * 3 / 2;
+ 	pix->field = V4L2_FIELD_NONE;
++
++	if (ctx->enc->codec->src_fmt_adjust)
++		ctx->enc->codec->src_fmt_adjust(pix);
+ }
+ 
+ /*
+@@ -2414,9 +2417,15 @@ static int cedrus_enc_s_fmt_out(struct file *file, void *priv,
+ 	 * while CAPTURE buffers are allocated: they were sized for the
+ 	 * current sizeimage, and QBUF rejects buffers below it.
+ 	 */
+-	if (!vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
++	if (!vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx))) {
+ 		ctx->dst_fmt.sizeimage = ctx->enc->coded_size_request;
+-	cedrus_enc_prepare_dst_fmt(ctx, &ctx->dst_fmt);
++		cedrus_enc_prepare_dst_fmt(ctx, &ctx->dst_fmt);
++	} else {
++		u32 sizeimage = ctx->dst_fmt.sizeimage;
++
++		cedrus_enc_prepare_dst_fmt(ctx, &ctx->dst_fmt);
++		ctx->dst_fmt.sizeimage = sizeimage;
++	}
+ 
+ 	cedrus_enc_mb_info_resize(ctx, false);
+ 
+@@ -2528,6 +2537,9 @@ static int cedrus_enc_s_selection(struct file *file, void *priv,
+ 	s->r.width = clamp(s->r.width, 2U, width_max);
+ 	s->r.height = clamp(s->r.height, 2U, height_max);
+ 
++	if (ctx->enc->codec->selection_adjust)
++		ctx->enc->codec->selection_adjust(ctx, &s->r);
++
+ 	ctx->enc->selection = s->r;
+ 	return 0;
+ }
+@@ -2788,6 +2800,13 @@ static int cedrus_enc_buf_prepare(struct vb2_buffer *vb)
+ 
+ 	to_vb2_v4l2_buffer(vb)->field = V4L2_FIELD_NONE;
+ 
++	if (ctx->enc->codec->buf_prepare) {
++		int ret = ctx->enc->codec->buf_prepare(ctx, vb);
++
++		if (ret)
++			return ret;
++	}
++
+ 	cedrus_enc_mb_info_prepare(ctx, vb2_to_cedrus_buffer(vb));
+ 
+ 	return 0;
+@@ -2806,6 +2825,10 @@ static void cedrus_enc_buf_finish(struct vb2_buffer *vb)
+ 	u32 *image = buf->codec.enc.mb_info;
+ 	unsigned int mb_w, mb_h;
+ 
++	if (ctx->enc->codec->buf_finish &&
++	    !V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
++		ctx->enc->codec->buf_finish(ctx, vb);
++
+ 	if (!ctrl || V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ||
+ 	    !buf->codec.enc.mb_info_filled)
+ 		return;
+@@ -3047,7 +3070,8 @@ static int cedrus_enc_queue_init(void *priv, struct vb2_queue *src_vq,
+ 	dst_vq->lock = &ctx->dev->dev_mutex;
+ 	dst_vq->dev = ctx->dev->dev;
+ 	dst_vq->allow_cache_hints =
+-		cedrus_is_capable(ctx, CEDRUS_CAPABILITY_CACHE_HINTS);
++		cedrus_is_capable(ctx, CEDRUS_CAPABILITY_CACHE_HINTS) &&
++		!ctx->enc->codec->cap_coherent;
+ 
+ 	return vb2_queue_init(dst_vq);
+ }
+@@ -3282,6 +3306,7 @@ static const struct {
+ 	unsigned int			capability;
+ } cedrus_enc_codecs[CEDRUS_ENC_NODES] = {
+ 	{ &cedrus_enc_h264_codec, CEDRUS_CAPABILITY_H264_ENC },
++	{ &cedrus_enc_jpeg_codec, CEDRUS_CAPABILITY_JPEG_ENC },
+ };
+ 
+ void cedrus_enc_unregister(struct cedrus_dev *dev)
+@@ -3313,6 +3338,12 @@ int cedrus_enc_register(struct cedrus_dev *dev)
+ 		vfd->v4l2_dev = &dev->v4l2_dev;
+ 		video_set_drvdata(vfd, dev);
+ 
++		if (codec->still_image) {
++			v4l2_disable_ioctl(vfd, VIDIOC_G_PARM);
++			v4l2_disable_ioctl(vfd, VIDIOC_S_PARM);
++			v4l2_disable_ioctl(vfd, VIDIOC_ENUM_FRAMEINTERVALS);
++		}
++
+ 		ret = video_register_device(vfd, VFL_TYPE_VIDEO, -1);
+ 		if (ret) {
+ 			v4l2_err(&dev->v4l2_dev,
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_jpeg.c b/drivers/staging/media/sunxi/cedrus/cedrus_enc_jpeg.c
+new file mode 100644
+index 0000000..1a7554e
+--- /dev/null
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_jpeg.c
+@@ -0,0 +1,507 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Cedrus Video Engine Driver
++ *
++ * Baseline JPEG encoding (4:2:0) on the A10/A20 H.264 encoder block in JPEG
++ * mode, on its own stateful encoder node (cedrus-jpeg-enc): linear NV12
++ * pictures on OUTPUT, one baseline JFIF image per CAPTURE buffer, still
++ * images (no frame interval). The OUTPUT format is whole macroblocks; the
++ * image size is the OUTPUT crop at the top-left corner, of any size within
++ * the last macroblock, and the client fills the padding (replicating the
++ * edge pixels avoids artefacts at the borders).
++ *
++ * The kernel writes the headers and EOI; the VE quantises with the tables
++ * uploaded to its SRAM and codes the scan with the standard (Annex K) Huffman
++ * tables, which it has built in. Found on the A20 and kept here:
++ * - The VE's bit writer latches its position when the stream addresses are
++ *   written: VLE_OFFSET must be written before START/END/MAX, or the scan
++ *   overwrites the header from the buffer start. It also merges a partial
++ *   last header word wrongly, so the header is padded to a multiple of 4
++ *   bytes with 0xff fill bytes before SOS (ITU-T T.81 B.1.1.2).
++ * - The DC level shift is an integer bias 0x400 / Qdc subtracted after
++ *   quantisation, exact only if Qdc divides 1024: both DC quantisers are
++ *   rounded down to a power of two (the DQT carries them).
++ * - The quantiser multiplies by a 16-bit reciprocal; for Q = 1 (0xffff) every
++ *   level would come out one too low, so its rounding term is 1, not Q / 2.
++ * - The scan is padded with 0-bits to a byte boundary; the length register is
++ *   in bits and counts from the buffer start.
++ *
++ * The CAPTURE buffers are coherent (uncached), so the CPU stores of the
++ * header and EOI need no cache maintenance; imported DMABUFs are bracketed
++ * with CPU access calls.
++ */
++
++#include <linux/dma-buf.h>
++#include <linux/dma-direction.h>
++#include <linux/log2.h>
++#include <linux/minmax.h>
++#include <linux/sizes.h>
++#include <linux/types.h>
++#include <linux/videodev2.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-jpeg.h>
++#include <media/videobuf2-dma-contig.h>
++
++#include "cedrus.h"
++#include "cedrus_enc.h"
++#include "cedrus_regs.h"
++
++/* The A10/A20 ISP stride field (255 macroblocks) bounds the width. */
++#define CEDRUS_ENC_JPEG_WIDTH_MAX	(255 * 16)
++#define CEDRUS_ENC_JPEG_HEIGHT_MAX	4096
++
++/* CPU access to an imported CAPTURE buffer (no-op for MMAP: coherent) */
++
++static int cedrus_enc_jpeg_cpu_begin(struct vb2_buffer *vb,
++				     enum dma_data_direction dir)
++{
++	if (vb->memory != VB2_MEMORY_DMABUF)
++		return 0;
++
++	return dma_buf_begin_cpu_access(vb->planes[0].dbuf, dir);
++}
++
++static void cedrus_enc_jpeg_cpu_end(struct vb2_buffer *vb,
++				    enum dma_data_direction dir)
++{
++	if (vb->memory == VB2_MEMORY_DMABUF)
++		dma_buf_end_cpu_access(vb->planes[0].dbuf, dir);
++}
++
++/* Formats */
++
++static const struct v4l2_frmsize_stepwise cedrus_enc_jpeg_frmsize = {
++	.min_width	= 16,
++	.max_width	= CEDRUS_ENC_JPEG_WIDTH_MAX,
++	.step_width	= 16,
++
++	.min_height	= 16,
++	.max_height	= CEDRUS_ENC_JPEG_HEIGHT_MAX,
++	.step_height	= 16,
++};
++
++static const struct v4l2_frmsize_stepwise *
++cedrus_enc_jpeg_frmsize_get(struct cedrus_dev *dev)
++{
++	return &cedrus_enc_jpeg_frmsize;
++}
++
++/*
++ * Photos at quality 100 fit in 12 bits per pixel plus the header; noise does
++ * not, and comes back as an error (the client then allocates bigger
++ * buffers). The 64 KiB floor is the encoder's: the VE reads outside of coded
++ * buffers of a page or less. The VE may handle the stream limit in 8 KiB
++ * units, and is given at most 256 MiB.
++ */
++static u32 cedrus_enc_jpeg_coded_size(struct cedrus_ctx *ctx, u32 request)
++{
++	u32 size = ctx->src_fmt.width * ctx->src_fmt.height * 3 / 2 + SZ_4K;
++
++	size = max3(size, request, (u32)SZ_64K);
++
++	return ALIGN(min_t(u32, size, SZ_256M), SZ_8K);
++}
++
++/*
++ * JFIF: sRGB primaries, BT.601 full-range YCbCr. The VE does not convert, so
++ * this is what the samples must be.
++ */
++static void cedrus_enc_jpeg_src_fmt_adjust(struct v4l2_pix_format *pix)
++{
++	pix->colorspace = V4L2_COLORSPACE_SRGB;
++	pix->xfer_func = V4L2_XFER_FUNC_SRGB;
++	pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
++	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
++}
++
++/*
++ * The image is the top-left part of the picture (SOF has no offset), of any
++ * size (JPEG has no even-size rule) within the last macroblock: the VE codes
++ * every macroblock of the picture, and SOF must describe the same MCU grid.
++ */
++static void cedrus_enc_jpeg_selection_adjust(struct cedrus_ctx *ctx,
++					     struct v4l2_rect *r)
++{
++	r->left = 0;
++	r->top = 0;
++	r->width = clamp(r->width, ctx->src_fmt.width - 15, ctx->src_fmt.width);
++	r->height = clamp(r->height, ctx->src_fmt.height - 15,
++			  ctx->src_fmt.height);
++}
++
++/* Tables and header */
++
++/* libjpeg jpeg_set_quality(force_baseline), natural order, DC as the VE needs. */
++static void cedrus_enc_jpeg_qtables(unsigned int quality, u8 qt[2][64])
++{
++	static const u8 *const base[2] = {
++		v4l2_jpeg_ref_table_luma_qt, v4l2_jpeg_ref_table_chroma_qt,
++	};
++	unsigned int scale, t, i;
++
++	quality = clamp(quality, 1U, 100U);
++	scale = quality < 50 ? 5000 / quality : 200 - 2 * quality;
++
++	for (t = 0; t < 2; t++) {
++		for (i = 0; i < 64; i++)
++			qt[t][i] = clamp((base[t][i] * scale + 50) / 100, 1U,
++					 255U);
++		qt[t][0] = rounddown_pow_of_two(qt[t][0]);
++	}
++}
++
++static unsigned int cedrus_enc_jpeg_seg(u8 *p, u8 marker, unsigned int len)
++{
++	p[0] = 0xff;
++	p[1] = marker;
++	p[2] = (len + 2) >> 8;
++	p[3] = (len + 2) & 0xff;
++
++	return 4;
++}
++
++/* SOI, APP0 (JFIF 1.01), DQT, SOF0, DHT, fill bytes, SOS; returns its size. */
++static unsigned int cedrus_enc_jpeg_header(u8 *p, unsigned int width,
++					   unsigned int height,
++					   const u8 qt[2][64])
++{
++	static const u8 app0[] = {
++		'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0,
++	};
++	static const u8 sof[] = {
++		3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1,
++	};
++	static const u8 sos[] = {
++		3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0,
++	};
++	static const struct {
++		u8		tc_th;
++		const u8	*table;
++		unsigned int	len;
++	} dht[] = {
++		{ 0x00, v4l2_jpeg_ref_table_luma_dc_ht, V4L2_JPEG_REF_HT_DC_LEN },
++		{ 0x10, v4l2_jpeg_ref_table_luma_ac_ht, V4L2_JPEG_REF_HT_AC_LEN },
++		{ 0x01, v4l2_jpeg_ref_table_chroma_dc_ht, V4L2_JPEG_REF_HT_DC_LEN },
++		{ 0x11, v4l2_jpeg_ref_table_chroma_ac_ht, V4L2_JPEG_REF_HT_AC_LEN },
++	};
++	unsigned int n = 0, t, i;
++
++	p[n++] = 0xff;
++	p[n++] = 0xd8;
++
++	n += cedrus_enc_jpeg_seg(p + n, 0xe0, sizeof(app0));
++	memcpy(p + n, app0, sizeof(app0));
++	n += sizeof(app0);
++
++	for (t = 0; t < 2; t++) {
++		n += cedrus_enc_jpeg_seg(p + n, 0xdb, 65);
++		p[n++] = t;
++		for (i = 0; i < 64; i++)
++			p[n++] = qt[t][v4l2_jpeg_zigzag_scan_index[i]];
++	}
++
++	n += cedrus_enc_jpeg_seg(p + n, 0xc0, 5 + sizeof(sof));
++	p[n++] = 8;
++	p[n++] = height >> 8;
++	p[n++] = height & 0xff;
++	p[n++] = width >> 8;
++	p[n++] = width & 0xff;
++	memcpy(p + n, sof, sizeof(sof));
++	n += sizeof(sof);
++
++	for (t = 0; t < ARRAY_SIZE(dht); t++) {
++		n += cedrus_enc_jpeg_seg(p + n, 0xc4, 1 + dht[t].len);
++		p[n++] = dht[t].tc_th;
++		memcpy(p + n, dht[t].table, dht[t].len);
++		n += dht[t].len;
++	}
++
++	/* The scan starts at a word boundary. */
++	while ((n + 4 + sizeof(sos)) % 4)
++		p[n++] = 0xff;
++
++	n += cedrus_enc_jpeg_seg(p + n, 0xda, sizeof(sos));
++	memcpy(p + n, sos, sizeof(sos));
++	n += sizeof(sos);
++
++	return n;
++}
++
++/* Context */
++
++static int cedrus_enc_jpeg_setup(struct cedrus_ctx *ctx)
++{
++	struct cedrus_enc_jpeg_context *jpeg = &ctx->enc->jpeg;
++
++	jpeg->quality = cedrus_enc_ctrl_find(ctx,
++					     V4L2_CID_JPEG_COMPRESSION_QUALITY);
++	if (WARN_ON(!jpeg->quality))
++		return -ENODEV;
++
++	return 0;
++}
++
++static void cedrus_enc_jpeg_cleanup(struct cedrus_ctx *ctx)
++{
++}
++
++/* Every image stands alone. */
++static void cedrus_enc_jpeg_reset_stream(struct cedrus_ctx *ctx)
++{
++}
++
++/* Job */
++
++/* The usable size of a CAPTURE buffer for the stream */
++static unsigned int cedrus_enc_jpeg_stream_size(struct vb2_buffer *vb)
++{
++	return round_down(min_t(unsigned long, vb2_plane_size(vb, 0), SZ_256M),
++			  SZ_8K);
++}
++
++static void cedrus_enc_jpeg_stream_set(struct cedrus_dev *dev,
++				       unsigned int offset_bits, dma_addr_t addr,
++				       unsigned int size)
++{
++	cedrus_write(dev, VE_ENC_AVC_STM_BIT_OFFSET_REG, offset_bits);
++	cedrus_write(dev, VE_ENC_AVC_STM_START_ADDR_REG, addr);
++	cedrus_write(dev, VE_ENC_AVC_STM_END_ADDR_REG, addr + size - 1);
++	/* Two bytes stay free for EOI. */
++	cedrus_write(dev, VE_ENC_AVC_STM_BIT_MAX_REG, (size - 2) * 8);
++}
++
++static int cedrus_enc_jpeg_job_prepare(struct cedrus_ctx *ctx)
++{
++	struct cedrus_enc_jpeg_context *jpeg = &ctx->enc->jpeg;
++	struct vb2_buffer *vb = &ctx->enc->dst_buf->vb2_buf;
++	struct v4l2_rect *visible = &ctx->enc->selection;
++	u8 *vaddr = vb2_plane_vaddr(vb, 0);
++	int ret;
++
++	/* SOI 2, APP0 18, DQT 138, SOF0 19, DHT 432, SOS 14, fill <= 3. */
++	BUILD_BUG_ON(sizeof(jpeg->header) < 626);
++
++	/* One snapshot of the control feeds both the DQT and the SRAM. */
++	cedrus_enc_jpeg_qtables(READ_ONCE(jpeg->quality->cur.val), jpeg->qt);
++	jpeg->header_len = cedrus_enc_jpeg_header(jpeg->header, visible->width,
++						  visible->height, jpeg->qt);
++
++	/* Room for the header, some scan and EOI. */
++	if (!vaddr ||
++	    cedrus_enc_jpeg_stream_size(vb) < jpeg->header_len + SZ_1K)
++		return -EINVAL;
++
++	ret = cedrus_enc_jpeg_cpu_begin(vb, DMA_TO_DEVICE);
++	if (ret)
++		return ret;
++	memcpy(vaddr, jpeg->header, jpeg->header_len);
++	cedrus_enc_jpeg_cpu_end(vb, DMA_TO_DEVICE);
++
++	return 0;
++}
++
++static int cedrus_enc_jpeg_job_configure(struct cedrus_ctx *ctx)
++{
++	struct cedrus_dev *dev = ctx->dev;
++	struct cedrus_enc_jpeg_context *jpeg = &ctx->enc->jpeg;
++	struct vb2_buffer *vb = &ctx->enc->dst_buf->vb2_buf;
++	dma_addr_t addr = vb2_dma_contig_plane_dma_addr(vb, 0);
++	unsigned int size = cedrus_enc_jpeg_stream_size(vb);
++	unsigned int t, i;
++
++	/* No thumbnail write-back (the blob's ISP_CTRL bit 19). */
++	cedrus_write(dev, VE_ISP_OUTPUT_LUMA_ADDR_REG, 0);
++	cedrus_write(dev, VE_ISP_OUTPUT_CHROMA_ADDR_REG, 0);
++
++	/*
++	 * The register sequence of the blob and of the hardware tests: JPEG
++	 * mode first, status cleared, the stream set up empty, then again
++	 * with the header length. The bit writer takes its position from
++	 * VLE_OFFSET when the addresses are written.
++	 */
++	cedrus_write(dev, VE_ENC_AVC_STARTTRIG_REG,
++		     VE_ENC_AVC_STARTTRIG_ENCODE_MODE_JPEG);
++	cedrus_write(dev, VE_ENC_AVC_STATUS_REG,
++		     cedrus_read(dev, VE_ENC_AVC_STATUS_REG) |
++		     VE_ENC_AVC_STATUS_OVERTIME_MB | VE_ENC_AVC_STATUS_STALL |
++		     VE_ENC_AVC_STATUS_FINISH);
++
++	cedrus_enc_jpeg_stream_set(dev, 0, addr, size);
++	cedrus_write(dev, VE_ENC_AVC_PARA0_REG, VE_ENC_AVC_PARA0_EPTB_DIS);
++	/* The scan follows the header. */
++	cedrus_enc_jpeg_stream_set(dev, jpeg->header_len * 8, addr, size);
++
++	cedrus_write(dev, VE_ENC_AVC_PARA0_REG,
++		     VE_ENC_AVC_PARA0_EPTB_DIS |
++		     VE_ENC_AVC_PARA0_STUFF_ZERO_AFTER_FF_EN |
++		     (0x400 / jpeg->qt[0][0]) |
++		     (0x400 / jpeg->qt[1][0]) << 16);
++
++	/* Rounding term and reciprocal per coefficient, luma then chroma. */
++	cedrus_write(dev, VE_ENC_AVC_SRAM_INDEX_REG, 0);
++	for (t = 0; t < 2; t++)
++		for (i = 0; i < 64; i++) {
++			unsigned int q = jpeg->qt[t][i];
++
++			cedrus_write(dev, VE_ENC_AVC_SRAM_DATA_REG,
++				     max(q >> 1, 1U) << 16 |
++				     min(0x10000 / q + 1, 0xffffU));
++		}
++
++	return 0;
++}
++
++static void cedrus_enc_jpeg_job_trigger(struct cedrus_ctx *ctx)
++{
++	struct cedrus_dev *dev = ctx->dev;
++
++	/* The blob's 0xf: a full stream buffer raises a bit without FINISH. */
++	cedrus_write(dev, VE_ENC_AVC_INT_EN_REG, VE_ENC_AVC_INT_EN_VALUE);
++	cedrus_write(dev, VE_ENC_AVC_STARTTRIG_REG,
++		     VE_ENC_AVC_STARTTRIG_ENCODE_MODE_JPEG |
++		     VE_ENC_AVC_STARTTRIG_TYPE_ENC_START);
++}
++
++/*
++ * IRQ context. The length counts from the buffer start, header included,
++ * and the scan ends on a byte boundary. EOI goes right after it, stored at
++ * DQBUF (cedrus_enc_jpeg_buf_finish): CPU access to an imported buffer may
++ * sleep.
++ */
++static int cedrus_enc_jpeg_job_finish(struct cedrus_ctx *ctx, int state)
++{
++	struct cedrus_dev *dev = ctx->dev;
++	struct cedrus_enc_jpeg_context *jpeg = &ctx->enc->jpeg;
++	struct vb2_v4l2_buffer *v4l2_buf = ctx->enc->dst_buf;
++	struct vb2_buffer *vb = &v4l2_buf->vb2_buf;
++	unsigned int size = cedrus_enc_jpeg_stream_size(vb);
++	u32 bits = 0;
++
++	if (state == VB2_BUF_STATE_DONE) {
++		bits = cedrus_read(dev, VE_ENC_AVC_STM_BIT_LEN_REG);
++		if (bits % 8 || bits <= jpeg->header_len * 8 ||
++		    bits / 8 + 2 > size) {
++			dev_err_ratelimited(dev->dev,
++					    "jpeg: bad stream length %u bits\n",
++					    bits);
++			/* A10/A20: reset the VE before the next job. */
++			dev->last_job_role = CEDRUS_JOB_ROLE_NONE;
++			state = VB2_BUF_STATE_ERROR;
++		}
++	}
++
++	if (state != VB2_BUF_STATE_DONE) {
++		vb2_set_plane_payload(vb, 0, 0);
++		return state;
++	}
++
++	vb2_set_plane_payload(vb, 0, bits / 8 + 2);
++	v4l2_buf->flags |= V4L2_BUF_FLAG_KEYFRAME;
++
++	return state;
++}
++
++/* IRQ */
++
++static int cedrus_enc_jpeg_irq_status(struct cedrus_ctx *ctx)
++{
++	u32 status = cedrus_read(ctx->dev, VE_ENC_AVC_STATUS_REG);
++
++	if (!(status & VE_ENC_AVC_STATUS_MASK))
++		return CEDRUS_IRQ_NONE;
++
++	if (status & VE_ENC_AVC_STATUS_FINISH)
++		return CEDRUS_IRQ_OK;
++
++	return CEDRUS_IRQ_ERROR;
++}
++
++static void cedrus_enc_jpeg_irq_clear(struct cedrus_ctx *ctx)
++{
++	cedrus_write(ctx->dev, VE_ENC_AVC_STATUS_REG, VE_ENC_AVC_STATUS_MASK);
++}
++
++static void cedrus_enc_jpeg_irq_disable(struct cedrus_ctx *ctx)
++{
++	cedrus_write(ctx->dev, VE_ENC_AVC_INT_EN_REG, 0);
++}
++
++/* Buffers */
++
++/* The kernel writes into CAPTURE buffers: an import needs a kernel mapping. */
++static int cedrus_enc_jpeg_buf_prepare(struct cedrus_ctx *ctx,
++				       struct vb2_buffer *vb)
++{
++	if (!vb2_plane_vaddr(vb, 0)) {
++		dev_err_ratelimited(ctx->dev->dev,
++				    "jpeg: CAPTURE buffer without a kernel mapping\n");
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++/*
++ * vb2 buf_finish (process context): at VIDIOC_DQBUF, but also when the queue
++ * is cancelled. Only buffers done with an image get EOI.
++ */
++static void cedrus_enc_jpeg_buf_finish(struct cedrus_ctx *ctx,
++				       struct vb2_buffer *vb)
++{
++	unsigned int payload = vb2_get_plane_payload(vb, 0);
++	u8 *vaddr = vb2_plane_vaddr(vb, 0);
++
++	if (vb->state != VB2_BUF_STATE_DONE ||
++	    !vb2_is_streaming(vb->vb2_queue) || payload < 2 || !vaddr)
++		return;
++
++	/*
++	 * Without EOI the image is not valid; vb2 has set the buffer state
++	 * already, so return it empty.
++	 */
++	if (cedrus_enc_jpeg_cpu_begin(vb, DMA_BIDIRECTIONAL)) {
++		dev_err_ratelimited(ctx->dev->dev, "jpeg: no CPU access for EOI\n");
++		vb2_set_plane_payload(vb, 0, 0);
++		return;
++	}
++	vaddr[payload - 2] = 0xff;
++	vaddr[payload - 1] = 0xd9;
++	cedrus_enc_jpeg_cpu_end(vb, DMA_BIDIRECTIONAL);
++}
++
++static const struct v4l2_ctrl_config cedrus_enc_jpeg_ctrl_configs[] = {
++	{
++		.id	= V4L2_CID_JPEG_COMPRESSION_QUALITY,
++		.min	= 1,
++		.max	= 100,
++		.step	= 1,
++		.def	= 75,
++	},
++};
++
++const struct cedrus_enc_codec cedrus_enc_jpeg_codec = {
++	.name			= CEDRUS_NAME "-jpeg-enc",
++	.pixelformat		= V4L2_PIX_FMT_JPEG,
++	.fmt_flags		= V4L2_FMT_FLAG_COMPRESSED,
++	.role			= CEDRUS_JOB_ROLE_ENC_JPEG,
++	.still_image		= true,
++	.cap_coherent		= true,
++	.frmsize		= cedrus_enc_jpeg_frmsize_get,
++	.coded_size		= cedrus_enc_jpeg_coded_size,
++	.src_fmt_adjust		= cedrus_enc_jpeg_src_fmt_adjust,
++	.selection_adjust	= cedrus_enc_jpeg_selection_adjust,
++	.ctrl_configs		= cedrus_enc_jpeg_ctrl_configs,
++	.ctrl_count		= ARRAY_SIZE(cedrus_enc_jpeg_ctrl_configs),
++	.setup			= cedrus_enc_jpeg_setup,
++	.cleanup		= cedrus_enc_jpeg_cleanup,
++	.reset_stream		= cedrus_enc_jpeg_reset_stream,
++	.job_prepare		= cedrus_enc_jpeg_job_prepare,
++	.job_configure		= cedrus_enc_jpeg_job_configure,
++	.job_trigger		= cedrus_enc_jpeg_job_trigger,
++	.job_finish		= cedrus_enc_jpeg_job_finish,
++	.irq_status		= cedrus_enc_jpeg_irq_status,
++	.irq_clear		= cedrus_enc_jpeg_irq_clear,
++	.irq_disable		= cedrus_enc_jpeg_irq_disable,
++	.buf_prepare		= cedrus_enc_jpeg_buf_prepare,
++	.buf_finish		= cedrus_enc_jpeg_buf_finish,
++};
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_regs.h b/drivers/staging/media/sunxi/cedrus/cedrus_regs.h
+index 81e3c61..818a980 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_regs.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_regs.h
+@@ -947,6 +947,10 @@
+ #define VE_ENC_AVC_STM_BIT_MAX_REG		(VE_ENGINE_ENC_H264_BASE + 0x8c)
+ #define VE_ENC_AVC_STM_BIT_LEN_REG		(VE_ENGINE_ENC_H264_BASE + 0x90)
+ 
++/* JPEG mode: quantiser (rounding term << 16 | reciprocal), luma then chroma */
++#define VE_ENC_AVC_SRAM_INDEX_REG		(VE_ENGINE_ENC_H264_BASE + 0xe0)
++#define VE_ENC_AVC_SRAM_DATA_REG		(VE_ENGINE_ENC_H264_BASE + 0xe4)
++
+ #define VE_ENC_AVC_REF0_ADDR_Y_REG		(VE_ENGINE_ENC_H264_BASE + 0xa0)
+ #define VE_ENC_AVC_REF0_ADDR_C_REG		(VE_ENGINE_ENC_H264_BASE + 0xa4)
+ #define VE_ENC_AVC_REF1_ADDR_Y_REG		(VE_ENGINE_ENC_H264_BASE + 0xa8)
+-- 
+2.55.0
+
