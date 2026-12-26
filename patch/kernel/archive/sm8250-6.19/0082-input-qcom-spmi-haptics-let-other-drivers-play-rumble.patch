@@ -1,0 +1,393 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Leonardo Ledda <leonardoledda@gmail.com>
+Date: Thu, 26 Nov 2026 21:52:25 +0100
+Subject: [PATCH] input: qcom-spmi-haptics: let other drivers play rumble
+
+Let a gamepad driver drive the vibration motor of the PMIC.
+Games send rumble to the gamepad, not to the spmi_haptics device.
+
+spmi_haptics_get() returns the haptics only for an active or probing
+consumer link. Only such a link keeps the haptics bound while the
+consumer uses it.
+
+Both callers store the requested effect under a spinlock. The work
+writes vmax and starts or stops the motor, so the last request wins.
+Closing the haptics input device does not stop an effect of another
+driver. Initialize play_lock and the work before the first error path.
+At remove, unregister the input device before the work is flushed.
+During suspend, requests do not queue the work. Resume applies the
+last request.
+---
+ drivers/input/misc/qcom-spmi-haptics.c  | 211 ++++++++++++++++++-------
+ include/linux/input/qcom-spmi-haptics.h |  29 +++++
+ 2 files changed, 202 insertions(+), 38 deletions(-)
+ create mode 100644 include/linux/input/qcom-spmi-haptics.h
+
+diff --git a/drivers/input/misc/qcom-spmi-haptics.c b/drivers/input/misc/qcom-spmi-haptics.c
+index 64ef78e..f5c02d8 100644
+--- a/drivers/input/misc/qcom-spmi-haptics.c
++++ b/drivers/input/misc/qcom-spmi-haptics.c
+@@ -11,6 +11,7 @@
+ #include <linux/errno.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/input.h>
++#include <linux/input/qcom-spmi-haptics.h>
+ #include <linux/interrupt.h>
+ #include <linux/kernel.h>
+ #include <linux/log2.h>
+@@ -18,6 +19,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_device.h>
++#include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/slab.h>
+@@ -165,6 +167,10 @@ enum hap_play_control {
+  * @wave_samp: The array of wave samples to write for buffer mode.
+  * @brake_pat: The pattern to apply when braking.
+  * @play_lock: Lock to be held when updating the hardware state.
++ * @rumble_lock: Protects the requested state: active, magnitude, vmax,
++ *	ext_active and suspended.
++ * @ext_active: Another driver requested an effect through spmi_haptics_rumble().
++ * @suspended: The device is suspended. Requests do not queue the work.
+  */
+ struct spmi_haptics {
+ 	struct device *dev;
+@@ -193,6 +199,9 @@ struct spmi_haptics {
+ 	u8 brake_pat[HAP_BRAKE_PAT_LEN];
+ 
+ 	struct mutex play_lock;
++	spinlock_t rumble_lock;
++	bool ext_active;
++	bool suspended;
+ };
+ 
+ static inline bool is_secure_addr(u16 addr)
+@@ -297,10 +306,9 @@ static int spmi_haptics_module_enable(struct spmi_haptics *haptics, bool enable)
+ 	return spmi_haptics_write(haptics, haptics->base + HAP_EN_CTL_REG, &val, 1);
+ }
+ 
+-static int spmi_haptics_write_vmax(struct spmi_haptics *haptics)
++static int spmi_haptics_write_vmax(struct spmi_haptics *haptics, u32 vmax_mv)
+ {
+ 	u8 val = 0;
+-	u32 vmax_mv = haptics->vmax;
+ 
+ 	vmax_mv = clamp_t(u32, vmax_mv, HAP_VMAX_MIN_MV, HAP_VMAX_MAX_MV);
+ 
+@@ -545,7 +553,7 @@ static int spmi_haptics_init(struct spmi_haptics *haptics)
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	ret = spmi_haptics_write_vmax(haptics);
++	ret = spmi_haptics_write_vmax(haptics, haptics->vmax);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -704,17 +712,24 @@ out:
+ static void spmi_haptics_work(struct work_struct *work)
+ {
+ 	struct spmi_haptics *haptics = container_of(work, struct spmi_haptics, work);
+-
++	unsigned long flags;
+ 	int ret;
+ 	bool enable;
++	u32 vmax;
+ 
++	spin_lock_irqsave(&haptics->rumble_lock, flags);
+ 	enable = atomic_read(&haptics->active);
++	vmax = haptics->vmax;
++	spin_unlock_irqrestore(&haptics->rumble_lock, flags);
+ 	dev_dbg(haptics->dev, "%s: state: %d\n", __func__, enable);
+ 
+-	if (enable)
+-		ret = spmi_haptics_enable(haptics);
+-	else
++	if (enable) {
++		ret = spmi_haptics_write_vmax(haptics, vmax);
++		if (ret >= 0)
++			ret = spmi_haptics_enable(haptics);
++	} else {
+ 		ret = spmi_haptics_disable(haptics);
++	}
+ 	if (ret < 0)
+ 		dev_err(haptics->dev, "Error setting haptics, ret=%d", ret);
+ }
+@@ -728,14 +743,75 @@ static void spmi_haptics_work(struct work_struct *work)
+ static void spmi_haptics_close(struct input_dev *dev)
+ {
+ 	struct spmi_haptics *haptics = input_get_drvdata(dev);
++	unsigned long flags;
++	bool stop;
+ 
+-	cancel_work_sync(&haptics->work);
+-	if (atomic_read(&haptics->active)) {
++	/* Keep an effect of another driver: it does not use this input device. */
++	spin_lock_irqsave(&haptics->rumble_lock, flags);
++	stop = !haptics->ext_active && atomic_read(&haptics->active);
++	if (stop)
+ 		atomic_set(&haptics->active, 0);
++	stop = stop && !haptics->suspended;
++	spin_unlock_irqrestore(&haptics->rumble_lock, flags);
++
++	if (stop)
++		schedule_work(&haptics->work);
++}
++
++/*
++ * Store the requested effect. The work applies it to the hardware.
++ * The last request wins, from this input device or from another driver.
++ */
++static void __spmi_haptics_rumble(struct spmi_haptics *haptics, u16 strong,
++				  u16 weak, bool ext)
++{
++	unsigned long flags;
++	int magnitude;
++	u32 vmax = 0;
++	bool queue;
++
++	dev_dbg(haptics->dev, "%s: Rumbling with strong: %d and weak: %d", __func__,
++		strong, weak);
++
++	magnitude = strong >> 8;
++	if (!magnitude)
++		magnitude = weak >> 10;
++	if (magnitude)
++		vmax = ((HAP_VMAX_MAX_MV - HAP_VMAX_MIN_MV) * magnitude) / 100 +
++		       HAP_VMAX_MIN_MV;
++
++	dev_dbg(haptics->dev, "%s: magnitude: %d, vmax: %d", __func__,
++		magnitude, vmax);
++
++	spin_lock_irqsave(&haptics->rumble_lock, flags);
++	haptics->magnitude = magnitude;
++	if (magnitude)
++		haptics->vmax = vmax;
++	if (ext)
++		haptics->ext_active = magnitude;
++	atomic_set(&haptics->active, !!magnitude);
++	/* Resume applies a request made during suspend. */
++	queue = !haptics->suspended;
++	spin_unlock_irqrestore(&haptics->rumble_lock, flags);
++
++	if (queue)
+ 		schedule_work(&haptics->work);
+-	}
+ }
+ 
++/**
++ * spmi_haptics_rumble() - play a rumble effect
++ * @haptics: haptics device
++ * @strong: strong motor magnitude
++ * @weak: weak motor magnitude
++ *
++ * Zero magnitudes stop the effect. Callable in atomic context.
++ */
++void spmi_haptics_rumble(struct spmi_haptics *haptics, u16 strong, u16 weak)
++{
++	__spmi_haptics_rumble(haptics, strong, weak, true);
++}
++EXPORT_SYMBOL_GPL(spmi_haptics_rumble);
++
+ /**
+  * spmi_haptics_play_effect - play haptics effects
+  * @dev: input device pointer
+@@ -747,30 +823,8 @@ static int spmi_haptics_play_effect(struct input_dev *dev, void *data,
+ {
+ 	struct spmi_haptics *haptics = input_get_drvdata(dev);
+ 
+-	dev_dbg(haptics->dev, "%s: Rumbling with strong: %d and weak: %d", __func__,
+-		effect->u.rumble.strong_magnitude, effect->u.rumble.weak_magnitude);
+-
+-	haptics->magnitude = effect->u.rumble.strong_magnitude >> 8;
+-	if (!haptics->magnitude)
+-		haptics->magnitude = effect->u.rumble.weak_magnitude >> 10;
+-
+-	if (!haptics->magnitude) {
+-		atomic_set(&haptics->active, 0);
+-		goto end;
+-	}
+-
+-	atomic_set(&haptics->active, 1);
+-
+-	haptics->vmax = ((HAP_VMAX_MAX_MV - HAP_VMAX_MIN_MV) * haptics->magnitude) / 100 +
+-					HAP_VMAX_MIN_MV;
+-
+-	dev_dbg(haptics->dev, "%s: magnitude: %d, vmax: %d", __func__,
+-		haptics->magnitude, haptics->vmax);
+-
+-	spmi_haptics_write_vmax(haptics);
+-
+-end:
+-	schedule_work(&haptics->work);
++	__spmi_haptics_rumble(haptics, effect->u.rumble.strong_magnitude,
++			      effect->u.rumble.weak_magnitude, false);
+ 
+ 	return 0;
+ }
+@@ -788,6 +842,10 @@ static int spmi_haptics_probe(struct platform_device *pdev)
+ 	if (!haptics)
+ 		return -ENOMEM;
+ 
++	mutex_init(&haptics->play_lock);
++	spin_lock_init(&haptics->rumble_lock);
++	INIT_WORK(&haptics->work, spmi_haptics_work);
++
+ 	haptics->regmap = dev_get_regmap(pdev->dev.parent, NULL);
+ 	if (!haptics->regmap)
+ 		return -ENODEV;
+@@ -898,7 +956,6 @@ static int spmi_haptics_probe(struct platform_device *pdev)
+ 	if (!input_dev)
+ 		return -ENOMEM;
+ 
+-	INIT_WORK(&haptics->work, spmi_haptics_work);
+ 	haptics->haptics_input_dev = input_dev;
+ 
+ 	input_dev->name = "spmi_haptics";
+@@ -934,6 +991,14 @@ register_fail:
+ static int __maybe_unused spmi_haptics_suspend(struct device *dev)
+ {
+ 	struct spmi_haptics *haptics = dev_get_drvdata(dev);
++	unsigned long flags;
++
++	/* Stop new requests from queueing the work. */
++	spin_lock_irqsave(&haptics->rumble_lock, flags);
++	haptics->suspended = true;
++	atomic_set(&haptics->active, 0);
++	haptics->ext_active = false;
++	spin_unlock_irqrestore(&haptics->rumble_lock, flags);
+ 
+ 	cancel_work_sync(&haptics->work);
+ 	spmi_haptics_disable(haptics);
+@@ -941,15 +1006,35 @@ static int __maybe_unused spmi_haptics_suspend(struct device *dev)
+ 	return 0;
+ }
+ 
+-static SIMPLE_DEV_PM_OPS(spmi_haptics_pm_ops, spmi_haptics_suspend, NULL);
++static int __maybe_unused spmi_haptics_resume(struct device *dev)
++{
++	struct spmi_haptics *haptics = dev_get_drvdata(dev);
++	unsigned long flags;
++
++	spin_lock_irqsave(&haptics->rumble_lock, flags);
++	haptics->suspended = false;
++	spin_unlock_irqrestore(&haptics->rumble_lock, flags);
++
++	/* Apply the last request. */
++	schedule_work(&haptics->work);
++
++	return 0;
++}
++
++static SIMPLE_DEV_PM_OPS(spmi_haptics_pm_ops, spmi_haptics_suspend,
++			 spmi_haptics_resume);
+ 
+ static void spmi_haptics_remove(struct platform_device *pdev)
+ {
+ 	struct spmi_haptics *haptics = dev_get_drvdata(&pdev->dev);
+ 
+-	cancel_work_sync(&haptics->work);
+-	mutex_destroy(&haptics->play_lock);
++	/*
++	 * Unregistering the input device can queue a stop. The device link
++	 * already unbound other drivers, so nothing queues work after this.
++	 */
+ 	input_unregister_device(haptics->haptics_input_dev);
++	flush_work(&haptics->work);
++	mutex_destroy(&haptics->play_lock);
+ 
+ 	if (haptics->boost)
+ 		gpiod_set_value_cansleep(haptics->boost, 0);
+@@ -983,6 +1068,56 @@ static struct platform_driver spmi_haptics_driver = {
+ 		.of_match_table = spmi_haptics_match_table,
+ 	},
+ };
++
++/**
++ * spmi_haptics_get() - get the haptics device of a DT node
++ * @consumer: device that plays effects on the haptics
++ * @np: haptics DT node
++ *
++ * A device link unbinds the consumer before the haptics.
++ *
++ * Return: the haptics, NULL while the haptics driver is not bound or
++ * the consumer unbinds, or an ERR_PTR() on error.
++ */
++struct spmi_haptics *spmi_haptics_get(struct device *consumer,
++				      struct device_node *np)
++{
++	struct spmi_haptics *haptics = NULL;
++	struct platform_device *pdev;
++	struct device_link *link;
++	enum device_link_state status;
++
++	pdev = of_find_device_by_node(np);
++	if (!pdev)
++		return NULL;
++
++	device_lock(&pdev->dev);
++	if (pdev->dev.driver == &spmi_haptics_driver.driver &&
++	    device_is_bound(&pdev->dev)) {
++		link = device_link_add(consumer, &pdev->dev,
++				       DL_FLAG_AUTOREMOVE_CONSUMER);
++		if (!link) {
++			haptics = ERR_PTR(-EINVAL);
++		} else {
++			/*
++			 * Only an active or probing consumer link makes the
++			 * haptics unbind wait for the consumer. An unbinding
++			 * consumer gets an available link and must not use
++			 * the haptics.
++			 */
++			status = READ_ONCE(link->status);
++			if (status == DL_STATE_ACTIVE ||
++			    status == DL_STATE_CONSUMER_PROBE)
++				haptics = platform_get_drvdata(pdev);
++		}
++	}
++	device_unlock(&pdev->dev);
++	put_device(&pdev->dev);
++
++	return haptics;
++}
++EXPORT_SYMBOL_GPL(spmi_haptics_get);
++
+ module_platform_driver(spmi_haptics_driver);
+ 
+ MODULE_DESCRIPTION("spmi haptics driver using ff-memless framework");
+diff --git a/include/linux/input/qcom-spmi-haptics.h b/include/linux/input/qcom-spmi-haptics.h
+new file mode 100644
+index 0000000..2314697
+--- /dev/null
++++ b/include/linux/input/qcom-spmi-haptics.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_INPUT_QCOM_SPMI_HAPTICS_H
++#define _LINUX_INPUT_QCOM_SPMI_HAPTICS_H
++
++#include <linux/err.h>
++#include <linux/types.h>
++
++struct device;
++struct device_node;
++struct spmi_haptics;
++
++#if IS_REACHABLE(CONFIG_INPUT_QCOM_SPMI_HAPTICS)
++struct spmi_haptics *spmi_haptics_get(struct device *consumer,
++				      struct device_node *np);
++void spmi_haptics_rumble(struct spmi_haptics *haptics, u16 strong, u16 weak);
++#else
++static inline struct spmi_haptics *spmi_haptics_get(struct device *consumer,
++						    struct device_node *np)
++{
++	return ERR_PTR(-ENODEV);
++}
++
++static inline void spmi_haptics_rumble(struct spmi_haptics *haptics,
++				       u16 strong, u16 weak)
++{
++}
++#endif
++
++#endif /* _LINUX_INPUT_QCOM_SPMI_HAPTICS_H */
