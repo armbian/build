@@ -6,30 +6,40 @@ set -e
 
 rproc=/sys/class/remoteproc/remoteproc0
 dt_status=/proc/device-tree/soc/remoteproc@7032000/status
-
-if [ -r "$dt_status" ] && [ "$(tr -d '\000' < "$dt_status")" = "disabled" ]; then
-	exit 0
-fi
-
 started=0
+
+fail() {
+	echo "$1" >&2
+	if [ "$started" -eq 1 ] && [ -w "$rproc/state" ]; then
+		cur=$(cat "$rproc/state" 2>/dev/null || true)
+		if [ "$cur" = "running" ]; then
+			echo stop > "$rproc/state" 2>/dev/null || true
+		fi
+	fi
+	exit 1
+}
+
 for i in $(seq 1 60); do
 	if [ -r "$dt_status" ] && [ "$(tr -d '\000' < "$dt_status")" = "disabled" ]; then
 		exit 0
 	fi
 
+	# Validate the selected firmware before writing anything to state.
+	if [ -r "$rproc/firmware" ]; then
+		fw=$(cat "$rproc/firmware" 2>/dev/null || true)
+		[ "$fw" = "e902-firmware.elf" ] || fail "remoteproc0 firmware is '$fw', expected e902-firmware.elf"
+	fi
+
 	if [ -r "$rproc/state" ]; then
 		state=$(cat "$rproc/state" 2>/dev/null || true)
 		if [ "$state" != "running" ]; then
-			[ "$started" -eq 0 ] || exit 1
-			echo start > "$rproc/state" || exit 1
+			[ "$started" -eq 0 ] || fail "remoteproc0 failed to reach running state"
+			echo start > "$rproc/state" 2>/dev/null || fail "failed to start remoteproc0"
 			started=1
 		fi
 
 		fw=$(cat "$rproc/firmware" 2>/dev/null || true)
-		if [ "$fw" != "e902-firmware.elf" ]; then
-			echo "remoteproc0 firmware is '$fw', expected e902-firmware.elf" >&2
-			exit 1
-		fi
+		[ "$fw" = "e902-firmware.elf" ] || fail "remoteproc0 firmware is '$fw', expected e902-firmware.elf"
 
 		trace=/sys/kernel/debug/remoteproc/remoteproc0/trace0
 		if [ -r "$trace" ]; then
@@ -43,4 +53,4 @@ for i in $(seq 1 60); do
 	sleep 1
 done
 
-exit 1
+fail "timed out waiting for the E902 fan firmware"
