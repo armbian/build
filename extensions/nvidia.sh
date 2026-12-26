@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# @description Installs the NVIDIA proprietary driver and builds its kernel module via DKMS, blacklisting `nouveau`. Auto-detects the highest `nvidia-dkms-<N>` in the chroot's apt index (or uses `NVIDIA_DRIVER_VERSION`/Debian `nvidia-kernel-dkms`), forces `INSTALL_HEADERS=yes`, and ships an `armbian-nvidia-autodetect` service: on GPU-less hosts it blacklists the driver at boot and removes it at the next shutdown. Keeps the driver out of the initramfs. Skipped on minimal images and on kernels without a working headers package.
+# @description Installs the NVIDIA proprietary driver and builds its kernel module via DKMS, blacklisting `nouveau`. Auto-detects the highest `nvidia-dkms-<N>` in the chroot's apt index (or uses `NVIDIA_DRIVER_VERSION`/Debian `nvidia-kernel-dkms`), forces `INSTALL_HEADERS=yes`, and ships an `armbian-nvidia-autodetect` service: on GPU-less hosts it blacklists the driver at boot and removes it at the next shutdown. Keeps the driver out of the initramfs. Skipped on minimal images (unless `NVIDIA_ON_MINIMAL=yes`) and on kernels without a working headers package.
 
 function extension_finish_config__build_nvidia_kernel_module() {
-	# Deny on minimal CLI images
-	if [[ "${BUILD_MINIMAL}" == "yes" ]]; then
+	# Deny on minimal CLI images, unless NVIDIA_ON_MINIMAL=yes (headless GPU servers)
+	if [[ "${BUILD_MINIMAL}" == "yes" && "${NVIDIA_ON_MINIMAL:-no}" != "yes" ]]; then
 		display_alert "Extension: ${EXTENSION}" "skip installation in minimal images" "warn"
 		return 0
 	fi

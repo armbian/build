@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Igor Pecovnik <igor@armbian.com>
+Date: Sat, 26 Dec 2026 20:37:04 +0100
+Subject: [PATCH 35/35] gb10: fix two bugs in the NVIDIA Power Wrap and CX7
+ hotplug drivers
+
+The CX7 hotplug IRQ handler sent the presence uevent in hard IRQ
+context. kasprintf(GFP_KERNEL) and kobject_uevent_env() can sleep.
+Send the uevent from the threaded handler. It is still sent while
+hotplug is disabled.
+
+mtk_pwrap_dev_control_available() returned true for CTRL_NONE and
+CTRL_BY_PWRAP, but the state operations support only CTRL_BY_SCMI.
+Such a USB controller then failed suspend and resume. Report no
+control, so xhci-plat uses generic xHCI.
+
+Signed-off-by: Igor Pecovnik <igor@armbian.com>
+---
+ .../platform/arm64/nvidia/mtk-pcie-hotplug.c  | 22 +++++++++++--------
+ drivers/soc/mediatek/power_wrap/power_wrap.c  |  8 ++++++-
+ 2 files changed, 20 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/platform/arm64/nvidia/mtk-pcie-hotplug.c b/drivers/platform/arm64/nvidia/mtk-pcie-hotplug.c
+index 06a84a29a..b7cd27280 100644
+--- a/drivers/platform/arm64/nvidia/mtk-pcie-hotplug.c
++++ b/drivers/platform/arm64/nvidia/mtk-pcie-hotplug.c
+@@ -1416,6 +1416,15 @@ static irqreturn_t cx7_hp_work(int irq, void *dev_id)
+ 
+ 	hp_dev = app_ctx->hp_dev;
+ 
++	/* Presence change: report it also while hotplug is disabled. */
++	if (app_ctx->ctx->pin == hp_dev->prsnt_pin) {
++		if (gpiod_get_value_cansleep(app_ctx->desc))
++			cx7_hp_send_uevent(hp_dev, REMOVAL_EVT);
++		else
++			cx7_hp_send_uevent(hp_dev, PLUG_IN_EVT);
++		return IRQ_HANDLED;
++	}
++
+ 	spin_lock_irqsave(&hp_dev->lock, flags);
+ 	if (!hp_dev->hotplug_enabled) {
+ 		spin_unlock_irqrestore(&hp_dev->lock, flags);
+@@ -1469,16 +1478,11 @@ static irqreturn_t hotplug_irq_handler(int irq, void *dev_id)
+ 	int value;
+ 	enum cx7_hp_state state;
+ 
+-	value = gpiod_get_value(app_ctx->desc);
++	/* The presence uevent can sleep: cx7_hp_work() sends it. */
++	if (gpio_ctx->pin == hp_dev->prsnt_pin)
++		return IRQ_WAKE_THREAD;
+ 
+-	if (gpio_ctx->pin == hp_dev->prsnt_pin) {
+-		if (value) {
+-			cx7_hp_send_uevent(hp_dev, REMOVAL_EVT);
+-		} else {
+-			cx7_hp_send_uevent(hp_dev, PLUG_IN_EVT);
+-		}
+-		return IRQ_HANDLED;
+-	}
++	value = gpiod_get_value(app_ctx->desc);
+ 
+ 	spin_lock_irqsave(&hp_dev->lock, flags);
+ 	if (!hp_dev->hotplug_enabled) {
+diff --git a/drivers/soc/mediatek/power_wrap/power_wrap.c b/drivers/soc/mediatek/power_wrap/power_wrap.c
+index fec98066b..bed59c587 100644
+--- a/drivers/soc/mediatek/power_wrap/power_wrap.c
++++ b/drivers/soc/mediatek/power_wrap/power_wrap.c
+@@ -420,7 +420,13 @@ bool mtk_pwrap_dev_control_available(const char *acpi_path)
+ 		goto unavailable;
+ 	}
+ 
+-	if (cfg->control_type == CTRL_BY_SCMI && !sspm_ci_available()) {
++	/* The state operations support SCMI control only. */
++	if (cfg->control_type != CTRL_BY_SCMI) {
++		reason = "no SCMI state control";
++		goto unavailable;
++	}
++
++	if (!sspm_ci_available()) {
+ 		reason = "SSPM mailbox not bound";
+ 		goto unavailable;
+ 	}

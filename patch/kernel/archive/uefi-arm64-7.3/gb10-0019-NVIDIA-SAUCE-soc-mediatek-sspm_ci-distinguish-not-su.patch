@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Cemin <dcemin@nvidia.com>
+Date: Mon, 28 Sep 2026 10:22:06 -0700
+Subject: [PATCH 19/34] NVIDIA: SAUCE: soc: mediatek: sspm_ci: distinguish "not
+ submitted" from "completion unknown"
+
+BugLink: https://bugs.launchpad.net/bugs/2167887
+
+sspm_ci_set() returned -ETIMEDOUT for two different situations: the
+mailbox never became free before the command was written, and the
+command was written and the doorbell rung but no acknowledgment
+arrived. Clients that drive device power states through this interface
+cannot tell them apart, yet the right reaction differs: in the first
+case nothing was sent and the caller may keep its current state or
+retry; in the second the firmware may still complete the request and
+the caller has to treat the outcome as ambiguous.
+
+Return -EBUSY when the mailbox stays busy and nothing was submitted,
+keep -ETIMEDOUT for the post-doorbell acknowledgment timeout (whose late
+acknowledgment is drained before the next command), and document the
+contract on the function and in the header.
+
+Signed-off-by: David Cemin <dcemin@nvidia.com>
+Acked-by: Jamie Nguyen <jamien@nvidia.com>
+Acked-by: Carol L Soto <csoto@nvidia.com>
+Acked-by: Nirmoy Das <nirmoyd@nvidia.com>
+Signed-off-by: Brad Figg <bfigg@nvidia.com>
+(cherry picked from commit bf989faddaec95f0fb07536e81924dfbaab4f6d2 resolute:linux-nvidia-bos)
+Signed-off-by: Jacob Martin <jacob.martin@canonical.com>
+(cherry picked from commit 469598dc6c45ae66b3c42353e69202a16f0390d8)
+---
+ drivers/soc/mediatek/sspm_ci/sspm_ci.c | 32 +++++++++++++++++++++++---
+ drivers/soc/mediatek/sspm_ci/sspm_ci.h |  5 ++++
+ 2 files changed, 34 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/soc/mediatek/sspm_ci/sspm_ci.c b/drivers/soc/mediatek/sspm_ci/sspm_ci.c
+index 7aa947b3f970..b1f4e8161384 100644
+--- a/drivers/soc/mediatek/sspm_ci/sspm_ci.c
++++ b/drivers/soc/mediatek/sspm_ci/sspm_ci.c
+@@ -212,6 +212,25 @@ static uint32_t pack_message_header(u8 message_id, u8 message_type, u8 protocol_
+ 			SCMI_MESSAGE_HEADER_TOKEN_MASK));
+ }
+ 
++/**
++ * sspm_ci_set() - send one TINYSYS SET command to the SSPM and wait for its ack
++ * @feature_id: firmware feature the command addresses
++ * @p1: first payload word (typically the device id)
++ * @p2: second payload word (typically the composite action word)
++ * @p3: third payload word
++ * @p4: fourth payload word
++ * @p5: fifth payload word
++ *
++ * Return:
++ * * 0 - the firmware acknowledged the command.
++ * * -ENODEV - the mailbox is not mapped (no SSPM on this platform).
++ * * -EBUSY - the mailbox never became free, the command was NOT written and
++ *   nothing was sent; the caller's power state is unchanged and it may retry
++ *   or keep its current state.
++ * * -ETIMEDOUT - the command WAS written and the doorbell rung, but no ack
++ *   arrived in time; the firmware may still complete it, so the outcome is
++ *   unknown. A late ack is drained before the next command.
++ */
+ int sspm_ci_set(u32 feature_id,
+ 	u32 p1, u32 p2, u32 p3, u32 p4, u32 p5)
+ {
+@@ -259,8 +278,14 @@ int sspm_ci_set(u32 feature_id,
+ 		count++;
+ 		if (count > SSPM_CI_MAX_POLL_COUNT) {
+ 			mutex_unlock(&_hw_rsc);
+-			dev_err(__dev, "scmi timeout\n");
+-			return -ETIMEDOUT;
++			/*
++			 * Nothing was written or sent: distinct from the ack
++			 * timeout below so callers can tell "not submitted"
++			 * (state unchanged, safe to retry) from "completion
++			 * unknown".
++			 */
++			dev_err(__dev, "scmi mailbox busy, command not submitted\n");
++			return -EBUSY;
+ 		}
+ 		mdelay(1);
+ 	}
+@@ -295,7 +320,8 @@ int sspm_ci_set(u32 feature_id,
+ 			WRITE_ONCE(_inflight_hdr, 0);
+ 			_drain_needed = true;
+ 			mutex_unlock(&_hw_rsc);
+-			dev_err(__dev, "scmi timeout (hdr %#x)\n", message_header);
++			dev_err(__dev, "scmi ack timeout (hdr %#x), completion unknown\n",
++				message_header);
+ 			return -ETIMEDOUT;
+ 		}
+ 		mdelay(1);
+diff --git a/drivers/soc/mediatek/sspm_ci/sspm_ci.h b/drivers/soc/mediatek/sspm_ci/sspm_ci.h
+index 9df540f70a67..7b040eb7c12a 100644
+--- a/drivers/soc/mediatek/sspm_ci/sspm_ci.h
++++ b/drivers/soc/mediatek/sspm_ci/sspm_ci.h
+@@ -8,6 +8,11 @@
+ #ifndef _SSPM_CI_H_
+ #define _SSPM_CI_H_
+ 
++/*
++ * Returns 0 on ack, -ENODEV without a mailbox, -EBUSY if the command could not
++ * be submitted (nothing sent, caller state unchanged), -ETIMEDOUT if it was
++ * sent but not acknowledged in time (completion unknown).
++ */
+ int sspm_ci_set(u32 feature_id,
+ 	u32 p1, u32 p2, u32 p3, u32 p4, u32 p5);
+ #endif /* _SSPM_CI_H_ */
