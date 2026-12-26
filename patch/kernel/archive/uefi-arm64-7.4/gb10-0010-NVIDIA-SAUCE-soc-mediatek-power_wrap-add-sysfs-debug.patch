@@ -1,0 +1,515 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "mayuresh.wani" <mayuresh.wani@mediatek.com>
+Date: Thu, 3 Sep 2026 22:49:31 -0700
+Subject: [PATCH 10/34] NVIDIA: SAUCE: soc: mediatek: power_wrap: add sysfs
+ debug interface
+
+BugLink: https://bugs.launchpad.net/bugs/2167298
+
+Add a sysfs interface to the power_wrap driver for inspecting and
+exercising device power control requests from userspace. This is a
+debug and validation aid; the functional path is the in-kernel client
+API and the ACPI flows.
+
+Signed-off-by: mayuresh.wani <mayuresh.wani@mediatek.com>
+Signed-off-by: David Cemin <dcemin@nvidia.com>
+Acked-by: Carol L Soto <csoto@nvidia.com>
+Acked-by: Jamie Nguyen <jamien@nvidia.com>
+Signed-off-by: Brad Figg <bfigg@nvidia.com>
+(cherry picked from commit f94a0e32d5e71708fb102a8f3b93e649a0ac41fb resolute:linux-nvidia-bos)
+Signed-off-by: Jacob Martin <jacob.martin@canonical.com>
+(cherry picked from commit 2f955f983391c58c26a58ee8752f4939fb069020)
+---
+ drivers/soc/mediatek/power_wrap/Makefile      |   1 +
+ .../soc/mediatek/power_wrap/inc/power_wrap.h  |   3 +
+ drivers/soc/mediatek/power_wrap/power_wrap.c  |  10 +
+ .../mediatek/power_wrap/power_wrap_sysfs.c    | 433 ++++++++++++++++++
+ 4 files changed, 447 insertions(+)
+ create mode 100644 drivers/soc/mediatek/power_wrap/power_wrap_sysfs.c
+
+diff --git a/drivers/soc/mediatek/power_wrap/Makefile b/drivers/soc/mediatek/power_wrap/Makefile
+index 3a551b55b..0765daf22 100644
+--- a/drivers/soc/mediatek/power_wrap/Makefile
++++ b/drivers/soc/mediatek/power_wrap/Makefile
+@@ -3,6 +3,7 @@
+ # Composite name power_wrap_drv avoids colliding with the source file power_wrap.o
+ obj-y += power_wrap_drv.o
+ power_wrap_drv-y += power_wrap.o
++power_wrap_drv-y += power_wrap_sysfs.o
+ power_wrap_drv-y += acpiutil.o
+ 
+ ccflags-y += -Wall
+diff --git a/drivers/soc/mediatek/power_wrap/inc/power_wrap.h b/drivers/soc/mediatek/power_wrap/inc/power_wrap.h
+index 0553ce658..ee0181dab 100644
+--- a/drivers/soc/mediatek/power_wrap/inc/power_wrap.h
++++ b/drivers/soc/mediatek/power_wrap/inc/power_wrap.h
+@@ -99,6 +99,9 @@ struct pwrap_driver_data {
+ 	struct acpi_buffer acpi_path;
+ };
+ 
++/* Create the sysfs debug/test nodes (non-fatal; group is devm-managed) */
++int pwrap_create_sys_files(struct platform_device *pdev);
++
+ /* Getter for static pwrap_dev_ctrl */
+ struct pwrap_dev_ctrl *pwrap_get_dev_ctrl(void);
+ void *pwrap_query_dev_config(const char *dev_path);
+diff --git a/drivers/soc/mediatek/power_wrap/power_wrap.c b/drivers/soc/mediatek/power_wrap/power_wrap.c
+index 84bed7d37..fc38f14ef 100644
+--- a/drivers/soc/mediatek/power_wrap/power_wrap.c
++++ b/drivers/soc/mediatek/power_wrap/power_wrap.c
+@@ -397,6 +397,16 @@ static int mtk_pwrap_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * The sysfs nodes are debug/test hooks. Their creation must not fail
++	 * probe or disable the driver, so log a warning and continue if the
++	 * attribute group could not be added.
++	 */
++	ret = pwrap_create_sys_files(pdev);
++	if (ret)
++		dev_warn(&pdev->dev,
++			 "failed to create sysfs nodes: %d (continuing)\n", ret);
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/soc/mediatek/power_wrap/power_wrap_sysfs.c b/drivers/soc/mediatek/power_wrap/power_wrap_sysfs.c
+new file mode 100644
+index 000000000..b8d196f4a
+--- /dev/null
++++ b/drivers/soc/mediatek/power_wrap/power_wrap_sysfs.c
+@@ -0,0 +1,433 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (c) 2026 MediaTek Inc.
++ *
++ * power_wrap_sysfs.c - sysfs interface for the power_wrap driver
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/device.h>
++#include <linux/mutex.h>
++#include <linux/sysfs.h>
++#include <linux/kobject.h>
++#include <linux/slab.h>
++
++#include "power_wrap.h"
++
++#define SYSFS_BUF_SIZE         128
++
++/*
++ * search_path caches the last path written via pwrap_dev_config_query_store()
++ * for the paired _show() to look up. It is shared state, so serialize all
++ * store/show access under search_path_lock to prevent a concurrent writer from
++ * tearing the string a reader is parsing.
++ */
++static char search_path[SYSFS_BUF_SIZE];
++static DEFINE_MUTEX(search_path_lock);
++
++/**
++ * pwrap_sysfs_get_cfg() - Parse an ACPI path from a sysfs write and look it up
++ * @buf:     sysfs write buffer (NOT NUL-terminated; @count valid bytes)
++ * @count:   number of bytes written
++ * @path:    caller-provided output buffer of size SYSFS_BUF_SIZE
++ * @out_cfg: receives the matching struct pwrap_dev_config pointer on success
++ *
++ * Copies @count bytes into @path, NUL-terminates, strips a trailing newline,
++ * logs the parsed path, and looks up the device config via
++ * pwrap_query_dev_config().
++ *
++ * Return: 0 and sets *@out_cfg on success, -EINVAL if the input exceeds the
++ *         buffer, -ENODEV if no device config matches the path.
++ */
++static int pwrap_sysfs_get_cfg(const char *buf, size_t count, char *path,
++				   void **out_cfg)
++{
++	char norm[SYSFS_BUF_SIZE];
++
++	if (count >= SYSFS_BUF_SIZE)
++		return -EINVAL;
++
++	memcpy(path, buf, count);
++	path[count] = '\0';
++	if (count > 0 && path[count - 1] == '\n')
++		path[count - 1] = '\0';
++
++	pr_info("power_wrap sysfs: user input acpi device path = %s\n", path);
++
++	/*
++	 * Device configs are stored under padded ACPI paths (\_SB_.USB0);
++	 * accept the unpadded spelling users type (\_SB.USB0) too.
++	 */
++	if (pwrap_acpi_normalize_path(path, norm, sizeof(norm)))
++		return -EINVAL;
++
++	*out_cfg = pwrap_query_dev_config(norm);
++	if (!*out_cfg) {
++		pr_warn("power_wrap sysfs: no device config for path %s\n", path);
++		return -ENODEV;
++	}
++
++	return 0;
++}
++
++static ssize_t pwrap_dev_probe_show(struct device *dev,
++						  struct device_attribute *attr,
++						  char *buf)
++{
++	int len = 0;
++	struct pwrap_dev_ctrl *ctrl = pwrap_get_dev_ctrl();
++
++	if (!ctrl) {
++		len += scnprintf(buf + len, PAGE_SIZE - len,
++			"pwrap_dev_ctrl not available\n");
++		return len;
++	}
++
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"revision = %llu\ncount = %llu\n", ctrl->revision, ctrl->count);
++
++	if (ctrl->count > 0 && ctrl->configs) {
++		len += scnprintf(buf + len, PAGE_SIZE - len,
++			"Device List:\n");
++		for (int i = 0; i < ctrl->count && len < PAGE_SIZE - 1; ++i) {
++			const char *path = ctrl->configs[i].device_path ?
++				ctrl->configs[i].device_path : "(null)";
++			int type = ctrl->configs[i].control_type;
++
++			len += scnprintf(buf + len, PAGE_SIZE - len,
++				"  [%d] device_path = %s, control_type = %d", i, path, type);
++			switch (type) {
++			case CTRL_NONE:
++				len += scnprintf(buf + len, PAGE_SIZE - len, " (CTRL_NONE)");
++				break;
++			case CTRL_BY_PWRAP:
++				len += scnprintf(buf + len, PAGE_SIZE - len, " (CTRL_BY_PWRAP)");
++				break;
++			case CTRL_BY_SCMI:
++				len += scnprintf(buf + len, PAGE_SIZE - len, " (CTRL_BY_SCMI)");
++				break;
++			default:
++				len += scnprintf(buf + len, PAGE_SIZE - len, " (UNKNOWN)");
++				break;
++			}
++			len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
++			if (len >= PAGE_SIZE - 1) {
++				len += scnprintf(buf + len, PAGE_SIZE - len, "[truncated]\n");
++				break;
++			}
++		}
++	}
++
++	return len;
++}
++
++static ssize_t pwrap_dev_probe_store(struct device *dev,
++							struct device_attribute *attr,
++							const char *buf, size_t count)
++{
++	char acpi_path[SYSFS_BUF_SIZE];
++	char norm[SYSFS_BUF_SIZE];
++	void *dev_cfg;
++
++	if (count >= SYSFS_BUF_SIZE)
++		return -EINVAL;
++
++	memcpy(acpi_path, buf, count);
++	acpi_path[count] = '\0';
++	if (count > 0 && acpi_path[count - 1] == '\n')
++		acpi_path[count - 1] = '\0';
++
++	pr_info("power_wrap sysfs: user input acpi device path = %s\n", acpi_path);
++
++	/* The config table holds padded paths (\_SB_.USB0); accept the unpadded form too. */
++	if (pwrap_acpi_normalize_path(acpi_path, norm, sizeof(norm)))
++		return -EINVAL;
++
++	dev_cfg = mtk_pwrap_dev_probe(norm);
++	if (!dev_cfg) {
++		pr_warn("power_wrap sysfs: device probe failed for path %s\n",
++			acpi_path);
++		return -ENODEV;
++	}
++
++	return count;
++}
++DEVICE_ATTR_RW(pwrap_dev_probe);
++
++static ssize_t pwrap_dev_remove_store(struct device *dev,
++							struct device_attribute *attr,
++							const char *buf, size_t count)
++{
++	char acpi_path[SYSFS_BUF_SIZE];
++	void *dev_cfg;
++	int err;
++
++	err = pwrap_sysfs_get_cfg(buf, count, acpi_path, &dev_cfg);
++	if (err)
++		return err;
++
++	err = mtk_pwrap_dev_remove(dev_cfg);
++	if (err)
++		return err;
++
++	return count;
++}
++DEVICE_ATTR_WO(pwrap_dev_remove);
++
++static ssize_t pwrap_dev_request_store(struct device *dev,
++							struct device_attribute *attr,
++							const char *buf, size_t count)
++{
++	char acpi_path[SYSFS_BUF_SIZE];
++	void *dev_cfg;
++	int err;
++
++	err = pwrap_sysfs_get_cfg(buf, count, acpi_path, &dev_cfg);
++	if (err)
++		return err;
++
++	err = mtk_pwrap_dev_request(dev_cfg);
++	if (err)
++		return err;
++
++	return count;
++}
++DEVICE_ATTR_WO(pwrap_dev_request);
++
++static ssize_t pwrap_dev_suspend_store(struct device *dev,
++							struct device_attribute *attr,
++							const char *buf, size_t count)
++{
++	char acpi_path[SYSFS_BUF_SIZE];
++	void *dev_cfg;
++	int err;
++
++	err = pwrap_sysfs_get_cfg(buf, count, acpi_path, &dev_cfg);
++	if (err)
++		return err;
++
++	err = mtk_pwrap_dev_suspend(dev_cfg, 0);
++	if (err)
++		return err;
++
++	return count;
++}
++DEVICE_ATTR_WO(pwrap_dev_suspend);
++
++static ssize_t pwrap_dev_resume_store(struct device *dev,
++							struct device_attribute *attr,
++							const char *buf, size_t count)
++{
++	char acpi_path[SYSFS_BUF_SIZE];
++	void *dev_cfg;
++	int err;
++
++	err = pwrap_sysfs_get_cfg(buf, count, acpi_path, &dev_cfg);
++	if (err)
++		return err;
++
++	err = mtk_pwrap_dev_resume(dev_cfg, 0);
++	if (err)
++		return err;
++
++	return count;
++}
++DEVICE_ATTR_WO(pwrap_dev_resume);
++
++static ssize_t pwrap_com_idle_store(struct device *dev,
++							struct device_attribute *attr,
++							const char *buf, size_t count)
++{
++	char acpi_path[SYSFS_BUF_SIZE];
++	void *dev_cfg;
++	int err;
++
++	err = pwrap_sysfs_get_cfg(buf, count, acpi_path, &dev_cfg);
++	if (err)
++		return err;
++
++	err = mtk_pwrap_com_idle(dev_cfg, 0);
++	if (err)
++		return err;
++
++	return count;
++}
++DEVICE_ATTR_WO(pwrap_com_idle);
++
++static ssize_t pwrap_com_active_store(struct device *dev,
++							struct device_attribute *attr,
++							const char *buf, size_t count)
++{
++	char acpi_path[SYSFS_BUF_SIZE];
++	void *dev_cfg;
++	int err;
++
++	err = pwrap_sysfs_get_cfg(buf, count, acpi_path, &dev_cfg);
++	if (err)
++		return err;
++
++	err = mtk_pwrap_com_active(dev_cfg, 0);
++	if (err)
++		return err;
++
++	return count;
++}
++DEVICE_ATTR_WO(pwrap_com_active);
++
++static ssize_t pwrap_dev_config_query_show(struct device *dev,
++							struct device_attribute *attr,
++							char *buf)
++{
++	struct pwrap_dev_config *dev_cfg;
++	int len = 0;
++	int i, j;
++
++	mutex_lock(&search_path_lock);
++
++	if (search_path[0] == '\0') {
++		len += scnprintf(buf + len, PAGE_SIZE - len,
++			"No device path set for search\n");
++		mutex_unlock(&search_path_lock);
++		return len;
++	}
++
++	dev_cfg = (struct pwrap_dev_config *) pwrap_query_dev_config(search_path);
++	mutex_unlock(&search_path_lock);
++	if (!dev_cfg)
++		return -ENODEV;
++
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"device_path = %s\n", dev_cfg->device_path ? dev_cfg->device_path : "(null)");
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"device_type = %s\n", dev_cfg->device_type ? dev_cfg->device_type : "(null)");
++
++	// constraints
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"constraints:\n");
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"  enable = %llu\n", dev_cfg->constraints.enable);
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"  device_state = %llu\n", dev_cfg->constraints.device_state);
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"  comp_count = %llu\n", dev_cfg->constraints.comp_count);
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"  comp_states = [");
++	for (i = 0; i < dev_cfg->constraints.comp_count; i++) {
++		len += scnprintf(buf + len, PAGE_SIZE - len,
++			"%llu%s", dev_cfg->constraints.comp_states[i],
++			(i < dev_cfg->constraints.comp_count - 1) ? ", " : "");
++	}
++	len += scnprintf(buf + len, PAGE_SIZE - len, "]\n");
++
++	// control_type
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"control_type = %d", dev_cfg->control_type);
++	switch (dev_cfg->control_type) {
++	case CTRL_NONE:
++		len += scnprintf(buf + len, PAGE_SIZE - len, " (CTRL_NONE)\n");
++		break;
++	case CTRL_BY_PWRAP:
++		len += scnprintf(buf + len, PAGE_SIZE - len, " (CTRL_BY_PWRAP)\n");
++		break;
++	case CTRL_BY_SCMI:
++		len += scnprintf(buf + len, PAGE_SIZE - len, " (CTRL_BY_SCMI)\n");
++		break;
++	default:
++		len += scnprintf(buf + len, PAGE_SIZE - len, " (UNKNOWN)\n");
++		break;
++	}
++
++	// scmi_config
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"scmi_config:\n");
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"  feat_id = 0x%x\n", dev_cfg->scmi_config.feat_id);
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"  dev_id = 0x%x\n", dev_cfg->scmi_config.dev_id);
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"  data = [\n");
++	for (i = 0; i < SCMI_NOTIFY_NUMBER; i++) {
++		len += scnprintf(buf + len, PAGE_SIZE - len, "    [");
++		for (j = 0; j < SCMI_DATA_NUMBER; j++) {
++			len += scnprintf(buf + len, PAGE_SIZE - len,
++				"0x%x%s", dev_cfg->scmi_config.data[i][j],
++				(j < SCMI_DATA_NUMBER - 1) ? ", " : "");
++		}
++		len += scnprintf(buf + len, PAGE_SIZE - len, "]\n");
++	}
++	len += scnprintf(buf + len, PAGE_SIZE - len, "  ]\n");
++
++	return len;
++}
++
++static ssize_t pwrap_dev_config_query_store(struct device *dev,
++							struct device_attribute *attr,
++							const char *buf, size_t count)
++{
++	char raw[SYSFS_BUF_SIZE];
++
++	if (count >= SYSFS_BUF_SIZE)
++		return -EINVAL;
++
++	memcpy(raw, buf, count);
++	raw[count] = '\0';
++	if (count > 0 && raw[count - 1] == '\n')
++		raw[count - 1] = '\0';
++
++	mutex_lock(&search_path_lock);
++
++	/* Store the padded form so the lookup in _show() matches the table. */
++	if (pwrap_acpi_normalize_path(raw, search_path, sizeof(search_path))) {
++		search_path[0] = '\0';
++		mutex_unlock(&search_path_lock);
++		return -EINVAL;
++	}
++
++	pr_info("power_wrap sysfs: user input acpi device path = %s\n",
++		search_path);
++
++	mutex_unlock(&search_path_lock);
++
++	return count;
++}
++DEVICE_ATTR_RW(pwrap_dev_config_query);
++
++static struct attribute *pwrap_attrs[] = {
++	&dev_attr_pwrap_dev_probe.attr,
++	&dev_attr_pwrap_dev_remove.attr,
++	&dev_attr_pwrap_dev_request.attr,
++	&dev_attr_pwrap_dev_suspend.attr,
++	&dev_attr_pwrap_dev_resume.attr,
++	&dev_attr_pwrap_com_idle.attr,
++	&dev_attr_pwrap_com_active.attr,
++	&dev_attr_pwrap_dev_config_query.attr,
++	NULL,
++};
++
++static const struct attribute_group pwrap_group = {
++	.attrs = pwrap_attrs,
++};
++
++/**
++ * pwrap_create_sys_files() - Create the sysfs debug/test nodes
++ * @pdev: the power_wrap platform device
++ *
++ * Registers all nodes as one atomic attribute group: creation is
++ * all-or-nothing, so there is never a partial sysfs ABI. The group is
++ * devm-managed and removed automatically on unbind.
++ *
++ * These are debug/test nodes, so a creation failure must NOT fail probe or
++ * disable the driver - the SCMI device-control path stays functional either
++ * way. The caller logs and ignores the return value.
++ *
++ * Return: 0 on success, negative errno if the group could not be added.
++ */
++int pwrap_create_sys_files(struct platform_device *pdev)
++{
++	if (!pdev)
++		return -EINVAL;
++
++	return devm_device_add_group(&pdev->dev, &pwrap_group);
++}
