@@ -356,7 +356,8 @@ function post_family_tweaks__cubie_a7a_rtc_bind() {
 function post_family_tweaks_bsp__cubie_a7a_e902_fan() {
 	[[ "${BRANCH}" == "edge" ]] || return 0
 	local tool_dir="${SRC}/cache/xpack-riscv-none-elf-gcc-15.2.0-1"
-	local tool_bin="${tool_dir}/bin/riscv-none-elf-"
+	local job_tool_dir="${WORKDIR}/xpack-riscv-none-elf-gcc-15.2.0-1"
+	local tool_bin
 	local fw_dir="${SRC}/packages/bsp/radxa-cubie-a7a-e902-fan"
 	local build_dir="${WORKDIR}/e902-fan-build"
 	local tool_suffix tool_archive tool_url expected_sha
@@ -371,13 +372,19 @@ function post_family_tweaks_bsp__cubie_a7a_e902_fan() {
 		*) display_alert "Cubie A7A" "Unsupported host arch for E902 firmware" "err"; return 1 ;;
 	esac
 
-	tool_archive="${SRC}/cache/xpack-riscv-none-elf-gcc-15.2.0-1-${tool_suffix}.tar.gz"
-	tool_url="https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v15.2.0-1/xpack-riscv-none-elf-gcc-15.2.0-1-${tool_suffix}.tar.gz"
+	# Reuse a verified shared toolchain read-only; on a miss, download and
+	# extract inside this job's WORKDIR so concurrent jobs never replace each
+	# other's toolchain in the shared cache.
+	if ! "${tool_dir}/bin/riscv-none-elf-gcc" --version 2>/dev/null |
+	   grep -q 'xPack GNU RISC-V Embedded GCC.*15\.2\.0'; then
+		tool_dir="${job_tool_dir}"
+	fi
 
 	if ! "${tool_dir}/bin/riscv-none-elf-gcc" --version 2>/dev/null |
 	   grep -q 'xPack GNU RISC-V Embedded GCC.*15\.2\.0'; then
 		display_alert "Cubie A7A" "Downloading the RISC-V toolchain (${tool_suffix})" "info"
-		rm -rf "${tool_dir}"
+		tool_archive="${WORKDIR}/xpack-riscv-none-elf-gcc-15.2.0-1-${tool_suffix}.tar.gz"
+		tool_url="https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v15.2.0-1/xpack-riscv-none-elf-gcc-15.2.0-1-${tool_suffix}.tar.gz"
 		if ! curl -fsSL -o "${tool_archive}" "${tool_url}"; then
 			display_alert "Cubie A7A" "Toolchain download failed" "err"
 			return 1
@@ -388,7 +395,7 @@ function post_family_tweaks_bsp__cubie_a7a_e902_fan() {
 			rm -f "${tool_archive}"
 			return 1
 		fi
-		tar xzf "${tool_archive}" -C "${SRC}/cache"
+		tar xzf "${tool_archive}" -C "${WORKDIR}"
 	fi
 
 	if ! "${tool_dir}/bin/riscv-none-elf-gcc" --version 2>/dev/null |
@@ -396,6 +403,7 @@ function post_family_tweaks_bsp__cubie_a7a_e902_fan() {
 		display_alert "Cubie A7A" "RISC-V toolchain unavailable" "err"
 		return 1
 	fi
+	tool_bin="${tool_dir}/bin/riscv-none-elf-"
 
 	# Keep generated files out of the hashed BSP source directory.
 	rm -rf "${build_dir}"
