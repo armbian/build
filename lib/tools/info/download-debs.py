@@ -118,7 +118,17 @@ with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as executor
 	executor.shutdown(wait=True)
 	log.info(f"All download jobs finished!")
 
+	failed_invocations = []
 	for future in every_future:
 		info = future.result()
 		if info is not None:
 			log.info(f"Download future info: {info}")
+			if not info["download_ok"]:
+				failed_invocations.append(info["in"]["i"])
+
+# Any failed download is fatal: stop here, before an incomplete set of debs is published to the repo and tagged in OCI.
+if failed_invocations:
+	for failed_invocation in failed_invocations:
+		log.error(f"Failed download: {' '.join(failed_invocation)}")
+	log.error(f"{len(failed_invocations)} of {total} download invocations failed.")
+	sys.exit(1)
