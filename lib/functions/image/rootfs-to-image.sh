@@ -105,6 +105,11 @@ function create_image_from_sdcard_rootfs() {
 		update_initramfs "$MOUNT"
 	}
 
+	call_extension_method "post_update_initramfs" "config_post_update_initramfs" <<- 'POST_UPDATE_INITRAMFS'
+		*allow config to act right after the initramfs create process*
+		Called after `update_initramfs`, also when it was skipped.
+	POST_UPDATE_INITRAMFS
+
 	# DEBUG: print free space @TODO this needs work, grepping might not be ideal here
 	local freespace
 	freespace=$(LC_ALL=C df -h || true) # don't break on failures
