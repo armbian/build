@@ -82,9 +82,12 @@ function create_image_from_sdcard_rootfs() {
 
 	# A tool that cannot read the root (btrfs, LUKS) writes armbian-preset.conf to the boot partition.
 	# This file tells it that the image reads the preset there at boot (armbian-boot-preset).
-	if [[ -f "${SDCARD}/usr/lib/armbian/armbian-boot-preset" ]]; then
+	# Only with a first login left: else the boot script removes the preset unread.
+	if [[ -f "${SDCARD}/usr/lib/armbian/armbian-boot-preset" && -f "${SDCARD}/root/.not_logged_in_yet" ]]; then
 		declare boot_dir
 		for boot_dir in "${MOUNT}/boot" "${MOUNT}/boot/efi" "${MOUNT}/boot/firmware"; do
+			# Without an fstab entry, the ESP is not mounted at boot.
+			[[ "${boot_dir}" == "${MOUNT}/boot/efi" && "${UEFI_MOUNT_POINT_SKIP_FSTAB:-no}" == "yes" ]] && continue
 			if mountpoint -q "${boot_dir}"; then
 				display_alert "Boot preset marker" "${boot_dir#"${MOUNT}"}/armbian-preset.supported" "debug"
 				echo "1" > "${boot_dir}/armbian-preset.supported"
