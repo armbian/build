@@ -186,7 +186,7 @@ function armbian_kernel_config__600_enable_ebpf_and_btf_info() {
 function armbian_kernel_config__enable_zram_support() {
 	opts_y+=("ZSWAP")                    # Enables compressed swap space in memory
 	opts_y+=("ZSWAP_ZPOOL_DEFAULT_ZBUD") # Sets default compression pool for ZSWAP to ZBUD
-	opts_m+=("ZSMALLOC")                 # Enables compressed memory allocator
+	opts_y+=("ZSMALLOC")                 # Compressed memory allocator; built-in, since ZSWAP selects it
 	opts_m+=("ZRAM")                     # Enables in-memory compressed block device
 	opts_y+=("ZRAM_WRITEBACK")           # Allows write-back of compressed ZRAM data to storage
 	opts_y+=("ZRAM_MEMORY_TRACKING")     # Enables tracking of memory usage in ZRAM
@@ -523,7 +523,7 @@ function armbian_kernel_config__enable_dm_crypt() {
 	opts_y+=("MD")          # Parent menu of the device mapper
 	opts_y+=("BLK_DEV_DM")  # Device mapper core
 	opts_m+=("DM_CRYPT")    # dm-crypt target (cryptsetup, LUKS)
-	opts_m+=("CRYPTO_XTS")  # aes-xts-plain64, the LUKS default cipher mode
+	opts_y+=("CRYPTO_XTS")  # aes-xts-plain64, the LUKS default cipher mode; built-in, since FS_ENCRYPTION selects it
 }
 
 # Enables SMB/CIFS file sharing as modules: the client and the ksmbd server.
@@ -574,8 +574,7 @@ function armbian_kernel_config__enable_docker_support() {
 	opts_y+=("CGROUPS")               # Enables general cgroup functionality
 	opts_y+=("CPUSETS")               # Enables CPU set support for cgroups
 	# Cryptographic support
-	opts_m+=("CRYPTO")       # Enables cryptographic algorithms support as modules
-	opts_m+=("CRYPTO_AEAD")  # Enables AEAD (Authenticated Encryption with Associated Data) algorithms support
+	opts_y+=("CRYPTO")       # Cryptographic API core; built-in, since ZSWAP needs it
 	opts_m+=("CRYPTO_GCM")   # Enables GCM (Galois/Counter Mode) cipher support
 	opts_m+=("CRYPTO_GHASH") # Enables GHASH algorithm support
 	opts_m+=("CRYPTO_SEQIV") # Enables sequential initialization vector support for cryptographic operations
@@ -618,8 +617,7 @@ function armbian_kernel_config__enable_docker_support() {
 	opts_m+=("OVERLAY_FS") # Enables support for OverlayFS
 	opts_y+=("PID_NS")     # Enables PID (Process ID) namespace support
 	# POSIX messaging
-	opts_y+=("POSIX_MQUEUE")    # Enables POSIX message queues support
-	opts_y+=("PROC_PID_CPUSET") # Enables CPU set control for /proc/{pid}/cpuset
+	opts_y+=("POSIX_MQUEUE") # Enables POSIX message queues support
 	# Keyring and resource management
 	opts_y+=("PERSISTENT_KEYRINGS") # Enables persistent keyring support
 	opts_m+=("RESOURCE_COUNTERS")   # Enables resource counters support in cgroups
