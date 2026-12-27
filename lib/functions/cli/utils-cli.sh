@@ -23,7 +23,7 @@ function parse_cmdline_params() {
 		if [[ "${arg}" == *=* ]]; then # contains an equal sign. it's a param.
 			local param_name param_value param_value_desc
 			param_name=${arg%%=*}
-			param_value=${arg##*=}
+			param_value=${arg#*=}
 			param_value_desc="${param_value:-(empty)}"
 			# Sanity check for the param name; it must be a valid bash variable name.
 			if [[ "${param_name}" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
