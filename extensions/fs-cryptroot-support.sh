@@ -65,7 +65,8 @@ function prepare_root_device__250_encrypt_root_device() {
 # The build opens the root with its own name: parallel builds do not collide.
 # The image keeps CRYPTROOT_MAPPER (crypttab, armbianEnv.txt, boot.ini).
 function cryptroot_open_mapper() {
-	declare -g CRYPTROOT_BUILD_MAPPER="${CRYPTROOT_MAPPER}-${ARMBIAN_BUILD_UUID:0:8}"
+	# The complete build ID: without uuidgen, IDs share the "no-uuidgen-yet-" prefix.
+	declare -g CRYPTROOT_BUILD_MAPPER="${CRYPTROOT_MAPPER}-${ARMBIAN_BUILD_UUID}"
 	if [[ $CRYPTROOT_AUTOUNLOCK == "yes" ]]; then
 		cryptsetup luksOpen --key-file "$cryptroot_autounlock_key_file" "$rootdevice" "$CRYPTROOT_BUILD_MAPPER" ||
 			exit_with_error "cryptsetup luksOpen failed" "$rootdevice"
@@ -103,14 +104,20 @@ function pre_update_initramfs__990_cryptroot_take_mapper_name() {
 	declare -i waited=0 idle=0 timeout="${CRYPTROOT_MAPPER_TIMEOUT:-3600}"
 	declare seen="" uuid="" open=""
 	until dmsetup rename "$CRYPTROOT_BUILD_MAPPER" "$CRYPTROOT_MAPPER" 2> /dev/null; do
-		dmsetup info "$CRYPTROOT_MAPPER" > /dev/null 2>&1 ||
-			exit_with_error "Cannot rename the root mapping" "$CRYPTROOT_BUILD_MAPPER -> $CRYPTROOT_MAPPER"
 		if ((waited >= timeout)); then
 			exit_with_error "Mapper name in use after ${timeout}s" "close a stale mapping: cryptsetup luksClose $CRYPTROOT_MAPPER"
 		fi
+		if ! dmsetup info "$CRYPTROOT_MAPPER" > /dev/null 2>&1; then
+			# The other build released the name meanwhile: retry the rename.
+			dmsetup info "$CRYPTROOT_BUILD_MAPPER" > /dev/null 2>&1 ||
+				exit_with_error "Cannot rename the root mapping" "$CRYPTROOT_BUILD_MAPPER -> $CRYPTROOT_MAPPER"
+			sleep 1
+			waited+=1
+			continue
+		fi
 		((waited == 0)) && display_alert "Mapper name in use, another build runs update-initramfs" "waiting for /dev/mapper/$CRYPTROOT_MAPPER" "wrn"
 		# Count idle time for one mapping only.
-		read -r uuid open < <(dmsetup info -c --noheadings --separator ' ' -o uuid,open "$CRYPTROOT_MAPPER" 2> /dev/null || true)
+		read -r uuid open < <(dmsetup info -c --noheadings --separator ' ' -o uuid,open "$CRYPTROOT_MAPPER" 2> /dev/null) || true
 		if [[ -z $uuid || $uuid != "$seen" || $open != 0 ]]; then
 			seen="$uuid"
 			idle=0
