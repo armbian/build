@@ -40,9 +40,6 @@ esac
 
 declare -g KERNELPATCHDIR="archive/sophgo-sg200x-${KERNEL_MAJOR_MINOR}" # Don't use symlinks.
 
-# Wi-Fi comes from the sophgo-sg200x-aic8800 extension.
-declare -g EXTRAWIFI="no"
-
 declare -g OVERLAY_PREFIX="${OVERLAY_PREFIX:-"sg2000"}"
 
 # ---------------------------------------------------------------------------
