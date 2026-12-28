@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "D.R.racer" <drracer@seznam.cz>
+Date: Mon, 21 Dec 2026 15:36:02 +0100
+Subject: [PATCH] media: cedrus: h264 enc: fix the frame rate in the VUI
+
+The SPS gave num_units_in_tick = denominator and time_scale =
+2 * numerator of the time per frame. These are the wrong way round: a
+tick lasts num_units_in_tick / time_scale seconds and a frame is two
+ticks. At 1/15 s per frame, the stream said 1/15 frame per second. A
+player or muxer that takes the rate from the VUI showed each frame for
+15 s.
+
+Write num_units_in_tick = numerator and time_scale = 2 * denominator.
+So that 2 * denominator fits in 32 bits, S_PARM reduces the time per
+frame and halves both terms while the denominator is too large. Then it
+keeps the interval in the range that ENUM_FRAMEINTERVALS reports
+(1/65535 s to 65535 s). For an interval in that range, the halving
+happens at most once, with a numerator above 32768. S_PARM returns the
+value that the encoder uses.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ .../media/sunxi/cedrus/cedrus_enc_h264.c      | 39 ++++++++++++++++---
+ 1 file changed, 34 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+index 1e49df2..3a7851a 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+@@ -11,6 +11,7 @@
+ #include <linux/align.h>
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
++#include <linux/gcd.h>
+ #include <linux/interrupt.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/sizes.h>
+@@ -963,12 +964,15 @@ static void cedrus_enc_h264_job_configure_sps(struct cedrus_ctx *cedrus_ctx)
+ 	/* Syntax element: timing_info_present_flag. */
+ 	cedrus_enc_h264_coded_bit(dev, 1);
+ 
++	/*
++	 * A frame lasts two ticks in H.264, and a tick lasts
++	 * num_units_in_tick / time_scale seconds.
++	 */
+ 	/* Syntax element: num_units_in_tick. */
+-	cedrus_enc_h264_coded_u32(dev, timeperframe->denominator);
++	cedrus_enc_h264_coded_u32(dev, timeperframe->numerator);
+ 
+-	/* A frame requires two ticks in H.264. */
+ 	/* Syntax element: time_scale. */
+-	cedrus_enc_h264_coded_u32(dev, timeperframe->numerator * 2);
++	cedrus_enc_h264_coded_u32(dev, timeperframe->denominator * 2);
+ 
+ 	/* Syntax element: fixed_frame_rate_flag. */
+ 	cedrus_enc_h264_coded_bit(dev, 1);
+@@ -2177,10 +2181,35 @@ static int cedrus_enc_s_parm(struct file *file, void *priv,
+ 		tpf = &parm->parm.capture.timeperframe;
+ 	}
+ 
+-	if (!tpf->numerator || !tpf->denominator)
++	if (!tpf->numerator || !tpf->denominator) {
+ 		*tpf = ctx->enc->timeperframe;
+-	else
++	} else {
++		u32 g = gcd(tpf->numerator, tpf->denominator);
++
++		/*
++		 * The VUI codes 2 * denominator as time_scale in 32 bits. For an
++		 * interval in the range below, a denominator that is too large
++		 * has a numerator above 32768, so the halving is accurate.
++		 */
++		tpf->numerator /= g;
++		tpf->denominator /= g;
++		while (tpf->denominator > U32_MAX / 2) {
++			tpf->numerator = max(tpf->numerator >> 1, 1U);
++			tpf->denominator >>= 1;
++		}
++
++		/* Keep to the range that ENUM_FRAMEINTERVALS reports. */
++		if ((u64)tpf->denominator > (u64)tpf->numerator * USHRT_MAX) {
++			tpf->numerator = 1;
++			tpf->denominator = USHRT_MAX;
++		} else if ((u64)tpf->numerator >
++			   (u64)tpf->denominator * USHRT_MAX) {
++			tpf->numerator = USHRT_MAX;
++			tpf->denominator = 1;
++		}
++
+ 		ctx->enc->timeperframe = *tpf;
++	}
+ 
+ 	return 0;
+ }

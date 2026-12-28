@@ -1,0 +1,62 @@
+From 4f4faa949ffd407b4eceb50b603f5f54118e6de6 Mon Sep 17 00:00:00 2001
+From: Ondrej Jirman <megi@xff.cz>
+Date: Sat, 17 Oct 2026 18:32:56 +0200
+Subject: [PATCH] media: rockchip: rkcif: Stop the capture before the source
+
+Stopping a stream disabled the source (the CSI-2 receiver and the
+sensor) first and then waited up to a second for a frame end at which
+the interrupt handler would stop the capture. With the source already
+off that frame end usually never comes: every stop took a second and
+ended in the timeout path, which stops the capture from process context
+while a late frame end may still run the handler.
+
+Request the stop first and wait for the frame end while the source
+still sends frames, then disable the source. Return the buffers and free
+the dummy buffer before dropping the runtime PM reference, so the block
+is not suspended under them.
+
+Signed-off-by: Ondrej Jirman <megi@xff.cz>
+---
+ .../media/platform/rockchip/rkcif/rkcif-stream.c | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-stream.c b/drivers/media/platform/rockchip/rkcif/rkcif-stream.c
+index 3130d420ad55..4fb5bb5cf0dc 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-stream.c
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-stream.c
+@@ -308,10 +308,11 @@ static void rkcif_stream_stop_streaming(struct vb2_queue *queue)
+ 	u64 mask;
+ 	int ret;
+ 
+-	mask = BIT_ULL(stream->id);
+-	v4l2_subdev_disable_streams(&stream->interface->sd, RKCIF_IF_PAD_SRC,
+-				    mask);
+-
++	/*
++	 * Stop the capture at the next frame end, while the source still
++	 * sends frames: the interrupt handler does it and wakes us up. Only
++	 * if no frame end comes, stop it here.
++	 */
+ 	stream->stopping = true;
+ 	ret = wait_event_timeout(stream->wq_stopped, !stream->stopping,
+ 				 msecs_to_jiffies(1000));
+@@ -319,10 +320,15 @@ static void rkcif_stream_stop_streaming(struct vb2_queue *queue)
+ 	if (!ret && stream->stop_streaming)
+ 		stream->stop_streaming(stream);
+ 
+-	pm_runtime_put(rkcif->dev);
++	mask = BIT_ULL(stream->id);
++	v4l2_subdev_disable_streams(&stream->interface->sd, RKCIF_IF_PAD_SRC,
++				    mask);
+ 
++	/* the DMA is stopped: give back the buffers, then let the block go */
+ 	rkcif_stream_return_all_buffers(stream, VB2_BUF_STATE_ERROR);
+ 
++	pm_runtime_put(rkcif->dev);
++
+ 	video_device_pipeline_stop(&stream->vdev);
+ }
+ 
+-- 
+2.47.3
+

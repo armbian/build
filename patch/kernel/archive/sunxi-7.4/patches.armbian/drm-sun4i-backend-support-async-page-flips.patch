@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "D.R.racer" <drracer@seznam.cz>
+Date: Fri, 18 Dec 2026 20:35:37 +0100
+Subject: [PATCH] drm/sun4i: backend: support async page flips
+
+Without DRM_CAP_ASYNC_PAGE_FLIP, the X server's Present extension cannot
+flip a fullscreen window that swaps with interval 0, and copies every
+frame into the front buffer instead.
+
+The backend layer registers are loaded at the next vblank, and a pending
+load cannot be cancelled. An async flip therefore only rewrites the low
+32 bits of the primary layer address, which the hardware takes in one
+write, skips the wait for the previous load and sends its event at
+flush. A later flip in the same frame replaces the address before it is
+latched. As with any async flip, the previous buffer may still be
+scanned out when userspace reuses it, so content can tear.
+
+Async flips that change the format, the modifier, the pitch or the upper
+address bits (the other 512 MB window), or while a plane goes through the
+frontend (for example a video overlay), are refused; X then copies the
+frame, as without async flips. The event is sent before the new address is
+latched, so a framebuffer that userspace frees right after a flip may
+still be scanned out for up to one frame.
+
+The commit tail waits for the flip to be done instead of a vblank after an
+async flip, as vc4 does: a following blocking commit, for example DPMS
+off, does not wait for the async commit to finish. It turned the CRTC off
+while the async commit waited for a vblank, which then timed out after one
+second ("vblank wait timed out" warning).
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/gpu/drm/sun4i/sun4i_backend.c     | 56 +++++++++++++++++++++++
+ drivers/gpu/drm/sun4i/sun4i_crtc.c        | 21 ++++++++-
+ drivers/gpu/drm/sun4i/sun4i_framebuffer.c | 34 +++++++++++++-
+ drivers/gpu/drm/sun4i/sun4i_layer.c       |  8 ++++
+ 4 files changed, 116 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/sun4i/sun4i_backend.c b/drivers/gpu/drm/sun4i/sun4i_backend.c
+index f5c5510..d8d8494 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_backend.c
++++ b/drivers/gpu/drm/sun4i/sun4i_backend.c
+@@ -501,6 +501,51 @@ static void sun4i_backend_atomic_begin(struct sunxi_engine *engine,
+ 		sun4i_cursor_sync_enable(backend->cursor);
+ }
+ 
++/*
++ * A pending register load cannot be cancelled (LOADCTL ignores writes of
++ * 0), so a vblank may latch the layer registers in the middle of an
++ * update. An async flip is therefore limited to the one register that
++ * changes atomically: the low 32 bits of the primary layer address. The
++ * flip is refused if anything else would change or a plane goes through
++ * the frontend. The uses_frontend flags are those of the previous commit,
++ * which stay valid as format, modifier and pitch must not change and a
++ * flip cannot change the plane geometry.
++ */
++static int sun4i_backend_async_check(struct drm_crtc_state *crtc_state)
++{
++	struct drm_atomic_commit *state = crtc_state->state;
++	struct drm_plane *primary = crtc_state->crtc->primary;
++	struct drm_plane_state *old_state, *new_state;
++	const struct drm_plane_state *plane_state;
++	struct drm_plane *plane;
++
++	drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, crtc_state) {
++		const struct sun4i_layer_state *layer_state =
++			container_of(plane_state, struct sun4i_layer_state, state);
++
++		if (plane->type != DRM_PLANE_TYPE_CURSOR &&
++		    layer_state->uses_frontend)
++			return -EINVAL;
++	}
++
++	old_state = drm_atomic_get_old_plane_state(state, primary);
++	new_state = drm_atomic_get_new_plane_state(state, primary);
++	if (!old_state || !new_state || !old_state->fb || !new_state->fb)
++		return -EINVAL;
++
++	if (new_state->fb->format != old_state->fb->format ||
++	    new_state->fb->modifier != old_state->fb->modifier ||
++	    new_state->fb->format->is_yuv ||
++	    new_state->fb->pitches[0] != old_state->fb->pitches[0])
++		return -EINVAL;
++
++	if (drm_fb_dma_get_gem_addr(new_state->fb, new_state, 0) >> 29 !=
++	    drm_fb_dma_get_gem_addr(old_state->fb, old_state, 0) >> 29)
++		return -EINVAL;
++
++	return 0;
++}
++
+ static int sun4i_backend_atomic_check(struct sunxi_engine *engine,
+ 				      struct drm_crtc_state *crtc_state)
+ {
+@@ -528,6 +573,14 @@ static int sun4i_backend_atomic_check(struct sunxi_engine *engine,
+ 	    sun4i_crtc_cursor_only(state, crtc_state->crtc))
+ 		return 0;
+ 
++	if (crtc_state->async_flip) {
++		int ret = sun4i_backend_async_check(crtc_state);
++
++		if (ret)
++			drm_dbg_atomic(drm, "async flip refused: it may change only the primary layer address\n");
++		return ret;
++	}
++
+ 	drm_for_each_plane_mask(plane, drm, crtc_state->plane_mask) {
+ 		/* the hardware cursor is not a layer */
+ 		if (plane->type == DRM_PLANE_TYPE_CURSOR)
+@@ -888,6 +941,9 @@ static int sun4i_backend_bind(struct device *dev, struct device *master,
+ 	if (drm_dev_dma_dev(drm) == drm->dev)
+ 		drm_dev_set_dma_dev(drm, dev);
+ 
++	/* See sun4i_backend_async_check() for what an async flip may change */
++	drm->mode_config.async_page_flip = true;
++
+ 	backend->engine.node = dev->of_node;
+ 	backend->engine.ops = &sun4i_backend_engine_ops;
+ 	backend->engine.id = sun4i_backend_of_get_id(dev->of_node);
+diff --git a/drivers/gpu/drm/sun4i/sun4i_crtc.c b/drivers/gpu/drm/sun4i/sun4i_crtc.c
+index f4da76b..25abf3f 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_crtc.c
++++ b/drivers/gpu/drm/sun4i/sun4i_crtc.c
+@@ -70,6 +70,15 @@ static void sun4i_crtc_atomic_begin(struct drm_crtc *crtc,
+ 	struct sunxi_engine *engine = scrtc->engine;
+ 	unsigned long flags;
+ 
++	/*
++	 * An async flip waits neither for the previous register load nor for
++	 * its own: its event is sent at flush, so userspace may flip again
++	 * before the next vblank, and the latest address is latched then. As
++	 * with any async flip, the old buffer may still be scanned out.
++	 */
++	if (crtc->state->async_flip)
++		return;
++
+ 	if (crtc->state->event) {
+ 		WARN_ON(drm_crtc_vblank_get(crtc) != 0);
+ 
+@@ -103,10 +112,18 @@ static void sun4i_crtc_atomic_flush(struct drm_crtc *crtc,
+ 		crtc->state->event = NULL;
+ 
+ 		spin_lock_irq(&crtc->dev->event_lock);
+-		if (drm_crtc_vblank_get(crtc) == 0)
++		if (crtc->state->async_flip) {
++			/* the reference keeps the event's count and time current */
++			bool vblank_on = drm_crtc_vblank_get(crtc) == 0;
++
++			drm_crtc_send_vblank_event(crtc, event);
++			if (vblank_on)
++				drm_crtc_vblank_put(crtc);
++		} else if (drm_crtc_vblank_get(crtc) == 0) {
+ 			drm_crtc_arm_vblank_event(crtc, event);
+-		else
++		} else {
+ 			drm_crtc_send_vblank_event(crtc, event);
++		}
+ 		spin_unlock_irq(&crtc->dev->event_lock);
+ 	}
+ 
+diff --git a/drivers/gpu/drm/sun4i/sun4i_framebuffer.c b/drivers/gpu/drm/sun4i/sun4i_framebuffer.c
+index fc822bc..4f6b3dc 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_framebuffer.c
++++ b/drivers/gpu/drm/sun4i/sun4i_framebuffer.c
+@@ -20,8 +20,40 @@ static const struct drm_mode_config_funcs sun4i_de_mode_config_funcs = {
+ 	.fb_create		= drm_gem_fb_create,
+ };
+ 
++/*
++ * drm_atomic_helper_commit_tail_rpm(), but an async flip waits for its flip
++ * to be done (the event is sent at flush), not for a vblank: a following
++ * blocking commit does not wait for this one to finish, and can turn the
++ * CRTC off (DPMS) before the vblank comes.
++ */
++static void sun4i_de_atomic_commit_tail(struct drm_atomic_commit *state)
++{
++	struct drm_device *dev = state->dev;
++	struct drm_crtc_state *crtc_state;
++	struct drm_crtc *crtc;
++	bool async_flip = false;
++	int i;
++
++	for_each_new_crtc_in_state(state, crtc, crtc_state, i)
++		async_flip |= crtc_state->async_flip;
++
++	drm_atomic_helper_commit_modeset_disables(dev, state);
++	drm_atomic_helper_commit_modeset_enables(dev, state);
++	drm_atomic_helper_commit_planes(dev, state,
++					DRM_PLANE_COMMIT_ACTIVE_ONLY);
++	drm_atomic_helper_fake_vblank(state);
++	drm_atomic_helper_commit_hw_done(state);
++
++	if (async_flip)
++		drm_atomic_helper_wait_for_flip_done(dev, state);
++	else
++		drm_atomic_helper_wait_for_vblanks(dev, state);
++
++	drm_atomic_helper_cleanup_planes(dev, state);
++}
++
+ static const struct drm_mode_config_helper_funcs sun4i_de_mode_config_helpers = {
+-	.atomic_commit_tail	= drm_atomic_helper_commit_tail_rpm,
++	.atomic_commit_tail	= sun4i_de_atomic_commit_tail,
+ };
+ 
+ void sun4i_framebuffer_init(struct drm_device *drm)
+diff --git a/drivers/gpu/drm/sun4i/sun4i_layer.c b/drivers/gpu/drm/sun4i/sun4i_layer.c
+index eb3c0b7..e68d4f8 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_layer.c
++++ b/drivers/gpu/drm/sun4i/sun4i_layer.c
+@@ -97,6 +97,14 @@ static void sun4i_backend_layer_atomic_update(struct drm_plane *plane,
+ 	struct sun4i_layer *layer = plane_to_sun4i_layer(plane);
+ 	struct sun4i_backend *backend = layer->backend;
+ 	struct sun4i_frontend *frontend = backend->frontend;
++	struct drm_crtc_state *crtc_state =
++		drm_atomic_get_new_crtc_state(state, new_state->crtc);
++
++	/* Only the address changes, see sun4i_backend_async_check() */
++	if (crtc_state && crtc_state->async_flip) {
++		sun4i_backend_update_layer_buffer(backend, layer->id, plane);
++		return;
++	}
+ 
+ 	sun4i_backend_cleanup_layer(backend, layer->id);
+ 
+-- 
+2.55.0
+

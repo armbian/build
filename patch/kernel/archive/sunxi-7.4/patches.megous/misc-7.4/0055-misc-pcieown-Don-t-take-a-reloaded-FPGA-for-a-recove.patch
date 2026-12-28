@@ -1,0 +1,100 @@
+From 43ac5d3f25478230577d1812d76015d76c8aee09 Mon Sep 17 00:00:00 2001
+From: Ondrej Jirman <megi@xff.cz>
+Date: Fri, 16 Oct 2026 01:48:50 +0200
+Subject: [PATCH] misc: pcieown: Don't take a reloaded FPGA for a recovered
+ card
+
+An FPGA reloaded over JTAG under a live link: recovery reset the root
+port, which gave up on the link after a second, and with RRS visibility
+on pci_dev_wait() took the absent card's ~0 for ready.  slot_reset then
+restored config space into nothing and recovery "succeeded", leaving the
+new design unconfigured and the driver reporting UP.
+
+Check in slot_reset that the card is present, has the same DSN and kept
+its config space; otherwise fail the recovery, and treat a permanently
+failed card as removed until remove + rescan.
+
+Signed-off-by: Ondrej Jirman <megi@xff.cz>
+---
+ drivers/misc/pcieown/README    | 17 ++++++++++++++---
+ drivers/misc/pcieown/pcieown.c | 21 ++++++++++++++++++++-
+ 2 files changed, 34 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/misc/pcieown/README b/drivers/misc/pcieown/README
+index 6d7ff1ad70ed..2d5fb06860cc 100644
+--- a/drivers/misc/pcieown/README
++++ b/drivers/misc/pcieown/README
+@@ -134,13 +134,24 @@ capability says No_Soft_Reset, so that is a secondary bus reset, which
+ resets the design.  After either, the card's design state is new and bus
+ mastering is off; the program sets the card up and calls ENABLE.
+ 
+-Reloading the FPGA.  Unplanned, the paragraph above covers it (on 7.3), as
+-long as the new bitstream has the same BARs.  Planned, which is the safe
+-way and works on any kernel: unbind or remove the device (echo 1 >
++Reloading the FPGA.  Planned, which is the safe way and works on any
++kernel: unbind or remove the device (echo 1 >
+ /sys/bus/pci/devices/<BDF>/remove), load the bitstream, then
+ echo 1 > /sys/bus/pci/rescan.  A rescan enumerates the new design from
+ scratch, so its BARs may differ.
+ 
++Unplanned, on 7.3, the link goes down and recovery runs, but the root
++port's reset is over in about a second and loading a bitstream over JTAG
++takes longer.  The PCI core then takes the absent card for a ready one
++(with RRS visibility on, its wait reads ~0 as "no RRS"), so slot_reset
++checks for itself: a card that isn't there, has another serial number
++(another design), or didn't take its config space back is lost, not
++recovered.  The recovery fails, the driver treats the card as removed
++(GONE, ENODEV, SIGBUS on the maps), and remove + rescan as above bring the
++new design in.  Seen on the Quartz64-A: the program on the BARs got
++SIGBUS, no SError.  Only a card back in time with the same design comes
++through as recovered (DOWN, UP).
++
+ Remove.  The card is quiesced and disabled, the maps taken away, readers
+ woken with a GONE event.  Open files keep working as far as freeing their
+ buffers goes; everything else answers ENODEV.
+diff --git a/drivers/misc/pcieown/pcieown.c b/drivers/misc/pcieown/pcieown.c
+index e3962a8cb818..343b7134c154 100644
+--- a/drivers/misc/pcieown/pcieown.c
++++ b/drivers/misc/pcieown/pcieown.c
+@@ -1303,18 +1303,37 @@ static pci_ers_result_t po_error_detected(struct pci_dev *pdev, pci_channel_stat
+ 
+ 	mutex_lock(&po->lock);
+ 	po_quiesce_locked(po);
++	/* lost for good: as if removed, until a remove and a rescan */
++	if (state == pci_channel_io_perm_failure)
++		po->gone = true;
+ 	mutex_unlock(&po->lock);
+ 
+-	if (state == pci_channel_io_perm_failure)
++	if (state == pci_channel_io_perm_failure) {
++		wake_up_interruptible_all(&po->wq);
+ 		return PCI_ERS_RESULT_DISCONNECT;
++	}
+ 
+ 	return PCI_ERS_RESULT_NEED_RESET;
+ }
+ 
+ static pci_ers_result_t po_slot_reset(struct pci_dev *pdev)
+ {
++	struct po_dev *po = pci_get_drvdata(pdev);
++	u16 cmd;
++
++	/*
++	 * With RRS visibility on, the wait after the reset takes an absent
++	 * card (~0) for a ready one, and a reloaded FPGA may still be loading
++	 * or be another design: then the card is lost, not recovered.
++	 */
++	if (!pci_device_is_present(pdev) || pci_get_dsn(pdev) != po->dsn)
++		return PCI_ERS_RESULT_DISCONNECT;
++
+ 	pci_restore_state(pdev);
+ 	pci_clear_master(pdev);
++	pci_read_config_word(pdev, PCI_COMMAND, &cmd);
++	if (!(cmd & PCI_COMMAND_MEMORY))
++		return PCI_ERS_RESULT_DISCONNECT;
+ 	pci_save_state(pdev);
+ 
+ 	return PCI_ERS_RESULT_RECOVERED;
+-- 
+2.47.3
+

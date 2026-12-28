@@ -1,0 +1,705 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "D.R.racer" <drracer@seznam.cz>
+Date: Sun, 18 Oct 2026 21:57:49 +0200
+Subject: drm/sun4i: backend: expose the hardware cursor as a cursor plane
+
+The A10/A20 display backend has a hardware cursor unit of its own,
+separate from its four layers and drawn above them: 32x32 pixels at 8
+bits per pixel through a palette of 256 ARGB8888 colours (or larger
+cursors at fewer bits per pixel). sun4i-drm does not use it, so X falls
+back to a software cursor and redraws it on every mouse move; on a
+Cubietruck that is enough to make video playback miss frames while the
+mouse moves. The vendor 3.4 stack (fbturbo) used the unit.
+
+Expose it as a 32x32 ARGB8888 cursor plane. The image is converted into
+palette and indices when a commit other than a legacy cursor move
+touches the plane (a new framebuffer or source rectangle, or an image
+redrawn in place) (straight alpha, index 0 transparent; an image with
+more than 255 colours loses low bits per channel until it fits); a move
+only rewrites the position registers. An image the unit cannot show
+(larger than 32x32, or without a kernel mapping) is refused when it is
+set, even off-screen, so that userspace falls back to a software cursor.
+The position registers take negative coordinates (two's complement), and
+the unit clips a cursor partly above or left of the screen itself.
+Moving a visible cursor with the same image is an async plane update
+(written immediately, latched at the next vblank); the async path is not
+taken while another commit on the CRTC is still being programmed.
+
+Cursor-only commits must not involve the layers. The backend's
+atomic_check skips the layer check for them (otherwise every layer of
+the CRTC is added to the state, which rules out the single-plane async
+update and reprograms all layers, frontend included, on every move), and
+atomic_begin does not wait for the previous register load (one vblank
+per move: with a 125 Hz mouse that blocked the X server in the cursor
+ioctl, the cursor trailed the mouse by up to a second and the timer
+interrupt rate rose from about 600/s to 8500/s). MODCTL holds the layer
+enables next to the cursor enable, and a read while a register load is
+pending can return stale bits, so a cursor-only commit touches MODCTL
+only when the cursor enable has to change, and every cursor write to
+MODCTL checks the load first. If the load never completes, MODCTL is
+left alone and the change stays pending; the next commit retries it, and
+async moves are refused until then. Every full commit on the CRTC also
+brings HWC_EN in line with the cursor plane after its wait, so a pending
+change is applied even if the plane was detached.
+
+The plane has an immutable zpos above the layers so that zpos
+normalisation keeps the layers' order, and the backend's layer check
+skips it. The DRM cursor size is set to 32x32 so that userspace sizes
+its cursors accordingly; the hint is set where the plane is created,
+so the other SoCs keep the default.
+
+Register layout from the A20 user manual (DEBE_HWCCTL_REG,
+DEBE_HWCFBCTL_REG, HWC pattern memory and palette). The plane is only
+created for the A10 and A20 backends; the other SoCs sun4i-drm drives
+are left alone. The manual's HWCFBCTL coordinate offset fields do not
+crop the image: on the A20 they move the whole cursor (the X offset up,
+the Y offset left), so they are left at 0.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/gpu/drm/sun4i/sun4i_backend.c |  39 +-
+ drivers/gpu/drm/sun4i/sun4i_backend.h |  11 +
+ drivers/gpu/drm/sun4i/sun4i_crtc.c    |  11 +-
+ drivers/gpu/drm/sun4i/sun4i_crtc.h    |  32 +
+ drivers/gpu/drm/sun4i/sun4i_layer.c   | 374 +++++++++-
+ drivers/gpu/drm/sun4i/sun4i_layer.h   |   1 +
+ 6 files changed, 458 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/gpu/drm/sun4i/sun4i_backend.c b/drivers/gpu/drm/sun4i/sun4i_backend.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_backend.c
++++ b/drivers/gpu/drm/sun4i/sun4i_backend.c
+@@ -27,6 +27,7 @@
+ #include <drm/drm_probe_helper.h>
+ 
+ #include "sun4i_backend.h"
++#include "sun4i_crtc.h"
+ #include "sun4i_drv.h"
+ #include "sun4i_frontend.h"
+ #include "sun4i_layer.h"
+@@ -38,6 +39,9 @@ struct sun4i_backend_quirks {
+ 
+ 	/* alpha at the lowest z position is not always supported */
+ 	bool supports_lowest_plane_alpha;
++
++	/* hardware cursor unit with the A10/A20 register layout */
++	bool has_hwc;
+ };
+ 
+ static const u32 sunxi_rgb2yuv_coef[12] = {
+@@ -456,15 +460,25 @@ static bool sun4i_backend_plane_is_supported(struct drm_plane_state *state,
+ 	return true;
+ }
+ 
++/* Wait until the previous register load has been latched (at vblank). */
++int sun4i_backend_wait_reg_load(struct sun4i_backend *backend)
++{
++	u32 val;
++
++	return regmap_read_poll_timeout(backend->engine.regs,
++					SUN4I_BACKEND_REGBUFFCTL_REG,
++					val, !(val & SUN4I_BACKEND_REGBUFFCTL_LOADCTL),
++					100, 50000);
++}
++
+ static void sun4i_backend_atomic_begin(struct sunxi_engine *engine,
+ 				       struct drm_crtc_state *old_state)
+ {
+-	u32 val;
++	struct sun4i_backend *backend = engine_to_sun4i_backend(engine);
+ 
+-	WARN_ON(regmap_read_poll_timeout(engine->regs,
+-					 SUN4I_BACKEND_REGBUFFCTL_REG,
+-					 val, !(val & SUN4I_BACKEND_REGBUFFCTL_LOADCTL),
+-					 100, 50000));
++	/* after a failed wait the cursor sync would only time out again */
++	if (!WARN_ON(sun4i_backend_wait_reg_load(backend)) && backend->cursor)
++		sun4i_cursor_sync_enable(backend->cursor);
+ }
+ 
+ static int sun4i_backend_atomic_check(struct sunxi_engine *engine,
+@@ -485,10 +499,20 @@ static int sun4i_backend_atomic_check(struct sunxi_engine *engine,
+ 
+ 	DRM_DEBUG_DRIVER("Starting checking our planes\n");
+ 
+-	if (!crtc_state->planes_changed)
++	/*
++	 * A cursor move sets planes_changed too; checking the layers would add
++	 * them all to the state, making every move a full commit (and ruling
++	 * out the cursor's async update, which needs a single-plane state).
++	 */
++	if (!crtc_state->planes_changed ||
++	    sun4i_crtc_cursor_only(state, crtc_state->crtc))
+ 		return 0;
+ 
+ 	drm_for_each_plane_mask(plane, drm, crtc_state->plane_mask) {
++		/* the hardware cursor is not a layer */
++		if (plane->type == DRM_PLANE_TYPE_CURSOR)
++			continue;
++
+ 		struct drm_plane_state *plane_state =
+ 			drm_atomic_get_plane_state(state, plane);
+ 		if (IS_ERR(plane_state))
+@@ -933,6 +957,7 @@ static int sun4i_backend_bind(struct device *dev, struct device *master,
+ 	}
+ 
+ 	backend->quirks = quirks;
++	backend->has_hwc = quirks->has_hwc;
+ 
+ 	return 0;
+ 
+@@ -983,6 +1008,7 @@ static void sun4i_backend_remove(struct platform_device *pdev)
+ 
+ static const struct sun4i_backend_quirks sun4i_backend_quirks = {
+ 	.needs_output_muxing = true,
++	.has_hwc = true,
+ };
+ 
+ static const struct sun4i_backend_quirks sun5i_backend_quirks = {
+@@ -993,6 +1019,7 @@ static const struct sun4i_backend_quirks sun6i_backend_quirks = {
+ 
+ static const struct sun4i_backend_quirks sun7i_backend_quirks = {
+ 	.needs_output_muxing = true,
++	.has_hwc = true,
+ };
+ 
+ static const struct sun4i_backend_quirks sun8i_a33_backend_quirks = {
+diff --git a/drivers/gpu/drm/sun4i/sun4i_backend.h b/drivers/gpu/drm/sun4i/sun4i_backend.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_backend.h
++++ b/drivers/gpu/drm/sun4i/sun4i_backend.h
+@@ -103,7 +103,13 @@
+ #define SUN4I_BACKEND_REG_LOAD_FINISHED			BIT(1)
+ 
+ #define SUN4I_BACKEND_HWCCTL_REG		0x8d8
++/* signed 16-bit: the unit clips a cursor partly above or left of the screen */
++#define SUN4I_BACKEND_HWCCTL_YCOOR(y)			(((u32)(y) & 0xffff) << 16)
++#define SUN4I_BACKEND_HWCCTL_XCOOR(x)			((u32)(x) & 0xffff)
+ #define SUN4I_BACKEND_HWCFBCTL_REG		0x8e0
++#define SUN4I_BACKEND_HWCFBCTL_YSIZE_32			(0 << 4)
++#define SUN4I_BACKEND_HWCFBCTL_XSIZE_32			(0 << 2)
++#define SUN4I_BACKEND_HWCFBCTL_FBFMT_8BPP		(3 << 0)
+ #define SUN4I_BACKEND_WBCTL_REG			0x8f0
+ #define SUN4I_BACKEND_WBADD_REG			0x8f4
+ #define SUN4I_BACKEND_WBLINEWIDTH_REG		0x8f8
+@@ -184,6 +190,10 @@ struct sun4i_backend {
+ 	bool			frontend_teardown;
+ 
+ 	const struct sun4i_backend_quirks	*quirks;
++
++	/* A10/A20 hardware cursor unit, exposed as a cursor plane */
++	bool			has_hwc;
++	struct drm_plane	*cursor;
+ };
+ 
+ static inline struct sun4i_backend *
+@@ -192,6 +202,7 @@ engine_to_sun4i_backend(struct sunxi_engine *engine)
+ 	return container_of(engine, struct sun4i_backend, engine);
+ }
+ 
++int sun4i_backend_wait_reg_load(struct sun4i_backend *backend);
+ void sun4i_backend_layer_enable(struct sun4i_backend *backend,
+ 				int layer, bool enable);
+ bool sun4i_backend_format_is_supported(uint32_t fmt, uint64_t modifier);
+diff --git a/drivers/gpu/drm/sun4i/sun4i_crtc.c b/drivers/gpu/drm/sun4i/sun4i_crtc.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_crtc.c
++++ b/drivers/gpu/drm/sun4i/sun4i_crtc.c
+@@ -79,7 +79,13 @@ static void sun4i_crtc_atomic_begin(struct drm_crtc *crtc,
+ 		crtc->state->event = NULL;
+ 	}
+ 
+-	if (engine->ops->atomic_begin)
++	/*
++	 * The backend waits here for the previous commit's register load (the
++	 * next vblank) before the layers are reprogrammed. A cursor-only commit
++	 * rewrites just the cursor registers and need not wait: blocking each
++	 * mouse move for a frame stalls the X server.
++	 */
++	if (engine->ops->atomic_begin && !sun4i_crtc_cursor_only(state, crtc))
+ 		engine->ops->atomic_begin(engine, old_state);
+ }
+ 
+@@ -262,7 +268,8 @@ struct sun4i_crtc *sun4i_crtc_init(struct drm_device *drm,
+ 		uint32_t possible_crtcs = drm_crtc_mask(&scrtc->crtc);
+ 		struct drm_plane *plane = planes[i];
+ 
+-		if (plane->type == DRM_PLANE_TYPE_OVERLAY)
++		if (plane->type == DRM_PLANE_TYPE_OVERLAY ||
++		    plane->type == DRM_PLANE_TYPE_CURSOR)
+ 			plane->possible_crtcs = possible_crtcs;
+ 	}
+ 
+diff --git a/drivers/gpu/drm/sun4i/sun4i_crtc.h b/drivers/gpu/drm/sun4i/sun4i_crtc.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_crtc.h
++++ b/drivers/gpu/drm/sun4i/sun4i_crtc.h
+@@ -9,6 +9,9 @@
+ #ifndef _SUN4I_CRTC_H_
+ #define _SUN4I_CRTC_H_
+ 
++#include <drm/drm_atomic.h>
++#include <drm/drm_plane.h>
++
+ struct sun4i_crtc {
+ 	struct drm_crtc			crtc;
+ 	struct drm_pending_vblank_event	*event;
+@@ -22,6 +25,35 @@ static inline struct sun4i_crtc *drm_crtc_to_sun4i_crtc(struct drm_crtc *crtc)
+ 	return container_of(crtc, struct sun4i_crtc, crtc);
+ }
+ 
++/*
++ * True if the commit touches only the hardware cursor of @crtc: its cursor
++ * plane is part of the state, no layer plane on it is, and no modeset is
++ * needed. Such commits must not reprogram the layers or wait for their
++ * register load.
++ */
++static inline bool sun4i_crtc_cursor_only(struct drm_atomic_commit *state,
++					  struct drm_crtc *crtc)
++{
++	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
++	struct drm_plane_state *old_state, *new_state;
++	struct drm_plane *plane;
++	bool cursor = false;
++	int i;
++
++	if (crtc_state && drm_atomic_crtc_needs_modeset(crtc_state))
++		return false;
++
++	for_each_oldnew_plane_in_state(state, plane, old_state, new_state, i) {
++		if (old_state->crtc != crtc && new_state->crtc != crtc)
++			continue;
++		if (plane->type != DRM_PLANE_TYPE_CURSOR)
++			return false;
++		cursor = true;
++	}
++
++	return cursor;
++}
++
+ struct sun4i_crtc *sun4i_crtc_init(struct drm_device *drm,
+ 				   struct sunxi_engine *engine,
+ 				   struct sun4i_tcon *tcon);
+diff --git a/drivers/gpu/drm/sun4i/sun4i_layer.c b/drivers/gpu/drm/sun4i/sun4i_layer.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_layer.c
++++ b/drivers/gpu/drm/sun4i/sun4i_layer.c
+@@ -9,9 +9,15 @@
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_blend.h>
++#include <drm/drm_fb_dma_helper.h>
++#include <drm/drm_framebuffer.h>
++#include <drm/drm_fourcc.h>
++#include <drm/drm_gem_dma_helper.h>
+ #include <drm/drm_gem_atomic_helper.h>
++#include <drm/drm_print.h>
+ 
+ #include "sun4i_backend.h"
++#include "sun4i_crtc.h"
+ #include "sun4i_frontend.h"
+ #include "sun4i_layer.h"
+ #include "sunxi_engine.h"
+@@ -231,6 +237,361 @@ static struct sun4i_layer *sun4i_layer_init_one(struct drm_device *drm,
+ 	return layer;
+ }
+ 
++/*
++ * Hardware cursor: the backend has a cursor unit of its own, separate from
++ * the four layers and drawn above them. It is used at 32x32 pixels with 8
++ * bits per pixel indexing a palette of 256 ARGB8888 colours. A new image is
++ * converted to palette and indices; moving the cursor only rewrites its
++ * position. Without it X draws the cursor in software, which costs a redraw
++ * on every mouse move.
++ */
++#define SUN4I_CURSOR_SIZE	32
++
++struct sun4i_cursor {
++	struct drm_plane	plane;
++	struct sun4i_backend	*backend;
++	bool			hwc_enabled;	/* HWC_EN as last written */
++	u32			palette[256];
++	u32			pattern[SUN4I_CURSOR_SIZE * SUN4I_CURSOR_SIZE / 4];
++};
++
++static inline struct sun4i_cursor *plane_to_sun4i_cursor(struct drm_plane *plane)
++{
++	return container_of(plane, struct sun4i_cursor, plane);
++}
++
++static const uint32_t sun4i_cursor_formats[] = {
++	DRM_FORMAT_ARGB8888,
++};
++
++/* Straight (non-premultiplied) ARGB, low `shift` bits of each channel cleared. */
++static u32 sun4i_cursor_color(u32 argb, unsigned int shift)
++{
++	u32 a = argb >> 24, mask = 0xff & ~((1U << shift) - 1);
++	u32 r = (argb >> 16) & 0xff, g = (argb >> 8) & 0xff, b = argb & 0xff;
++
++	/* DRM cursor images are premultiplied, the blender expects straight colour */
++	r = min(r * 255 / a, 255U);
++	g = min(g * 255 / a, 255U);
++	b = min(b * 255 / a, 255U);
++
++	return (a & mask) << 24 | (r & mask) << 16 | (g & mask) << 8 | (b & mask);
++}
++
++/*
++ * Convert the image to palette and indices; index 0 is transparent. Images
++ * with more than 255 distinct colours lose low bits per channel until they fit.
++ */
++static void sun4i_cursor_load(struct sun4i_cursor *cursor,
++			      struct drm_plane_state *state)
++{
++	struct drm_framebuffer *fb = state->fb;
++	struct drm_gem_dma_object *obj = drm_fb_dma_get_gem_obj(fb, 0);
++	unsigned int w = min(state->src_w >> 16, (u32)SUN4I_CURSOR_SIZE);
++	unsigned int h = min(state->src_h >> 16, (u32)SUN4I_CURSOR_SIZE);
++	const u8 *src = (const u8 *)obj->vaddr + fb->offsets[0] +
++			(state->src_y >> 16) * fb->pitches[0] + (state->src_x >> 16) * 4;
++	u8 *index = (u8 *)cursor->pattern;
++	struct regmap *regs = cursor->backend->engine.regs;
++	unsigned int shift, count = 1;
++
++	for (shift = 0; shift < 8; shift++) {
++		unsigned int x, y;
++
++		memset(cursor->palette, 0, sizeof(cursor->palette));
++		memset(cursor->pattern, 0, sizeof(cursor->pattern));
++		count = 1;
++
++		for (y = 0; y < h && count <= 256; y++) {
++			const u32 *line = (const u32 *)(src + y * fb->pitches[0]);
++
++			for (x = 0; x < w; x++) {
++				unsigned int i;
++				u32 color;
++
++				if (!(line[x] >> 24))
++					continue;
++
++				color = sun4i_cursor_color(line[x], shift);
++				for (i = 1; i < count; i++)
++					if (cursor->palette[i] == color)
++						break;
++				if (i == count) {
++					if (count == 256) {
++						count++;
++						break;
++					}
++					cursor->palette[count++] = color;
++				}
++				index[y * SUN4I_CURSOR_SIZE + x] = i;
++			}
++		}
++		if (count <= 256)
++			break;
++	}
++
++	regmap_bulk_write(regs, SUN4I_BACKEND_HWCCOLORTAB_OFF, cursor->palette,
++			  ARRAY_SIZE(cursor->palette));
++	regmap_bulk_write(regs, SUN4I_BACKEND_HWCPATTERN_OFF, cursor->pattern,
++			  ARRAY_SIZE(cursor->pattern));
++}
++
++static int sun4i_cursor_atomic_check(struct drm_plane *plane,
++				     struct drm_atomic_commit *state)
++{
++	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_crtc_state *crtc_state;
++	int ret;
++
++	if (!new_state->crtc)
++		return 0;
++
++	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
++	if (WARN_ON(!crtc_state))
++		return -EINVAL;
++
++	ret = drm_atomic_helper_check_plane_state(new_state, crtc_state,
++						  DRM_PLANE_NO_SCALING,
++						  DRM_PLANE_NO_SCALING,
++						  true, true);
++	/*
++	 * Check the image even while the plane is invisible (off-screen or on
++	 * a disabled CRTC): refusing it only once it moves into view would
++	 * leave X without its software-cursor fallback.
++	 */
++	if (ret || !new_state->fb)
++		return ret;
++
++	if (new_state->crtc_w > SUN4I_CURSOR_SIZE ||
++	    new_state->crtc_h > SUN4I_CURSOR_SIZE)
++		return -EINVAL;
++
++	/* the image is read by the CPU */
++	if (!drm_fb_dma_get_gem_obj(new_state->fb, 0)->vaddr)
++		return -EINVAL;
++
++	return 0;
++}
++
++static void sun4i_cursor_set_position(struct regmap *regs,
++				      struct drm_plane_state *state)
++{
++	/*
++	 * Negative coordinates are clipped by the unit. The "coordinate
++	 * offset" fields of HWCFBCTL do not crop the image: they move the
++	 * whole cursor up (X offset) or left (Y offset), so they stay 0.
++	 */
++	regmap_write(regs, SUN4I_BACKEND_HWCCTL_REG,
++		     SUN4I_BACKEND_HWCCTL_YCOOR(state->crtc_y) |
++		     SUN4I_BACKEND_HWCCTL_XCOOR(state->crtc_x));
++	regmap_write(regs, SUN4I_BACKEND_HWCFBCTL_REG,
++		     SUN4I_BACKEND_HWCFBCTL_YSIZE_32 |
++		     SUN4I_BACKEND_HWCFBCTL_XSIZE_32 |
++		     SUN4I_BACKEND_HWCFBCTL_FBFMT_8BPP);
++}
++
++static bool sun4i_cursor_src_changed(const struct drm_plane_state *a,
++				     const struct drm_plane_state *b)
++{
++	return a->src_x != b->src_x || a->src_y != b->src_y ||
++	       a->src_w != b->src_w || a->src_h != b->src_h;
++}
++
++/*
++ * MODCTL also holds the layer enable bits, and a read while a register load
++ * is pending can return stale ones. Cursor-only commits skip the wait in
++ * atomic_begin to keep moves fast, so they touch MODCTL only when HWC_EN has
++ * to change. Every write checks the load first (in full commits it already
++ * completed in atomic_begin). If the load never completes (a stalled CRTC),
++ * MODCTL is left alone and the change stays pending in hwc_enabled for the
++ * next commit to retry.
++ */
++static void sun4i_cursor_set_enable(struct sun4i_cursor *cursor, bool enable)
++{
++	if (sun4i_backend_wait_reg_load(cursor->backend)) {
++		drm_warn_once(cursor->plane.dev,
++			      "register load pending, cursor enable not updated\n");
++		return;
++	}
++
++	regmap_update_bits(cursor->backend->engine.regs,
++			   SUN4I_BACKEND_MODCTL_REG,
++			   SUN4I_BACKEND_MODCTL_HWC_EN,
++			   enable ? SUN4I_BACKEND_MODCTL_HWC_EN : 0);
++	cursor->hwc_enabled = enable;
++}
++
++/*
++ * Called by every full commit on the CRTC, after atomic_begin waited for the
++ * register load: bring HWC_EN in line with the cursor plane even when the
++ * plane is not part of the commit, e.g. a hide that a failed wait left
++ * pending when the plane was detached.
++ */
++void sun4i_cursor_sync_enable(struct drm_plane *plane)
++{
++	struct sun4i_cursor *cursor = plane_to_sun4i_cursor(plane);
++	struct drm_plane_state *state = plane->state;
++	bool want = state && state->crtc && state->visible;
++
++	if (cursor->hwc_enabled != want)
++		sun4i_cursor_set_enable(cursor, want);
++}
++
++static void sun4i_cursor_atomic_update(struct drm_plane *plane,
++				       struct drm_atomic_commit *state)
++{
++	struct drm_plane_state *old_state = drm_atomic_get_old_plane_state(state, plane);
++	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
++	struct sun4i_cursor *cursor = plane_to_sun4i_cursor(plane);
++	struct drm_crtc *crtc = new_state->crtc ?: old_state->crtc;
++	bool cursor_only = sun4i_crtc_cursor_only(state, crtc);
++
++	if (!new_state->visible) {
++		if (cursor->hwc_enabled || !cursor_only)
++			sun4i_cursor_set_enable(cursor, false);
++		return;
++	}
++
++	/*
++	 * A legacy cursor move keeps the image; any other commit may have
++	 * redrawn it in the same framebuffer.
++	 */
++	if (new_state->fb != old_state->fb || !old_state->visible ||
++	    sun4i_cursor_src_changed(new_state, old_state) ||
++	    !state->legacy_cursor_update)
++		sun4i_cursor_load(cursor, new_state);
++
++	sun4i_cursor_set_position(cursor->backend->engine.regs, new_state);
++	if (!cursor->hwc_enabled || !cursor_only)
++		sun4i_cursor_set_enable(cursor, true);
++}
++
++/*
++ * Moving a visible cursor (same image) bypasses the commit queue, so that
++ * a fast mouse does not queue one full commit per move. The new position
++ * is latched by the backend at the next vblank.
++ */
++static int sun4i_cursor_atomic_async_check(struct drm_plane *plane,
++					   struct drm_atomic_commit *state,
++					   bool flip)
++{
++	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_crtc_state *crtc_state;
++	struct drm_crtc_commit *commit;
++	int ret;
++
++	/* a pending enable is retried by the normal path */
++	if (!state->legacy_cursor_update || !plane->state ||
++	    !plane->state->visible || !plane_to_sun4i_cursor(plane)->hwc_enabled ||
++	    new_state->fb != plane->state->fb ||
++	    sun4i_cursor_src_changed(new_state, plane->state))
++		return -EINVAL;
++
++	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
++	if (!crtc_state || !crtc_state->active)
++		return -EINVAL;
++
++	/*
++	 * The async update triggers a register load; with another commit on
++	 * this CRTC still being programmed it would latch half of its layer
++	 * registers. Take the normal path then.
++	 */
++	commit = new_state->crtc->state->commit;
++	if (commit && !try_wait_for_completion(&commit->hw_done))
++		return -EBUSY;
++
++	ret = drm_atomic_helper_check_plane_state(new_state, crtc_state,
++						  DRM_PLANE_NO_SCALING,
++						  DRM_PLANE_NO_SCALING,
++						  true, true);
++	if (ret || !new_state->visible)
++		return -EINVAL;
++
++	return 0;
++}
++
++static void sun4i_cursor_atomic_async_update(struct drm_plane *plane,
++					     struct drm_atomic_commit *state)
++{
++	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
++	struct sun4i_cursor *cursor = plane_to_sun4i_cursor(plane);
++	struct regmap *regs = cursor->backend->engine.regs;
++
++	swap(plane->state->fb, new_state->fb);
++	plane->state->crtc_x = new_state->crtc_x;
++	plane->state->crtc_y = new_state->crtc_y;
++	plane->state->crtc_w = new_state->crtc_w;
++	plane->state->crtc_h = new_state->crtc_h;
++	plane->state->src_x = new_state->src_x;
++	plane->state->src_y = new_state->src_y;
++	plane->state->src_w = new_state->src_w;
++	plane->state->src_h = new_state->src_h;
++	plane->state->src = new_state->src;
++	plane->state->dst = new_state->dst;
++
++	sun4i_cursor_set_position(regs, plane->state);
++	regmap_write(regs, SUN4I_BACKEND_REGBUFFCTL_REG,
++		     SUN4I_BACKEND_REGBUFFCTL_AUTOLOAD_DIS |
++		     SUN4I_BACKEND_REGBUFFCTL_LOADCTL);
++}
++
++static void sun4i_cursor_atomic_disable(struct drm_plane *plane,
++					struct drm_atomic_commit *state)
++{
++	sun4i_cursor_set_enable(plane_to_sun4i_cursor(plane), false);
++}
++
++static const struct drm_plane_helper_funcs sun4i_cursor_helper_funcs = {
++	.atomic_check		= sun4i_cursor_atomic_check,
++	.atomic_update		= sun4i_cursor_atomic_update,
++	.atomic_disable		= sun4i_cursor_atomic_disable,
++	.atomic_async_check	= sun4i_cursor_atomic_async_check,
++	.atomic_async_update	= sun4i_cursor_atomic_async_update,
++};
++
++static const struct drm_plane_funcs sun4i_cursor_funcs = {
++	.update_plane		= drm_atomic_helper_update_plane,
++	.disable_plane		= drm_atomic_helper_disable_plane,
++	.destroy		= drm_plane_cleanup,
++	.reset			= drm_atomic_helper_plane_reset,
++	.atomic_duplicate_state	= drm_atomic_helper_plane_duplicate_state,
++	.atomic_destroy_state	= drm_atomic_helper_plane_destroy_state,
++};
++
++static struct drm_plane *sun4i_cursor_init(struct drm_device *drm,
++					   struct sun4i_backend *backend)
++{
++	struct sun4i_cursor *cursor;
++	int ret;
++
++	cursor = devm_kzalloc(drm->dev, sizeof(*cursor), GFP_KERNEL);
++	if (!cursor)
++		return ERR_PTR(-ENOMEM);
++
++	cursor->backend = backend;
++	backend->cursor = &cursor->plane;
++
++	/* possible crtcs are set later */
++	ret = drm_universal_plane_init(drm, &cursor->plane, 0,
++				       &sun4i_cursor_funcs,
++				       sun4i_cursor_formats,
++				       ARRAY_SIZE(sun4i_cursor_formats),
++				       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
++	if (ret)
++		return ERR_PTR(ret);
++
++	drm_plane_helper_add(&cursor->plane, &sun4i_cursor_helper_funcs);
++	/* above all layers, so that zpos normalisation keeps their order */
++	drm_plane_create_zpos_immutable_property(&cursor->plane,
++						 SUN4I_BACKEND_NUM_LAYERS);
++
++	/* userspace sizes its cursors by this hint; the unit is used at 32x32 */
++	drm->mode_config.cursor_width = 32;
++	drm->mode_config.cursor_height = 32;
++
++	return &cursor->plane;
++}
++
+ struct drm_plane **sun4i_layers_init(struct drm_device *drm,
+ 				     struct sunxi_engine *engine)
+ {
+@@ -238,8 +599,8 @@ struct drm_plane **sun4i_layers_init(struct drm_device *drm,
+ 	struct sun4i_backend *backend = engine_to_sun4i_backend(engine);
+ 	int i;
+ 
+-	/* We need to have a sentinel at the need, hence the overallocation */
+-	planes = devm_kcalloc(drm->dev, SUN4I_BACKEND_NUM_LAYERS + 1,
++	/* layers, the cursor and a sentinel at the end */
++	planes = devm_kcalloc(drm->dev, SUN4I_BACKEND_NUM_LAYERS + 2,
+ 			      sizeof(*planes), GFP_KERNEL);
+ 	if (!planes)
+ 		return ERR_PTR(-ENOMEM);
+@@ -258,5 +619,14 @@ struct drm_plane **sun4i_layers_init(struct drm_device *drm,
+ 		planes[i] = &layer->plane;
+ 	}
+ 
++	if (!backend->has_hwc)
++		return planes;
++
++	planes[i] = sun4i_cursor_init(drm, backend);
++	if (IS_ERR(planes[i])) {
++		dev_err(drm->dev, "Couldn't initialize the cursor plane\n");
++		return ERR_CAST(planes[i]);
++	}
++
+ 	return planes;
+ }
+diff --git a/drivers/gpu/drm/sun4i/sun4i_layer.h b/drivers/gpu/drm/sun4i/sun4i_layer.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_layer.h
++++ b/drivers/gpu/drm/sun4i/sun4i_layer.h
+@@ -36,6 +36,7 @@ state_to_sun4i_layer_state(struct drm_plane_state *state)
+ 	return container_of(state, struct sun4i_layer_state, state);
+ }
+ 
++void sun4i_cursor_sync_enable(struct drm_plane *plane);
+ struct drm_plane **sun4i_layers_init(struct drm_device *drm,
+ 				     struct sunxi_engine *engine);
+ 
+-- 
+Armbian
+

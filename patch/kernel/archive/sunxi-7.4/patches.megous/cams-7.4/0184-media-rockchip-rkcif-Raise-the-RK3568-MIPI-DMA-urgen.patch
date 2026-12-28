@@ -1,0 +1,101 @@
+From ea8d306e4d000eb180122b72cfc8c9c7e48c304a Mon Sep 17 00:00:00 2001
+From: Ondrej Jirman <megi@xff.cz>
+Date: Sun, 18 Oct 2026 10:55:28 +0200
+Subject: [PATCH] media: rockchip: rkcif: Raise the RK3568 MIPI DMA urgency as
+ the vendor does
+
+The MIPI path control register (0xa0) was written with the RK3588's
+capture enable bit, which is the water line enable on the RK3568 and
+its reset value, so press and hurry stayed off. The vendor kernel sets
+press 3, hurry 3 and the water line to 25%.
+
+Make the value part of the match data and use the vendor's on the
+RK3568. A 4208x3120 30 fps capture on the Quartz64 Model A overflowed
+the DMA Y FIFO (interrupt status bit 16) while other DRAM traffic ran.
+
+Signed-off-by: Ondrej Jirman <megi@xff.cz>
+---
+ .../rockchip/rkcif/rkcif-capture-mipi.c       | 25 ++++++++++++++-----
+ .../platform/rockchip/rkcif/rkcif-common.h    |  2 ++
+ 2 files changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c b/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
+index de0b89763169..0cf4849493fa 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
+@@ -47,6 +47,13 @@
+ #define RK3588_MIPI_CTRL0_CROP_EN     BIT(4)
+ #define RK3588_MIPI_CTRL0_PARSE(type) ((type) << 1)
+ 
++#define RK3568_MIPI_CTRL_PRESS(v)     (((v) & 0x3) << 13)
++#define RK3568_MIPI_CTRL_PRESS_EN     BIT(12)
++#define RK3568_MIPI_CTRL_HURRY(v)     (((v) & 0x3) << 5)
++#define RK3568_MIPI_CTRL_HURRY_EN     BIT(4)
++#define RK3568_MIPI_CTRL_WATER_LINE_25 (0x2 << 1)
++#define RK3568_MIPI_CTRL_WATER_LINE_EN BIT(0)
++
+ #define RK3588_MIPI_CTRL_CAP_EN       BIT(0)
+ 
+ #define RKCIF_MIPI_CTRL0_DT_ID(id)    ((id) << 10)
+@@ -441,6 +448,15 @@ rkcif_rk3568_mipi_ctrl0(struct rkcif_stream *stream,
+ const struct rkcif_mipi_match_data rkcif_rk3568_vicap_mipi_match_data = {
+ 	.mipi_num = 1,
+ 	.int_err_mask = RK3568_MIPI_INT_ERRORS,
++	/*
++	 * Raise the urgency of the DMA writes once the FIFO fills to the
++	 * water line, with the vendor kernel's values (the reset value 0x1
++	 * leaves them off).
++	 */
++	.mipi_ctrl = RK3568_MIPI_CTRL_PRESS(3) | RK3568_MIPI_CTRL_PRESS_EN |
++		     RK3568_MIPI_CTRL_HURRY(3) | RK3568_MIPI_CTRL_HURRY_EN |
++		     RK3568_MIPI_CTRL_WATER_LINE_25 |
++		     RK3568_MIPI_CTRL_WATER_LINE_EN,
+ 	.mipi_ctrl0 = rkcif_rk3568_mipi_ctrl0,
+ 	.regs = {
+ 		[RKCIF_MIPI_CTRL] = 0x20,
+@@ -560,6 +576,7 @@ rkcif_rk3576_mipi_ctrl1(struct rkcif_stream *stream,
+ 
+ const struct rkcif_mipi_match_data rkcif_rk3576_vicap_mipi_match_data = {
+ 	.mipi_num = 5,
++	.mipi_ctrl = RK3588_MIPI_CTRL_CAP_EN,
+ 	.mipi_ctrl0 = rkcif_rk3576_mipi_ctrl0,
+ 	.mipi_ctrl1 = rkcif_rk3576_mipi_ctrl1,
+ 	.regs = {
+@@ -688,6 +705,7 @@ rkcif_rk3588_mipi_ctrl0(struct rkcif_stream *stream,
+ 
+ const struct rkcif_mipi_match_data rkcif_rk3588_vicap_mipi_match_data = {
+ 	.mipi_num = 6,
++	.mipi_ctrl = RK3588_MIPI_CTRL_CAP_EN,
+ 	.mipi_ctrl0 = rkcif_rk3588_mipi_ctrl0,
+ 	.regs = {
+ 		[RKCIF_MIPI_CTRL] = 0x20,
+@@ -1049,12 +1067,7 @@ static int rkcif_mipi_start_streaming(struct rkcif_stream *stream)
+ 
+ 	rkcif_mipi_side_start(stream, active_out_fmt);
+ 
+-	/*
+-	 * TODO: This bit has a different meaning on the RK3568, but it is
+-	 * set there by default anyway. While correct, this is not exactly
+-	 * nice and shall be reworked during the next refactoring.
+-	 */
+-	rkcif_mipi_write(interface, RKCIF_MIPI_CTRL, RK3588_MIPI_CTRL_CAP_EN);
++	rkcif_mipi_write(interface, RKCIF_MIPI_CTRL, match_data->mipi_ctrl);
+ 
+ 	ret = 0;
+ 
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-common.h b/drivers/media/platform/rockchip/rkcif/rkcif-common.h
+index 4e0e62977bb9..d5d132191267 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-common.h
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-common.h
+@@ -210,6 +210,8 @@ struct rkcif_mipi_match_data {
+ 	unsigned int regs_id[RKCIF_ID_MAX][RKCIF_MIPI_ID_REGISTER_MAX];
+ 	/* the error bits of the interrupt enable and status registers */
+ 	u32 int_err_mask;
++	/* the path control register's value while streaming */
++	u32 mipi_ctrl;
+ 	u32 (*mipi_ctrl0)(struct rkcif_stream *stream,
+ 			  const struct rkcif_output_fmt *active_out_fmt);
+ 	u32 (*mipi_ctrl1)(struct rkcif_stream *stream,
+-- 
+2.47.3
+
