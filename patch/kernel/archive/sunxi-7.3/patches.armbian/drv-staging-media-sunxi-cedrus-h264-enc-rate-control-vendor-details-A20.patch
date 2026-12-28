@@ -23,32 +23,48 @@ its model in the same way as the previous commit.
 
 Assisted-by: Claude:claude-opus-5-5
 ---
- .../media/sunxi/cedrus/cedrus_enc_rc.c        | 76 +++++++++++--------
+ .../media/sunxi/cedrus/cedrus_enc_rc.c        | 93 ++++++++++++-------
  .../media/sunxi/cedrus/cedrus_enc_rc.h        |  1 -
- 2 files changed, 45 insertions(+), 32 deletions(-)
+ 2 files changed, 57 insertions(+), 37 deletions(-)
 
 diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.c b/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.c
 index 111111111111..222222222222 100644
 --- a/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.c
 +++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.c
-@@ -369,6 +369,16 @@ static bool rc_windowed(const struct cedrus_enc_rc *rc)
+@@ -369,18 +369,34 @@ static bool rc_windowed(const struct cedrus_enc_rc *rc)
   */
  static void rc_init_period(struct cedrus_enc_rc *rc, int frames, int np)
  {
-+	s64 alloc = rc_frames_bits(rc, frames);
++	struct rcn prev_bit_rate = rc->bit_rate, prev_frame_rate = rc->frame_rate;
++	s64 alloc;
++
++	/* A new bitrate or frame interval applies from this period on */
++	rc->bit_rate = rcn_int(rc->cfg.bitrate);
++	rc->frame_rate = rcn_div(rcn_int(rc->cfg.fps_num), rcn_int(rc->cfg.fps_den));
++	alloc = rc_frames_bits(rc, frames);
 +
 +	/*
 +	 * The budget carried over from the previous periods is clamped to
 +	 * twice the new period's allocation, so a long quiet (or busy) scene
-+	 * cannot build up an unbounded credit (or debt). This bound comes
++	 * cannot build up an unbounded credit (or debt), and the buffer
++	 * fullness to one second of bits of the new rate. These bounds come
 +	 * from the A20 vendor encoder library (Allwinner's libvencoder); JM
 +	 * plans a sequence of known length and needs none.
 +	 */
 +	rc->remaining_bits = clamp_t(s64, rc->remaining_bits, -2 * alloc, 2 * alloc);
++	rc->buffer_fullness = clamp_t(s64, rc->buffer_fullness, -rcn_trunc(rc->bit_rate),
++				      rcn_trunc(rc->bit_rate));
  	rc->lower_bound = rcn_trunc(rcn_add(rcn_int(rc->remaining_bits),
- 					    rcn_div(rc->bit_rate, rc->frame_rate)));
+-					    rcn_div(rc->bit_rate, rc->frame_rate)));
++					    rcn_div(prev_bit_rate, prev_frame_rate)));
  	rc->upper_bound1 = rcn_trunc(rcn_add(rcn_int(rc->remaining_bits),
-@@ -380,7 +390,6 @@ static void rc_init_period(struct cedrus_enc_rc *rc, int frames, int np)
+-					     rcn_mul(rc->bit_rate,
++					     rcn_mul(prev_bit_rate,
+ 						     rcn_div(rcn_int(2048), rcn_int(1000)))));
+-	rc->bit_rate = rcn_int(rc->cfg.bitrate);
+-	rc->frame_rate = rcn_div(rcn_int(rc->cfg.fps_num), rcn_int(rc->cfg.fps_den));
+-	rc->remaining_bits += rc_frames_bits(rc, frames);
++	rc->remaining_bits += alloc;
  	rc->np = np;
  	rc->total_p_frames = np;
  	rc->p_pictures = 0;
@@ -56,7 +72,7 @@ index 111111111111..222222222222 100644
  }
  
  /*
-@@ -483,8 +492,16 @@ static int rc_p_qp(struct cedrus_enc_rc *rc)
+@@ -483,8 +499,16 @@ static int rc_p_qp(struct cedrus_enc_rc *rc)
  	int qmin = rc->cfg.qp_min, qmax = rc->cfg.qp_max, mqp = rc->pm_qp, q;
  	s64 bits, min_bits;
  
@@ -75,7 +91,7 @@ index 111111111111..222222222222 100644
  
  	rc_init_pict(rc);
  	rc->current_frame_mad = rcn_add(rcn_mul(rc->mad_c1, rc->picture_mad[0]), rc->mad_c2);
-@@ -568,9 +585,8 @@ static void rc_commit_qp(struct cedrus_enc_rc *rc, bool intra, int qp)
+@@ -568,9 +592,8 @@ static void rc_commit_qp(struct cedrus_enc_rc *rc, bool intra, int qp)
  	} else if (intra) {
  		/*
  		 * JM rc_init_GOP() also sets CurrLastQP = start QP - 1 and
@@ -87,7 +103,7 @@ index 111111111111..222222222222 100644
  		 */
  		rc->my_initial_qp = q;
  		rc->qp_last_gop = q;
-@@ -600,6 +616,12 @@ static void rc_update_pict(struct cedrus_enc_rc *rc, u32 bits)
+@@ -600,6 +623,12 @@ static void rc_update_pict(struct cedrus_enc_rc *rc, u32 bits)
  
  	rc->remaining_bits -= bits;
  	rc->buffer_fullness += delta;
@@ -100,7 +116,7 @@ index 111111111111..222222222222 100644
  	rc->lower_bound -= delta;
  	rc->upper_bound1 -= delta;
  	rc->upper_bound2 = rcn_trunc(rcn_mul(rcn_int(rc->upper_bound1), rc_omega()));
-@@ -670,36 +692,28 @@ int cedrus_enc_rc_set_config(struct cedrus_enc_rc *rc, const struct cedrus_enc_r
+@@ -670,36 +699,28 @@ int cedrus_enc_rc_set_config(struct cedrus_enc_rc *rc, const struct cedrus_enc_r
  }
  
  /*
