@@ -19,6 +19,9 @@ setenv bootlogo "false"
 setenv rootfstype "ext4"
 setenv docker_optimizations "on"
 setenv earlycon "on"
+# Keep an explicit rootdev override across MMC boot attempts; each attempt
+# may set its own rootdev, which must not leak into the next medium.
+if test -z "${user_rootdev}"; then setenv user_rootdev "${rootdev}"; fi
 
 echo "Boot script loaded from ${devtype} ${devnum}"
 
