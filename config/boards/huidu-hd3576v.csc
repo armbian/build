@@ -15,11 +15,8 @@ BOOT_SCENARIO="spl-blobs"
 IMAGE_PARTITION_TABLE="gpt"
 
 # WiFi6/BT: AIC8800D80 on SDIO (vendor 0xc8a1, device 0x0082/0x0182), BT over UART
-enable_extension "radxa-aic8800"
-AIC8800_TYPE="sdio"
-AIC8800_SDIO_BT="yes"
 AIC8800_BT_UART="/dev/ttyS4"
-PACKAGE_LIST_BOARD="rfkill bluetooth bluez bluez-tools"
+enable_extension "aic8800-bluetooth"
 
 # Audio naming: on-board ES8388 codec (headphone/speaker), RK628 HDMI-IN capture.
 # The SoC HDMI TX only feeds the RK628 LVDS/V-by-One bridge, so there is no HDMI audio card.

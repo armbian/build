@@ -11,15 +11,12 @@ KERNEL_TEST_TARGET="current"
 BOOT_FDT_FILE="rockchip/rk3576-100ask-dshanpi-a1-cm5-rpi.dtb"
 IMAGE_PARTITION_TABLE="gpt"
 
+# AIC8800 Bluetooth; Wi-Fi needs nothing here
 DSHANPI_AIC8800_ENABLE="${DSHANPI_AIC8800_ENABLE:-yes}"
 
 if [[ "${DSHANPI_AIC8800_ENABLE}" == "yes" ]]; then
-	enable_extension "radxa-aic8800"
-	AIC8800_TYPE="sdio"
-	AIC8800_MODPROBE_OPTIONS="options aic8800_fdrv_sdio aicwf_dbg_level=0 custregd=0 ps_on=0"
-	AIC8800_SDIO_BT="yes"
 	AIC8800_BT_UART="/dev/ttyS7"
-	PACKAGE_LIST_BOARD="rfkill bluetooth bluez bluez-tools"
+	enable_extension "aic8800-bluetooth"
 fi
 
 function post_family_config__dshanpi_a1_cm5_use_mainline_uboot() {
