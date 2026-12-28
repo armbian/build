@@ -14,8 +14,8 @@ does not read it any more.
 Signed-off-by: Darmur <2484663+Darmur@users.noreply.github.com>
 ---
  arch/arm64/boot/dts/nexell/s5p6818.dtsi |   1 +
- drivers/gpu/drm/nexell/nx_display_drv.c | 478 +++++++++++++++++++++++++++-----
- 2 files changed, 407 insertions(+), 72 deletions(-)
+ drivers/gpu/drm/nexell/nx_display_drv.c | 485 +++++++++++++++++++++++++++-----
+ 2 files changed, 413 insertions(+), 73 deletions(-)
 
 diff --git a/arch/arm64/boot/dts/nexell/s5p6818.dtsi b/arch/arm64/boot/dts/nexell/s5p6818.dtsi
 index 382fa75..9402b70 100644
@@ -30,10 +30,10 @@ index 382fa75..9402b70 100644
  			/* HDMI resets: hdmi, video, spdif, tmds, phy (phy last). */
  			resets = <&nexell_reset 13>, <&nexell_reset 14>,
 diff --git a/drivers/gpu/drm/nexell/nx_display_drv.c b/drivers/gpu/drm/nexell/nx_display_drv.c
-index ed9ff52..e5687ab 100644
+index ed9ff52..ce92889 100644
 --- a/drivers/gpu/drm/nexell/nx_display_drv.c
 +++ b/drivers/gpu/drm/nexell/nx_display_drv.c
-@@ -2,16 +2,17 @@
+@@ -2,17 +2,19 @@
  /*
   * Nexell S5P6818 display driver - atomic KMS (WIP, phase 4).
   *
@@ -54,12 +54,15 @@ index ed9ff52..e5687ab 100644
  #include <drm/drm_drv.h>
 +#include <drm/drm_dumb_buffers.h>
  #include <drm/drm_edid.h>
++#include <drm/drm_encoder.h>
  #include <drm/drm_fb_dma_helper.h>
  #include <drm/drm_fbdev_dma.h>
-@@ -22,9 +23,12 @@
+ #include <drm/drm_fourcc.h>
+@@ -21,10 +23,12 @@
+ #include <drm/drm_gem_framebuffer_helper.h>
  #include <drm/drm_managed.h>
  #include <drm/drm_probe_helper.h>
- #include <drm/drm_simple_kms_helper.h>
+-#include <drm/drm_simple_kms_helper.h>
 +#include <drm/drm_vblank.h>
  
 +#include <linux/delay.h>
@@ -290,7 +293,7 @@ index ed9ff52..e5687ab 100644
 +	.update_plane = drm_atomic_helper_update_plane,
 +	.disable_plane = drm_atomic_helper_disable_plane,
 +	.destroy = drm_plane_cleanup,
-+	.reset = drm_atomic_helper_plane_reset,
++	.atomic_create_state = drm_atomic_helper_plane_create_state,
 +	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
 +	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
 +};
@@ -445,7 +448,7 @@ index ed9ff52..e5687ab 100644
  
  	/* With self-programming, accept any mode the HDMI presets support. */
  	if (nx->hdmi_ready)
-@@ -323,15 +515,104 @@ nx_pipe_mode_valid(struct drm_simple_display_pipe *pipe,
+@@ -323,15 +515,108 @@ nx_pipe_mode_valid(struct drm_simple_display_pipe *pipe,
  	return MODE_BAD;
  }
  
@@ -526,11 +529,15 @@ index ed9ff52..e5687ab 100644
 +	.set_config = drm_atomic_helper_set_config,
 +	.page_flip = drm_atomic_helper_page_flip,
 +	.destroy = drm_crtc_cleanup,
-+	.reset = drm_atomic_helper_crtc_reset,
++	.atomic_create_state = drm_atomic_helper_crtc_create_state,
 +	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 +	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
 +	.enable_vblank = nx_enable_vblank,
 +	.disable_vblank = nx_disable_vblank,
++};
++
++static const struct drm_encoder_funcs nx_encoder_funcs = {
++	.destroy = drm_encoder_cleanup,
 +};
 +
 +/*
@@ -557,7 +564,7 @@ index ed9ff52..e5687ab 100644
  };
  
  static const struct drm_mode_config_funcs nx_modecfg_funcs = {
-@@ -340,6 +621,15 @@ static const struct drm_mode_config_funcs nx_modecfg_funcs = {
+@@ -340,6 +625,15 @@ static const struct drm_mode_config_funcs nx_modecfg_funcs = {
  	.atomic_commit = drm_atomic_helper_commit,
  };
  
@@ -573,7 +580,7 @@ index ed9ff52..e5687ab 100644
  DEFINE_DRM_GEM_DMA_FOPS(nx_drm_fops);
  
  static const struct drm_driver nx_drm_driver = {
-@@ -349,10 +639,56 @@ static const struct drm_driver nx_drm_driver = {
+@@ -349,10 +643,57 @@ static const struct drm_driver nx_drm_driver = {
  	.major = 1,
  	.minor = 0,
  	.fops = &nx_drm_fops,
@@ -609,7 +616,8 @@ index ed9ff52..e5687ab 100644
 +		return ret;
 +	drm_crtc_helper_add(&nx->crtc, &nx_crtc_helper_funcs);
 +
-+	ret = drm_simple_encoder_init(drm, &nx->encoder, DRM_MODE_ENCODER_TMDS);
++	ret = drm_encoder_init(drm, &nx->encoder, &nx_encoder_funcs,
++			       DRM_MODE_ENCODER_TMDS, NULL);
 +	if (ret)
 +		return ret;
 +	nx->encoder.possible_crtcs = drm_crtc_mask(&nx->crtc);
@@ -631,7 +639,7 @@ index ed9ff52..e5687ab 100644
  static int nx_load(struct nx_drm *nx)
  {
  	struct drm_device *drm = &nx->drm;
-@@ -368,9 +704,8 @@ static int nx_load(struct nx_drm *nx)
+@@ -368,9 +709,8 @@ static int nx_load(struct nx_drm *nx)
  		return -ENOMEM;
  
  	/*
@@ -643,7 +651,7 @@ index ed9ff52..e5687ab 100644
  	 */
  	nx_mlc_set_base_address(0, nx->mlc);
  
-@@ -403,6 +738,7 @@ static int nx_load(struct nx_drm *nx)
+@@ -403,6 +743,7 @@ static int nx_load(struct nx_drm *nx)
  	drm->mode_config.max_width = MAX_W;
  	drm->mode_config.max_height = MAX_H;
  	drm->mode_config.funcs = &nx_modecfg_funcs;
@@ -651,7 +659,7 @@ index ed9ff52..e5687ab 100644
  
  	/* HDMI DDC for EDID (optional). */
  	ddc_node = of_parse_phandle(drm->dev->of_node, "ddc-i2c-bus", 0);
-@@ -419,9 +755,7 @@ static int nx_load(struct nx_drm *nx)
+@@ -419,9 +760,7 @@ static int nx_load(struct nx_drm *nx)
  	if (ret)
  		return ret;
  
