@@ -22,10 +22,6 @@ PACKAGE_LIST_BOARD="rfkill bluetooth bluez bluez-tools"
 # Skip Orange Pi's proprietary GPU userspace; Mesa is installed below.
 declare -g SUN60IW2_GPU_USERSPACE="no"
 
-AIC8800_TYPE="usb"
-# Pin the release so builds do not depend on the unauthenticated GitHub API.
-AIC8800_VERSION="5.0+git20260123.5f7be68d-11"
-enable_extension "radxa-aic8800"
 # The Teflon delegate is gated to edge inside the extension hook.
 enable_extension "npu-teflon"
 
