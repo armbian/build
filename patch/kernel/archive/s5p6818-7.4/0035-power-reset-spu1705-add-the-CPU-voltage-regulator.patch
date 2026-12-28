@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Darmur <2484663+Darmur@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:28:58 +0100
+Subject: power: reset: spu1705: add the CPU voltage regulator
+
+The SPU1705 MCU also sets the CPU voltage. Add a regulator for it.
+
+The MCU keeps its voltage over a reboot, so restore the power-on voltage at
+shutdown, and also if a voltage change fails.
+
+Power-off keeps working if the regulator cannot be registered.
+
+Signed-off-by: Darmur <2484663+Darmur@users.noreply.github.com>
+---
+ drivers/power/reset/Kconfig            |   9 +-
+ drivers/power/reset/spu1705-poweroff.c | 151 +++++++++++++++++++++++--
+ 2 files changed, 145 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/power/reset/Kconfig b/drivers/power/reset/Kconfig
+index 40fafa2fa..8c7331125 100644
+--- a/drivers/power/reset/Kconfig
++++ b/drivers/power/reset/Kconfig
+@@ -385,10 +385,11 @@ config POWER_RESET_NEXELL
+ 	  partial reset on this SoC and reboots unreliably.
+ 
+ config POWER_RESET_SPU1705
+-	tristate "FriendlyELEC SPU1705 power-management MCU power-off"
+-	depends on I2C && OF
++	tristate "FriendlyELEC SPU1705 power-management MCU"
++	depends on I2C && OF && REGULATOR
+ 	help
+-	  Power-off driver for the SPU1705 power MCU on the NanoPi Fire3.
+-	  Without it, a power-off resets the board.
++	  Power-off and CPU voltage driver for the SPU1705 power MCU on the
++	  NanoPi Fire3. Without it, a power-off resets the board and the CPU
++	  frequency is fixed.
+ 
+ endif
+diff --git a/drivers/power/reset/spu1705-poweroff.c b/drivers/power/reset/spu1705-poweroff.c
+index a6b81e857..717e76174 100644
+--- a/drivers/power/reset/spu1705-poweroff.c
++++ b/drivers/power/reset/spu1705-poweroff.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+- * Power-off driver for the FriendlyELEC SPU1705 power MCU (NanoPi Fire3).
++ * Power-off and CPU voltage driver for the FriendlyELEC SPU1705 power MCU
++ * (NanoPi Fire3).
+  * Protocol from the vendor kernel, drivers/regulator/spu1705.c.
+  */
+ 
+@@ -9,10 +10,113 @@
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/reboot.h>
++#include <linux/regulator/driver.h>
++#include <linux/regulator/of_regulator.h>
+ 
+ #define SPU1705_SET_PWR		0x12
++#define SPU1705_SET_PWM		0x13
+ #define SPU1705_GET_INFO	0x21
++#define SPU1705_GET_PWM		0x23
+ #define SPU1705_PWR_OFF		0x01
++#define SPU1705_DCDC1		0x01
++
++/*
++ * The MCU sets the CPU voltage with a PWM: 1265000 uV - 3750 uV * pwm.
++ * Regulator selectors go up with the voltage: selector = 95 - pwm.
++ */
++#define SPU1705_PWM_MAX		95
++#define SPU1705_MIN_UV		908750
++#define SPU1705_STEP_UV		3750
++#define SPU1705_BOOT_SEL	78	/* 1201250 uV, the power-on voltage */
++
++struct spu1705 {
++	struct i2c_client *client;
++	bool pwm_en;	/* false: the MCU still outputs the power-on voltage */
++};
++
++static int spu1705_read(struct i2c_client *client, u8 req, u8 *buf, int len)
++{
++	struct i2c_msg msgs[] = {
++		{ .addr = client->addr, .len = 1, .buf = &req },
++		{ .addr = client->addr, .flags = I2C_M_RD,
++		  .len = len, .buf = buf },
++	};
++	int ret;
++
++	ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
++	if (ret != ARRAY_SIZE(msgs))
++		return ret < 0 ? ret : -EIO;
++
++	return 0;
++}
++
++static int spu1705_set_voltage(struct spu1705 *priv, unsigned int sel)
++{
++	u8 pwm = SPU1705_PWM_MAX - sel;
++	u8 buf[3] = { SPU1705_SET_PWM, SPU1705_DCDC1, pwm };
++	int ret;
++
++	/* the MCU may apply the new value even if the transfer fails */
++	priv->pwm_en = true;
++
++	ret = i2c_master_send(priv->client, buf, sizeof(buf));
++	if (ret != sizeof(buf))
++		return ret < 0 ? ret : -EIO;
++
++	/* the CPU clock goes up after this, so check the new value */
++	ret = spu1705_read(priv->client, SPU1705_GET_PWM, buf, 2);
++	if (ret)
++		return ret;
++
++	return buf[0] == pwm ? 0 : -EIO;
++}
++
++static int spu1705_set_voltage_sel(struct regulator_dev *rdev, unsigned int sel)
++{
++	struct spu1705 *priv = rdev_get_drvdata(rdev);
++	int ret = spu1705_set_voltage(priv, sel);
++
++	/* go back to a voltage that is safe at any speed */
++	if (ret && spu1705_set_voltage(priv, SPU1705_BOOT_SEL))
++		dev_err(&rdev->dev, "cannot restore the boot voltage\n");
++
++	return ret;
++}
++
++static int spu1705_get_voltage_sel(struct regulator_dev *rdev)
++{
++	struct spu1705 *priv = rdev_get_drvdata(rdev);
++	u8 pwm[2];
++	int ret;
++
++	if (!priv->pwm_en)
++		return SPU1705_BOOT_SEL;
++
++	ret = spu1705_read(priv->client, SPU1705_GET_PWM, pwm, sizeof(pwm));
++	if (ret)
++		return ret;
++
++	return SPU1705_PWM_MAX - min(pwm[0], SPU1705_PWM_MAX);
++}
++
++static const struct regulator_ops spu1705_regulator_ops = {
++	.list_voltage = regulator_list_voltage_linear,
++	.map_voltage = regulator_map_voltage_linear,
++	.set_voltage_sel = spu1705_set_voltage_sel,
++	.get_voltage_sel = spu1705_get_voltage_sel,
++};
++
++static const struct regulator_desc spu1705_regulator = {
++	.name = "dcdc1",
++	.of_match = "dcdc1",
++	.regulators_node = "regulators",
++	.type = REGULATOR_VOLTAGE,
++	.owner = THIS_MODULE,
++	.ops = &spu1705_regulator_ops,
++	.min_uV = SPU1705_MIN_UV,
++	.uV_step = SPU1705_STEP_UV,
++	.n_voltages = SPU1705_PWM_MAX + 1,
++};
+ 
+ static int spu1705_power_off(struct sys_off_data *data)
+ {
+@@ -35,18 +139,19 @@ static int spu1705_power_off(struct sys_off_data *data)
+ static int spu1705_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+-	u8 req = SPU1705_GET_INFO;
++	struct regulator_config config = { .dev = dev };
++	struct regulator_dev *rdev;
++	struct spu1705 *priv;
+ 	u8 id[4];
+-	struct i2c_msg msgs[] = {
+-		{ .addr = client->addr, .len = 1, .buf = &req },
+-		{ .addr = client->addr, .flags = I2C_M_RD,
+-		  .len = sizeof(id), .buf = id },
+-	};
+ 	int ret;
+ 
+-	ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
+-	if (ret != ARRAY_SIZE(msgs))
+-		return dev_err_probe(dev, ret < 0 ? ret : -EIO,
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	ret = spu1705_read(client, SPU1705_GET_INFO, id, sizeof(id));
++	if (ret)
++		return dev_err_probe(dev, ret,
+ 				     "no answer from the power MCU\n");
+ 
+ 	/* same presence check as the vendor driver */
+@@ -57,12 +162,35 @@ static int spu1705_probe(struct i2c_client *client)
+ 	dev_info(dev, "power MCU id 0x%02x, firmware %u\n",
+ 		 id[0], id[1] * 100 + id[2]);
+ 
++	priv->client = client;
++	priv->pwm_en = id[3];
++	i2c_set_clientdata(client, priv);
++
++	config.driver_data = priv;
++	rdev = devm_regulator_register(dev, &spu1705_regulator, &config);
++	if (IS_ERR(rdev))	/* not fatal, power-off still works */
++		dev_err(dev, "cannot register the CPU regulator: %pe\n", rdev);
++
+ 	/* run before PSCI SYSTEM_OFF, which resets this SoC */
+ 	return devm_register_sys_off_handler(dev, SYS_OFF_MODE_POWER_OFF,
+ 					     SYS_OFF_PRIO_FIRMWARE + 3,
+ 					     spu1705_power_off, client);
+ }
+ 
++/*
++ * The MCU keeps its voltage over a reboot, but the boot firmware always starts
++ * the CPU at 800 MHz. cpufreq is already suspended here.
++ */
++static void spu1705_shutdown(struct i2c_client *client)
++{
++	int ret = spu1705_set_voltage(i2c_get_clientdata(client),
++				      SPU1705_BOOT_SEL);
++
++	if (ret)
++		dev_err(&client->dev, "cannot restore the boot voltage: %d\n",
++			ret);
++}
++
+ static const struct of_device_id spu1705_of_match[] = {
+ 	{ .compatible = "friendlyarm,spu1705" },
+ 	{ }
+@@ -81,9 +209,10 @@ static struct i2c_driver spu1705_driver = {
+ 		.of_match_table = spu1705_of_match,
+ 	},
+ 	.probe = spu1705_probe,
++	.shutdown = spu1705_shutdown,
+ 	.id_table = spu1705_id,
+ };
+ module_i2c_driver(spu1705_driver);
+ 
+-MODULE_DESCRIPTION("FriendlyELEC SPU1705 power-management MCU power-off driver");
++MODULE_DESCRIPTION("FriendlyELEC SPU1705 power-management MCU driver");
+ MODULE_LICENSE("GPL");
