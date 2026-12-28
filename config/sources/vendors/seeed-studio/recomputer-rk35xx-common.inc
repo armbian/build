@@ -146,12 +146,7 @@ function post_family_tweaks_bsp__recomputer_aic8800_wireless() {
 	fi
 
 	display_alert "$BOARD" "Installing AIC8800 Tweaks" "info"
-	mkdir -p "${destination}"/etc/modprobe.d
 	mkdir -p "${destination}"/etc/modules-load.d
-
-	cat > "${destination}"/etc/modprobe.d/aic8800-wireless.conf <<- EOT
-		options aic8800_fdrv_sdio aicwf_dbg_level=0 custregd=0 ps_on=0
-	EOT
 
 	cat > "${destination}"/etc/modules-load.d/aic8800-btlpm.conf <<- EOT
 		hidp
