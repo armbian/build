@@ -28,7 +28,7 @@ function github_actions_add_output() {
 
 # Resolve the tag name of a repository's latest GitHub release; prints it on stdout.
 #
-#   latest_version="$(github_latest_release_tag "radxa-pkg/aic8800")" || return 1
+#   latest_version="$(github_latest_release_tag "amazingfate/yt6801-dkms")" || return 1
 #
 # Sends GITHUB_TOKEN when the environment has one. Unauthenticated calls are
 # capped at 60 per hour *per IP*, and a CI host running many builds back to back
@@ -78,7 +78,7 @@ function github_latest_release_tag() {
 	# like a version. Requiring the first character to be alphanumeric also keeps
 	# a leading "-" from being read as an option by wget and friends.
 	#
-	# "/" is excluded even though git allows it in a tag: bcmdhd, radxa-aic8800
+	# "/" is excluded even though git allows it in a tag: bcmdhd
 	# and yt6801 build a local filename out of the tag, so "release/v1.2" turns
 	# /tmp/<pkg>_<tag>_all.deb into a nested path that the flat `wget -P /tmp`
 	# never creates, and apt-get then fails on a file that isn't there. Refusing
