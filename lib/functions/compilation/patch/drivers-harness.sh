@@ -119,6 +119,7 @@ function kernel_drivers_prepare_harness() {
 		driver_rtl8723DU
 		driver_uwe5622
 		driver_swt6621s
+		driver_aic8800
 		driver_rtl8723cs
 	)
 
