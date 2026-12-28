@@ -13,5 +13,3 @@ OVERLAY_PREFIX="sun50i-h616"
 KERNEL_TARGET="current,edge"
 KERNEL_TEST_TARGET="current"
 FORCE_BOOTSCRIPT_UPDATE="yes"
-enable_extension "radxa-aic8800" # compatible with radxa-aic8800
-AIC8800_TYPE="usb"
