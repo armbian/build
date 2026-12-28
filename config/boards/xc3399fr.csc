@@ -7,8 +7,6 @@ INTRODUCED="2021"
 BOOTCONFIG="fine3399-rk3399_defconfig"
 KERNEL_TARGET="current,edge"
 KERNEL_TEST_TARGET="current"
-FULL_DESKTOP="yes"
-BOOT_LOGO="desktop"
 BOOT_FDT_FILE="rockchip/rk3399-xc3399fr.dtb"
 BOOT_SCENARIO="only-blobs"
 

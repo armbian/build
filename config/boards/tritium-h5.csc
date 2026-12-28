@@ -10,7 +10,6 @@ DEFAULT_OVERLAYS="analog-codec"
 SERIALCON="ttyS0,ttyGS0"
 KERNEL_TARGET="current,edge,legacy"
 KERNEL_TEST_TARGET="current"
-FULL_DESKTOP="yes"
 CRUSTCONFIG="h5_defconfig"
 
 function post_config_uboot_target__lower_DRAM_freq_for_Tritium_H5() {

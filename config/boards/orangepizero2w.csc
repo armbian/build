@@ -8,7 +8,6 @@ BOOTCONFIG="orangepi_zero2w_defconfig"
 # u-boot rides the sunxi64 family default (v2026.10 / v2026.10-sunxi64);
 # defconfig + DT are upstream. Was self-pinned to v2025.04 (H616 DRAM patches
 # it needed are now upstream: size-detection rework + 1.5GB).
-BOOT_LOGO="desktop"
 OVERLAY_PREFIX="sun50i-h616"
 KERNEL_TARGET="current,edge"
 KERNEL_TEST_TARGET="current"

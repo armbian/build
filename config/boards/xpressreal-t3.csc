@@ -7,7 +7,6 @@ INTRODUCED="2025"
 KERNEL_TARGET="vendor"
 DEFAULT_CONSOLE="both"
 SERIALCON="ttyS0:460800"
-FULL_DESKTOP="yes"
 BOOT_FDT_FILE="realtek/rtd1619b-bleedingedge-4gb.dtb"
 
 ROOTFS_TYPE="ext4"

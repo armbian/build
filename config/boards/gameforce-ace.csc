@@ -8,8 +8,6 @@ declare -g INTRODUCED="2026"
 declare -g KERNEL_TARGET="edge"
 declare -g KERNEL_TEST_TARGET="edge"
 
-declare -g FULL_DESKTOP="yes"
-declare -g BOOT_LOGO="desktop"
 declare -g BOOT_FDT_FILE="rockchip/rk3588s-gameforce-ace.dtb"
 declare -g BOOT_SCENARIO="spl-blobs"
 declare -g BOOT_SUPPORT_SPI="no"

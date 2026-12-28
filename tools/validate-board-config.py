@@ -193,6 +193,16 @@ def validate(path: Path) -> list[Finding]:
     elif "," in fields["KERNEL_TEST_TARGET"]:
         warn("KERNEL_TEST_TARGET", "one branch: the first-run wizard offers the others")
 
+    # Variables that do nothing or repeat the default
+    if "FULL_DESKTOP" in fields:
+        warn("FULL_DESKTOP", "unused, remove it: HAS_VIDEO_OUTPUT=\"no\" stops desktop images")
+
+    boot_logo = fields.get("BOOT_LOGO")
+    if boot_logo == "desktop":
+        warn("BOOT_LOGO", "desktop is the default, remove it")
+    elif boot_logo is not None and boot_logo not in ("yes", "no"):
+        err("BOOT_LOGO", "must be yes, no or desktop")
+
     return findings
 
 

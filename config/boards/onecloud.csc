@@ -17,7 +17,6 @@ BOOTFS_TYPE="fat"
 # ROOTFS_TYPE="f2fs"
 # FIXED_IMAGE_SIZE=7456
 
-BOOT_LOGO=desktop
 
 family_tweaks() {
 	cp $SRC/packages/blobs/splash/armbian-u-boot-24.bmp $SDCARD/boot/boot.bmp
