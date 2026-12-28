@@ -29,12 +29,16 @@ case $BRANCH in
 		declare -g KERNEL_MAJOR_MINOR="6.12" # Major and minor versions of this kernel.
 		;;
 
-	current)
+	oldlts)
 		declare -g KERNEL_MAJOR_MINOR="6.18" # Major and minor versions of this kernel.
 		;;
 
-	edge)
+	current)
 		declare -g KERNEL_MAJOR_MINOR="7.3" # Major and minor versions of this kernel.
+		;;
+
+	edge)
+		declare -g KERNEL_MAJOR_MINOR="7.4" # Major and minor versions of this kernel.
 		;;
 esac
 
