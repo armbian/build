@@ -78,7 +78,7 @@ load ${devtype} ${devspec} ${kernel_addr_r} ${prefix}Image || exit 1
 
 load ${devtype} ${devspec} ${fdt_addr_r} ${prefix}dtb/${fdtfile} || exit 1
 fdt addr ${fdt_addr_r} || exit 1
-fdt resize 65536 || exit 1
+fdt resize 0x10000 || exit 1
 # overlay_prefix holds one or more prefixes. The first match wins. Full overlay names also work.
 for overlay_file in ${overlays}; do
 	setenv overlay_found "false"
