@@ -17,8 +17,8 @@
 # patch/kernel/archive/sophgo-sg200x-*: the CCS PLL change that the IMX708
 # needs, and DW9817 support in dw9807-vcm.
 #
-# As in sophgo-sg200x-aic8800, the copy happens from custom_kernel_config, not
-# kernel_copy_extra_sources: patching resets the tree and removes untracked
+# The copy happens from custom_kernel_config, not kernel_copy_extra_sources:
+# patching resets the tree and removes untracked
 # files, so anything staged earlier is lost.
 #
 
