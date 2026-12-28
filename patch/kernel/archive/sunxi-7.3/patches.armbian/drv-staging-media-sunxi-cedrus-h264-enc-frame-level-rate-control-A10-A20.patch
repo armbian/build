@@ -55,11 +55,11 @@ Assisted-by: Claude:claude-opus-5-5
 ---
  drivers/staging/media/sunxi/cedrus/Makefile   |   2 +-
  .../staging/media/sunxi/cedrus/cedrus_enc.h   |  28 +
- .../media/sunxi/cedrus/cedrus_enc_h264.c      | 235 +++++-
- .../media/sunxi/cedrus/cedrus_enc_rc.c        | 717 ++++++++++++++++++
+ .../media/sunxi/cedrus/cedrus_enc_h264.c      | 246 +++++-
+ .../media/sunxi/cedrus/cedrus_enc_rc.c        | 718 ++++++++++++++++++
  .../media/sunxi/cedrus/cedrus_enc_rc.h        |  92 +++
  .../media/sunxi/cedrus/cedrus_enc_rc_num.h    | 231 ++++++
- 6 files changed, 1294 insertions(+), 11 deletions(-)
+ 6 files changed, 1306 insertions(+), 11 deletions(-)
  create mode 100644 drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.c
  create mode 100644 drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.h
  create mode 100644 drivers/staging/media/sunxi/cedrus/cedrus_enc_rc_num.h
@@ -195,7 +195,7 @@ index 111111111111..222222222222 100644
  		break;
  	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
  		h264_ctx->force_key_frame = true;
-@@ -523,6 +557,127 @@ static void cedrus_enc_h264_reset_stream(struct cedrus_ctx *cedrus_ctx)
+@@ -523,6 +557,147 @@ static void cedrus_enc_h264_reset_stream(struct cedrus_ctx *cedrus_ctx)
  	h264_ctx->subpix_last_dma = 0;
  }
  
@@ -226,6 +226,12 @@ index 111111111111..222222222222 100644
 +	cfg->qp_max = h264_ctx->qp_max;
 +}
 +
++static int cedrus_enc_h264_fixed_qp(struct cedrus_enc_h264_context *h264_ctx,
++				    enum cedrus_enc_h264_frame_type frame_type)
++{
++	return frame_type == CEDRUS_ENC_H264_FRAME_TYPE_P ? h264_ctx->qp_p : h264_ctx->qp_i;
++}
++
 +/*
 + * Called with the control lock held, before each job. The statistics of
 + * the previous job were latched at its end (IRQ); the controller runs here,
@@ -253,18 +259,29 @@ index 111111111111..222222222222 100644
 +	}
 +
 +	if (!h264_ctx->rc_active) {
++		/*
++		 * The controller starts only at an IDR picture. Until then
++		 * (after invalid parameters), the fixed QP is used; a change
++		 * of the parameters requests the IDR picture.
++		 */
++		if (type != CEDRUS_ENC_RC_IDR) {
++			if (h264_ctx->rc_dirty) {
++				h264_ctx->force_key_frame = true;
++				h264_ctx->rc_dirty = false;
++			}
++			return cedrus_enc_h264_fixed_qp(h264_ctx, frame_type);
++		}
++		h264_ctx->rc_dirty = false;
 +		cedrus_enc_h264_rc_config(cedrus_ctx, &cfg);
 +		ret = cedrus_enc_rc_init(&h264_ctx->rc, &cfg);
 +		if (ret) {
 +			/* E.g. a frame interval above 1000 s: fixed QP. */
 +			dev_warn_ratelimited(cedrus_ctx->dev->dev,
 +					     "rate control: invalid parameters, fixed QP\n");
-+			return frame_type == CEDRUS_ENC_H264_FRAME_TYPE_P ?
-+			       h264_ctx->qp_p : h264_ctx->qp_i;
++			return cedrus_enc_h264_fixed_qp(h264_ctx, frame_type);
 +		}
 +		h264_ctx->rc_stats.valid = false;
 +		h264_ctx->rc_last_valid = false;
-+		h264_ctx->rc_dirty = false;
 +		WRITE_ONCE(h264_ctx->rc_active, true);
 +	} else {
 +		/* A failed job produced no statistics, only a restart. */
@@ -283,11 +300,14 @@ index 111111111111..222222222222 100644
 +		h264_ctx->rc_stats.valid = false;
 +
 +		if (h264_ctx->rc_dirty) {
-+			cedrus_enc_h264_rc_config(cedrus_ctx, &cfg);
-+			if (cedrus_enc_rc_set_config(&h264_ctx->rc, &cfg))
-+				dev_warn_ratelimited(cedrus_ctx->dev->dev,
-+						     "rate control: invalid parameters, not applied\n");
 +			h264_ctx->rc_dirty = false;
++			cedrus_enc_h264_rc_config(cedrus_ctx, &cfg);
++			if (cedrus_enc_rc_set_config(&h264_ctx->rc, &cfg)) {
++				dev_warn_ratelimited(cedrus_ctx->dev->dev,
++						     "rate control: invalid parameters, fixed QP\n");
++				WRITE_ONCE(h264_ctx->rc_active, false);
++				return cedrus_enc_h264_fixed_qp(h264_ctx, frame_type);
++			}
 +		}
 +	}
 +
@@ -323,7 +343,7 @@ index 111111111111..222222222222 100644
  static void cedrus_enc_h264_free(struct device *dev, unsigned int size,
  				 void **buf, dma_addr_t dma)
  {
-@@ -770,6 +925,9 @@ static int cedrus_enc_h264_setup(struct cedrus_ctx *cedrus_ctx)
+@@ -770,6 +945,9 @@ static int cedrus_enc_h264_setup(struct cedrus_ctx *cedrus_ctx)
  
  	cedrus_enc_h264_reset_stream(cedrus_ctx);
  
@@ -333,7 +353,7 @@ index 111111111111..222222222222 100644
  	/* Bitstream Parameters */
  
  	h264_ctx->log2_max_frame_num = 8;
-@@ -807,6 +965,7 @@ static int cedrus_enc_h264_job_prepare(struct cedrus_ctx *cedrus_ctx)
+@@ -807,6 +985,7 @@ static int cedrus_enc_h264_job_prepare(struct cedrus_ctx *cedrus_ctx)
  	struct cedrus_enc_h264_state *state = &h264_ctx->state;
  	struct cedrus_enc_h264_job *job = &cedrus_ctx->enc->job;
  	struct v4l2_ctrl_handler *ctrl_handler = &cedrus_ctx->hdl;
@@ -341,7 +361,7 @@ index 111111111111..222222222222 100644
  
  	/* Sample a coherent state of the controls. */
  	mutex_lock(ctrl_handler->lock);
-@@ -815,7 +974,8 @@ static int cedrus_enc_h264_job_prepare(struct cedrus_ctx *cedrus_ctx)
+@@ -815,7 +994,8 @@ static int cedrus_enc_h264_job_prepare(struct cedrus_ctx *cedrus_ctx)
  	 * Restart after a failed job here, under the control lock, so that a
  	 * control update cannot undo the reset of the stream state.
  	 */
@@ -351,7 +371,7 @@ index 111111111111..222222222222 100644
  		WRITE_ONCE(h264_ctx->restart_stream, false);
  		cedrus_enc_h264_reset_stream(cedrus_ctx);
  	}
-@@ -909,14 +1069,21 @@ static int cedrus_enc_h264_job_prepare(struct cedrus_ctx *cedrus_ctx)
+@@ -909,14 +1089,12 @@ static int cedrus_enc_h264_job_prepare(struct cedrus_ctx *cedrus_ctx)
  
  	/* QP */
  
@@ -368,20 +388,11 @@ index 111111111111..222222222222 100644
 +						 restarted);
 +	} else {
 +		WRITE_ONCE(h264_ctx->rc_active, false);
-+
-+		switch (job->frame_type) {
-+		case CEDRUS_ENC_H264_FRAME_TYPE_IDR:
-+		case CEDRUS_ENC_H264_FRAME_TYPE_I:
-+			job->qp = h264_ctx->qp_i;
-+			break;
-+		case CEDRUS_ENC_H264_FRAME_TYPE_P:
-+			job->qp = h264_ctx->qp_p;
-+			break;
-+		}
++		job->qp = cedrus_enc_h264_fixed_qp(h264_ctx, job->frame_type);
  	}
  
  	if (job->qp > h264_ctx->qp_max)
-@@ -924,6 +1091,10 @@ static int cedrus_enc_h264_job_prepare(struct cedrus_ctx *cedrus_ctx)
+@@ -924,6 +1102,10 @@ static int cedrus_enc_h264_job_prepare(struct cedrus_ctx *cedrus_ctx)
  	else if (job->qp < h264_ctx->qp_min)
  		job->qp = h264_ctx->qp_min;
  
@@ -392,7 +403,7 @@ index 111111111111..222222222222 100644
  	/* Set initial QP to current QP with each new PPS. */
  	if (state->step < CEDRUS_ENC_H264_STEP_SLICE)
  		state->qp_init = job->qp;
-@@ -1522,6 +1693,11 @@ static void cedrus_enc_h264_job_trigger(struct cedrus_ctx *ctx)
+@@ -1522,6 +1704,11 @@ static void cedrus_enc_h264_job_trigger(struct cedrus_ctx *ctx)
  {
  	struct cedrus_dev *dev = ctx->dev;
  
@@ -404,7 +415,7 @@ index 111111111111..222222222222 100644
  	/* The A20 blob clears pending status bits right before starting. */
  	if (dev->enc_a20)
  		cedrus_write(dev, VE_ENC_AVC_STATUS_REG,
-@@ -1605,6 +1781,8 @@ static int cedrus_enc_h264_job_finish(struct cedrus_ctx *ctx, int state)
+@@ -1605,6 +1792,8 @@ static int cedrus_enc_h264_job_finish(struct cedrus_ctx *ctx, int state)
  
  	length = cedrus_read(dev, VE_ENC_AVC_STM_BIT_LEN_REG);
  
@@ -413,7 +424,7 @@ index 111111111111..222222222222 100644
  
  	WARN_ON(length % 8);
  	length /= 8;
-@@ -1859,6 +2037,30 @@ static const struct v4l2_ctrl_config cedrus_enc_h264_ctrl_configs[] = {
+@@ -1859,6 +2048,30 @@ static const struct v4l2_ctrl_config cedrus_enc_h264_ctrl_configs[] = {
  	},
  };
  
@@ -444,7 +455,7 @@ index 111111111111..222222222222 100644
  /*
   * A10/A20 only. No ops: the driver sets MB_INFO itself, and the codec
   * validate/prepare must not see these controls.
-@@ -2619,7 +2821,11 @@ static int cedrus_enc_s_parm(struct file *file, void *priv,
+@@ -2619,7 +2832,11 @@ static int cedrus_enc_s_parm(struct file *file, void *priv,
  			tpf->denominator = 1;
  		}
  
@@ -456,7 +467,7 @@ index 111111111111..222222222222 100644
  	}
  
  	return 0;
-@@ -3134,6 +3340,8 @@ static const struct cedrus_enc_codec cedrus_enc_h264_codec = {
+@@ -3134,6 +3351,8 @@ static const struct cedrus_enc_codec cedrus_enc_h264_codec = {
  	.ctrl_configs		= cedrus_enc_h264_ctrl_configs,
  	.ctrl_count		= ARRAY_SIZE(cedrus_enc_h264_ctrl_configs),
  	.ctrl_config_adjust	= cedrus_enc_h264_ctrl_config_a20,
@@ -465,7 +476,7 @@ index 111111111111..222222222222 100644
  	.ctrl_validate		= cedrus_enc_h264_ctrl_validate,
  	.ctrl_prepare		= cedrus_enc_h264_ctrl_prepare,
  	.setup			= cedrus_enc_h264_setup,
-@@ -3157,6 +3365,9 @@ static int cedrus_enc_init_ctrls(struct cedrus_ctx *ctx)
+@@ -3157,6 +3376,9 @@ static int cedrus_enc_init_ctrls(struct cedrus_ctx *ctx)
  	unsigned int i;
  	int ret;
  
@@ -475,7 +486,7 @@ index 111111111111..222222222222 100644
  	if (codec->mb_info && ctx->dev->enc_a20)
  		count += ARRAY_SIZE(cedrus_enc_mb_info_ctrl_configs);
  
-@@ -3180,8 +3391,12 @@ static int cedrus_enc_init_ctrls(struct cedrus_ctx *ctx)
+@@ -3180,8 +3402,12 @@ static int cedrus_enc_init_ctrls(struct cedrus_ctx *ctx)
  			cfg.ops = &cedrus_enc_ctrl_ops;
  			if (codec->ctrl_config_adjust)
  				codec->ctrl_config_adjust(ctx->dev, &cfg);
@@ -494,7 +505,7 @@ new file mode 100644
 index 111111111111..222222222222
 --- /dev/null
 +++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.c
-@@ -0,0 +1,717 @@
+@@ -0,0 +1,718 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Cedrus VPU driver - frame-layer rate control for the H.264 encoder
@@ -1056,7 +1067,8 @@ index 111111111111..222222222222
 +		rc->first_frame = false;
 +		rc->my_initial_qp = q;
 +		rc->qp_last_gop = q;
-+		rc->curr_last_qp = q - 1;
++		/* All-intra: the rule continues from the first QP itself. */
++		rc->curr_last_qp = rc->cfg.intra_period == 1 ? q : q - 1;
 +		rc->pm_qp = q;
 +	} else if (intra) {
 +		/*
