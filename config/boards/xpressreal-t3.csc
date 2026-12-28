@@ -20,19 +20,11 @@ declare -g BLUETOOTH_HCIATTACH_PARAMS="/dev/ttyS1 any 1500000 flow"
 declare -g BLUETOOTH_HCIATTACH_RKFILL_NUM="all"
 enable_extension "bluetooth-hciattach"
 
-declare -g AIC8800_TYPE="sdio"
-enable_extension "radxa-aic8800"
-
 function post_family_tweaks_bsp__xpressreal_load_modules() {
-	display_alert "$BOARD" "Installing AIC8800 Tweaks" "info"
+	display_alert "$BOARD" "Installing module loading tweaks" "info"
 
 	mkdir -p "${destination}"/etc/modprobe.d
 	mkdir -p "${destination}"/etc/modules-load.d
-
-	# AIC8800 wireless drivers
-	cat > "${destination}"/etc/modprobe.d/aic8800-wireless.conf <<- EOT
-		options aic8800_fdrv_sdio aicwf_dbg_level=0 custregd=0 ps_on=0
-	EOT
 
 	# block RTK devices drivers autoload
 	cat > "${destination}"/etc/modprobe.d/rtk-devices.conf <<- EOT
