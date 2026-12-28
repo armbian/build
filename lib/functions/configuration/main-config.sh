@@ -371,10 +371,12 @@ function do_main_configuration() {
 
 	declare -g KERNEL_CVE_PATCHES="${KERNEL_CVE_PATCHES:-"no"}"
 	declare -g KERNEL_CVE_SERIES="${KERNEL_CVE_SERIES:-"6.18 7.3"}"
+	# Test only: KERNEL_CVE_FORCE=yes applies the series to vendor kernels and to any kernel commit.
+	declare -g KERNEL_CVE_FORCE="${KERNEL_CVE_FORCE:-"no"}"
 	if [[ "${KERNEL_CVE_PATCHES}" == "yes" ]]; then
 		if [[ " ${KERNEL_CVE_SERIES} " != *" ${KERNEL_MAJOR_MINOR} "* ]]; then
 			display_alert "Kernel CVE fixes" "no CVE patches for kernel ${KERNEL_MAJOR_MINOR:-"unknown"}, only for ${KERNEL_CVE_SERIES}" "wrn"
-		elif [[ -n "${KERNELSOURCE}" && "${KERNELSOURCE}" != "${MAINLINE_KERNEL_SOURCE}" ]]; then
+		elif [[ -n "${KERNELSOURCE}" && "${KERNELSOURCE}" != "${MAINLINE_KERNEL_SOURCE}" && "${KERNEL_CVE_FORCE}" != "yes" ]]; then
 			display_alert "Kernel CVE fixes" "no CVE patches for vendor kernel ${KERNELSOURCE}" "wrn"
 		else
 			enable_extension "kernel-cve-patches"
