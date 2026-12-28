@@ -53,7 +53,7 @@ new file mode 100644
 index 000000000000..6e196f31314b
 --- /dev/null
 +++ b/drivers/pwm/pwm-sun8i.c
-@@ -0,0 +1,394 @@
+@@ -0,0 +1,405 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * PWM Controller Driver for sunxi platforms (D1, T113-S3 and R329)
@@ -179,7 +179,8 @@ index 000000000000..6e196f31314b
 +				struct pwm_state *state)
 +{
 +	struct sun8i_pwm_chip *sun8i_chip = to_sun8i_pwm_chip(chip);
-+	u16 ent_cycle, act_cycle, prescale_k;
++	u16 act_cycle;
++	u32 ent_cycle, prescale_k;
 +	u64 clk_rate, tmp;
 +	u8 div_m;
 +	u32 val;
@@ -210,7 +211,8 @@ index 000000000000..6e196f31314b
 +	val = sun8i_pwm_readl(sun8i_chip, SUN8I_PWM_PERIOD(pwm->hwpwm));
 +	act_cycle = FIELD_GET(SUN8I_PWM_PERIOD_ACT_CYCLE, val);
 +
-+	ent_cycle = FIELD_GET(SUN8I_PWM_PERIOD_ENTIRE_CYCLE, val);
++	/* PPRx.PWM_ENTIRE_CYCLE holds (N - 1), so N is up to 65536. */
++	ent_cycle = FIELD_GET(SUN8I_PWM_PERIOD_ENTIRE_CYCLE, val) + 1;
 +
 +	/*
 +	 * The duration of the active phase should not be longer
@@ -220,7 +222,7 @@ index 000000000000..6e196f31314b
 +		act_cycle = ent_cycle;
 +
 +	/*
-+	 * We have act_cycle <= ent_cycle <= 0xffff, prescale_k <= 0x100,
++	 * We have act_cycle <= ent_cycle <= 0x10000, prescale_k <= 0x100,
 +	 * div_m <= 8. So the multiplication fits into an u64 without
 +	 * overflow.
 +	 */
@@ -319,9 +321,16 @@ index 000000000000..6e196f31314b
 +
 +	do_div(ent_cycle, prescale_k + 1);
 +
-+	/* ent_cycle must not be zero */
-+	if (ent_cycle == 0)
++	/*
++	 * Even with prescale_k clamped to SUN8I_PWM_CTL_PRESCAL_K_MAX, the
++	 * resulting count must fit the 16-bit period/active fields: N cycles
++	 * are encoded as (N - 1) in PWM_ENTIRE_CYCLE and full duty needs
++	 * PWM_ACT_CYCLE = N.
++	 */
++	if (ent_cycle == 0 || ent_cycle > SUN8I_PWM_PCNTR_SIZE)
 +		return -EINVAL;
++	if (ent_cycle == SUN8I_PWM_PCNTR_SIZE)
++		ent_cycle--;
 +
 +	/* For N cycles, PPRx.PWM_ENTIRE_CYCLE = (N-1) */
 +	reg_period = FIELD_PREP(SUN8I_PWM_PERIOD_ENTIRE_CYCLE, ent_cycle - 1);
@@ -331,6 +340,8 @@ index 000000000000..6e196f31314b
 +				  NSEC_PER_SEC);
 +	act_cycle = val >> div_m;
 +	do_div(act_cycle, prescale_k + 1);
++	if (act_cycle > ent_cycle)
++		act_cycle = ent_cycle;
 +
 +	/*
 +	 * The formula of the output period and the duty-cycle for PWM are as follows.
