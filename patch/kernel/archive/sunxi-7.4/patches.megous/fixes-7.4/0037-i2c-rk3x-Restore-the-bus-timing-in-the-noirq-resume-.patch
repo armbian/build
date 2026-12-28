@@ -1,0 +1,79 @@
+From e5ed90e94d628cabdfe9e15c34050df37a7e6556 Mon Sep 17 00:00:00 2001
+From: Ondrej Jirman <megi@xff.cz>
+Date: Wed, 28 Oct 2026 13:07:26 +0100
+Subject: [PATCH] i2c: rk3x: Restore the bus timing in the noirq resume phase
+
+Device interrupts are enabled again at the end of the noirq resume
+phase. On Pinephone Pro the RK818's interrupt that woke the system
+(RTC alarm) then runs its threaded handler, which reads the PMIC over
+i2c0 long before rk3x_i2c_resume() reprograms CLKDIV in the normal
+resume phase. Every transfer is NAKed until then, and the level
+interrupt fires again and again:
+
+  rk8xx-i2c 0-001c: Failed to read IRQ status: -6 (94x per resume)
+
+Restore the timing in resume_noirq and mark the adapter suspended
+between the noirq callbacks, so that an early transfer fails cleanly.
+
+Signed-off-by: Ondrej Jirman <megi@xff.cz>
+---
+ drivers/i2c/busses/i2c-rk3x.c | 25 ++++++++++++++++++++++---
+ 1 file changed, 22 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/i2c/busses/i2c-rk3x.c b/drivers/i2c/busses/i2c-rk3x.c
+index a07c60ab07b4..a54ed389767d 100644
+--- a/drivers/i2c/busses/i2c-rk3x.c
++++ b/drivers/i2c/busses/i2c-rk3x.c
+@@ -1145,11 +1145,27 @@ static int rk3x_i2c_xfer_polling(struct i2c_adapter *adap,
+ 	return rk3x_i2c_xfer_common(adap, msgs, num, true);
+ }
+ 
+-static __maybe_unused int rk3x_i2c_resume(struct device *dev)
++static int rk3x_i2c_suspend_noirq(struct device *dev)
++{
++	struct rk3x_i2c *i2c = dev_get_drvdata(dev);
++
++	i2c_mark_adapter_suspended(&i2c->adap);
++
++	return 0;
++}
++
++/*
++ * Device interrupts are enabled again right after the noirq phase, and a
++ * threaded handler of a device on this bus (a PMIC whose interrupt woke
++ * the system) may then start a transfer. The bus timing has to be
++ * restored before that.
++ */
++static int rk3x_i2c_resume_noirq(struct device *dev)
+ {
+ 	struct rk3x_i2c *i2c = dev_get_drvdata(dev);
+ 
+ 	rk3x_i2c_adapt_div(i2c, clk_get_rate(i2c->clk));
++	i2c_mark_adapter_resumed(&i2c->adap);
+ 
+ 	return 0;
+ }
+@@ -1394,7 +1410,10 @@ static void rk3x_i2c_remove(struct platform_device *pdev)
+ 	clk_unprepare(i2c->clk);
+ }
+ 
+-static SIMPLE_DEV_PM_OPS(rk3x_i2c_pm_ops, NULL, rk3x_i2c_resume);
++static const struct dev_pm_ops rk3x_i2c_pm_ops = {
++	NOIRQ_SYSTEM_SLEEP_PM_OPS(rk3x_i2c_suspend_noirq,
++				  rk3x_i2c_resume_noirq)
++};
+ 
+ static struct platform_driver rk3x_i2c_driver = {
+ 	.probe   = rk3x_i2c_probe,
+@@ -1402,7 +1421,7 @@ static struct platform_driver rk3x_i2c_driver = {
+ 	.driver  = {
+ 		.name  = "rk3x-i2c",
+ 		.of_match_table = rk3x_i2c_match,
+-		.pm = &rk3x_i2c_pm_ops,
++		.pm = pm_sleep_ptr(&rk3x_i2c_pm_ops),
+ 	},
+ };
+ 
+-- 
+2.47.3
+

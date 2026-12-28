@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "D.R.racer" <drracer@seznam.cz>
+Date: Tue, 15 Dec 2026 12:26:23 +0100
+Subject: media: cedrus: request the module clock rate at every power-up on
+ A10/A20
+
+On the A10/A20 the VE module clock is a divider of pll-ve (no
+CLK_SET_RATE_PARENT), chosen once at probe. The Mali GPU clock is
+another child of pll-ve, with CLK_SET_RATE_PARENT: when lima sets its
+rate after cedrus has probed, pll-ve moves to 384 MHz and the VE is left
+at 96 MHz (pll-ve / 4) instead of 192 MHz (the requested 320 MHz,
+rounded down to a divider of the 384 MHz pll-ve). On an A20, 1080p
+H.264 then decoded at 14 instead of 23 fps.
+
+Add a variant flag, set for the A10/A20, that requests mod_rate again
+at every runtime resume. Not on the other SoCs: there the VE clock sets
+the rate of pll-ve itself (on the A13 too), and doing that at every
+resume would override other users of pll-ve. pll-ve stays shared: if
+the GPU moves it while the VE is powered, the VE follows until its next
+resume. This fixes the rate after boot, not the sharing of pll-ve.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/staging/media/sunxi/cedrus/cedrus.c    |  2 ++
+ drivers/staging/media/sunxi/cedrus/cedrus.h    |  7 ++++++
+ drivers/staging/media/sunxi/cedrus/cedrus_hw.c | 12 ++++++++++
+ 3 files changed, 21 insertions(+)
+
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.c b/drivers/staging/media/sunxi/cedrus/cedrus.c
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.c
+@@ -712,6 +712,7 @@ static const struct cedrus_variant sun4i_a10_cedrus_variant = {
+ 			  CEDRUS_CAPABILITY_H264_DEC |
+ 			  CEDRUS_CAPABILITY_VP8_DEC,
+ 	.mod_rate	= 320000000,
++	.mod_rate_at_resume = true,
+ 	.jpeg_420_only	= true,
+ };
+ 
+@@ -728,6 +729,7 @@ static const struct cedrus_variant sun7i_a20_cedrus_variant = {
+ 			  CEDRUS_CAPABILITY_H264_DEC |
+ 			  CEDRUS_CAPABILITY_VP8_DEC,
+ 	.mod_rate	= 320000000,
++	.mod_rate_at_resume = true,
+ 	.jpeg_420_only	= true,
+ };
+ 
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.h b/drivers/staging/media/sunxi/cedrus/cedrus.h
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
+@@ -210,6 +210,12 @@ struct cedrus_variant {
+ 	 * room for, past the end of the CAPTURE buffer.
+ 	 */
+ 	bool		jpeg_420_only;
++	/*
++	 * The A10/A20 VE clock is a divider of pll-ve without
++	 * CLK_SET_RATE_PARENT, and the GPU clock retunes pll-ve after probe:
++	 * request mod_rate again at every power-up.
++	 */
++	bool		mod_rate_at_resume;
+ };
+ 
+ struct cedrus_dev {
+@@ -244,6 +250,7 @@ struct cedrus_dev {
+ 	unsigned int		capabilities;
+ 	u8			enc_addr_shift;
+ 	bool			enc_size_8px;
++	unsigned int		resume_mod_rate;
+ 	bool			jpeg_420_only;
+ 
+ 	struct delayed_work	watchdog_work;
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+@@ -252,6 +252,16 @@ int cedrus_hw_resume(struct device *device)
+ 		goto err_rst;
+ 	}
+ 
++	/*
++	 * See cedrus_variant.mod_rate_at_resume. On failure the VE keeps
++	 * running at its previous rate.
++	 */
++	if (dev->resume_mod_rate) {
++		ret = clk_set_rate(dev->mod_clk, dev->resume_mod_rate);
++		if (ret)
++			dev_warn_once(dev->dev, "Failed to set MOD clock rate: %d\n", ret);
++	}
++
+ 	ret = clk_prepare_enable(dev->mod_clk);
+ 	if (ret) {
+ 		dev_err(dev->dev, "Failed to enable MOD clock\n");
+@@ -291,6 +301,8 @@ int cedrus_hw_probe(struct cedrus_dev *dev)
+ 	dev->capabilities = variant->capabilities;
+ 	dev->enc_addr_shift = variant->enc_addr_shift;
+ 	dev->enc_size_8px = variant->enc_size_8px;
++	if (variant->mod_rate_at_resume)
++		dev->resume_mod_rate = variant->mod_rate;
+ 	dev->jpeg_420_only = variant->jpeg_420_only;
+ 
+ 	irq_dec = platform_get_irq(dev->pdev, 0);
+-- 
+Armbian
+

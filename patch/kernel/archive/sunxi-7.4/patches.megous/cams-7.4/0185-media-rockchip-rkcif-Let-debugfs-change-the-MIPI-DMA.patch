@@ -1,0 +1,169 @@
+From a6e728047595852fb822f9aa5c688466ebd639f4 Mon Sep 17 00:00:00 2001
+From: Ondrej Jirman <megi@xff.cz>
+Date: Sun, 18 Oct 2026 10:56:18 +0200
+Subject: [PATCH] media: rockchip: rkcif: Let debugfs change the MIPI DMA
+ urgency
+
+Which press, hurry and water line settings a capture needs depends on
+the other DRAM traffic, and the TRM does not say what the levels mean.
+To try others without rebuilding, rkcif/mipi0_ctrl in debugfs holds the
+path control register's value used from the next stream start on.
+Only the RK3568's press, hurry and water line bits are taken from it.
+
+Signed-off-by: Ondrej Jirman <megi@xff.cz>
+---
+ .../rockchip/rkcif/rkcif-capture-mipi.c       | 56 ++++++++++++++++---
+ .../platform/rockchip/rkcif/rkcif-common.h    |  5 ++
+ 2 files changed, 53 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c b/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
+index 0cf4849493fa..f6087b1c7823 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
+@@ -53,6 +53,8 @@
+ #define RK3568_MIPI_CTRL_HURRY_EN     BIT(4)
+ #define RK3568_MIPI_CTRL_WATER_LINE_25 (0x2 << 1)
+ #define RK3568_MIPI_CTRL_WATER_LINE_EN BIT(0)
++#define RK3568_MIPI_CTRL_TUNABLE      (GENMASK(14, 12) | GENMASK(6, 4) | \
++				       GENMASK(2, 0))
+ 
+ #define RK3588_MIPI_CTRL_CAP_EN       BIT(0)
+ 
+@@ -457,6 +459,7 @@ const struct rkcif_mipi_match_data rkcif_rk3568_vicap_mipi_match_data = {
+ 		     RK3568_MIPI_CTRL_HURRY(3) | RK3568_MIPI_CTRL_HURRY_EN |
+ 		     RK3568_MIPI_CTRL_WATER_LINE_25 |
+ 		     RK3568_MIPI_CTRL_WATER_LINE_EN,
++	.mipi_ctrl_tunable = RK3568_MIPI_CTRL_TUNABLE,
+ 	.mipi_ctrl0 = rkcif_rk3568_mipi_ctrl0,
+ 	.regs = {
+ 		[RKCIF_MIPI_CTRL] = 0x20,
+@@ -935,9 +938,12 @@ static struct {
+ 	dma_addr_t dma;
+ 	size_t size;
+ 	struct debugfs_blob_wrapper blob;
+-	struct dentry *dir;
++	struct dentry *file;
+ } rkcif_side;
+ 
++/* rkcif/ in debugfs */
++static struct dentry *rkcif_debugfs;
++
+ static void rkcif_mipi_side_start(struct rkcif_stream *stream,
+ 				  const struct rkcif_output_fmt *fmt)
+ {
+@@ -980,11 +986,10 @@ static void rkcif_mipi_side_start(struct rkcif_stream *stream,
+ 	rkcif_side.blob.data = rkcif_side.cpu;
+ 	rkcif_side.blob.size = size;
+ 
+-	if (!rkcif_side.dir) {
+-		rkcif_side.dir = debugfs_create_dir("rkcif", NULL);
+-		debugfs_create_blob("side", 0444, rkcif_side.dir,
+-				    &rkcif_side.blob);
+-	}
++	if (!rkcif_side.file)
++		rkcif_side.file = debugfs_create_blob("side", 0444,
++						      rkcif_debugfs,
++						      &rkcif_side.blob);
+ 
+ 	rkcif_mipi_stream_write(side, RKCIF_MIPI_FRAME0_ADDR_Y, rkcif_side.dma);
+ 	rkcif_mipi_stream_write(side, RKCIF_MIPI_FRAME1_ADDR_Y, rkcif_side.dma);
+@@ -1067,7 +1072,10 @@ static int rkcif_mipi_start_streaming(struct rkcif_stream *stream)
+ 
+ 	rkcif_mipi_side_start(stream, active_out_fmt);
+ 
+-	rkcif_mipi_write(interface, RKCIF_MIPI_CTRL, match_data->mipi_ctrl);
++	rkcif_mipi_write(interface, RKCIF_MIPI_CTRL,
++			 (match_data->mipi_ctrl & ~match_data->mipi_ctrl_tunable) |
++			 (READ_ONCE(interface->mipi_ctrl) &
++			  match_data->mipi_ctrl_tunable));
+ 
+ 	ret = 0;
+ 
+@@ -1185,6 +1193,34 @@ irqreturn_t rkcif_mipi_isr(int irq, void *ctx)
+ 	return ret;
+ }
+ 
++/*
++ * rkcif/mipiN_ctrl: the path control register's value from the next stream
++ * start on, for trying other DMA urgency settings. Only the bits the SoC lets
++ * be tuned are used.
++ */
++static void rkcif_mipi_debugfs_init(struct rkcif_device *rkcif)
++{
++	const struct rkcif_mipi_match_data *match_data = rkcif->match_data->mipi;
++	char name[16];
++
++	rkcif_debugfs = debugfs_create_dir("rkcif", NULL);
++
++	if (!match_data->mipi_ctrl_tunable)
++		return;
++
++	for (unsigned int i = 0; i < match_data->mipi_num; i++) {
++		struct rkcif_interface *interface =
++			&rkcif->interfaces[RKCIF_MIPI_BASE + i];
++
++		if (!interface->streams_num)
++			continue;
++
++		snprintf(name, sizeof(name), "mipi%u_ctrl", i);
++		debugfs_create_x32(name, 0644, rkcif_debugfs,
++				   &interface->mipi_ctrl);
++	}
++}
++
+ int rkcif_mipi_register(struct rkcif_device *rkcif)
+ {
+ 	int ret;
+@@ -1201,6 +1237,7 @@ int rkcif_mipi_register(struct rkcif_device *rkcif)
+ 		interface->in_fmts = mipi_in_fmts;
+ 		interface->in_fmts_num = ARRAY_SIZE(mipi_in_fmts);
+ 		interface->set_crop = rkcif_mipi_set_crop;
++		interface->mipi_ctrl = rkcif->match_data->mipi->mipi_ctrl;
+ 		interface->streams_num = 0;
+ 		ret = rkcif_interface_register(rkcif, interface);
+ 		if (ret)
+@@ -1223,6 +1260,8 @@ int rkcif_mipi_register(struct rkcif_device *rkcif)
+ 		}
+ 	}
+ 
++	rkcif_mipi_debugfs_init(rkcif);
++
+ 	return 0;
+ 
+ err:
+@@ -1243,7 +1282,8 @@ void rkcif_mipi_unregister(struct rkcif_device *rkcif)
+ 	if (!rkcif->match_data->mipi)
+ 		return;
+ 
+-	debugfs_remove_recursive(rkcif_side.dir);
++	debugfs_remove_recursive(rkcif_debugfs);
++	rkcif_debugfs = NULL;
+ 	if (rkcif_side.cpu)
+ 		dma_free_coherent(rkcif->dev, rkcif_side.size, rkcif_side.cpu,
+ 				  rkcif_side.dma);
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-common.h b/drivers/media/platform/rockchip/rkcif/rkcif-common.h
+index d5d132191267..af32ac4de2ff 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-common.h
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-common.h
+@@ -201,6 +201,9 @@ struct rkcif_interface {
+ 	/* error interrupts since the last stream start */
+ 	unsigned int errors;
+ 
++	/* MIPI: the path control register's value, as debugfs sets it */
++	u32 mipi_ctrl;
++
+ 	void (*set_crop)(struct rkcif_stream *stream, u16 left, u16 top);
+ };
+ 
+@@ -212,6 +215,8 @@ struct rkcif_mipi_match_data {
+ 	u32 int_err_mask;
+ 	/* the path control register's value while streaming */
+ 	u32 mipi_ctrl;
++	/* its bits that debugfs may change */
++	u32 mipi_ctrl_tunable;
+ 	u32 (*mipi_ctrl0)(struct rkcif_stream *stream,
+ 			  const struct rkcif_output_fmt *active_out_fmt);
+ 	u32 (*mipi_ctrl1)(struct rkcif_stream *stream,
+-- 
+2.47.3
+

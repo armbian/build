@@ -1,0 +1,77 @@
+From 6e3e422c8d03407b0b3b8a46aba13dc249cda887 Mon Sep 17 00:00:00 2001
+From: Ondrej Jirman <megi@xff.cz>
+Date: Sun, 13 Dec 2026 22:55:30 +0100
+Subject: [PATCH] mmc: sdio: Let a board skip the switch to 1.8V signalling
+
+Some boards wire the SDIO bus for 1.8V signalling from power up: the
+pads' I/O supply and vqmmc are fixed at 1.8V, so the core starts the bus
+at 1.8V. Cards on such a bus should answer the 1.8V request in CMD5 with
+S18A clear, but the RTL8822CS in the Htek UCV50 sets it. The core then
+sends CMD11, the card holds DAT0 busy through the switch, the clock
+update times out, and the card ends up in high speed mode at 50 MHz
+instead of SDR104.
+
+The vendor kernel on that phone sends no CMD11 and runs the card at
+SDR104. Add a "no-sdio-voltage-switch" controller property for such
+boards: with it, the core skips CMD11 when the card asks for the switch,
+makes sure the host signals at 1.8V, and keeps the UHS modes.
+
+Signed-off-by: Ondrej Jirman <megi@xff.cz>
+---
+ drivers/mmc/core/host.c  |  2 ++
+ drivers/mmc/core/sdio.c  | 13 ++++++++++++-
+ include/linux/mmc/host.h |  1 +
+ 3 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/mmc/core/host.c b/drivers/mmc/core/host.c
+index 177eed813af3..2c507e251b66 100644
+--- a/drivers/mmc/core/host.c
++++ b/drivers/mmc/core/host.c
+@@ -393,6 +393,8 @@ int mmc_of_parse(struct mmc_host *host)
+ 		host->caps2 |= MMC_CAP2_HS400_ES;
+ 	if (device_property_read_bool(dev, "no-sdio"))
+ 		host->caps2 |= MMC_CAP2_NO_SDIO;
++	if (device_property_read_bool(dev, "no-sdio-voltage-switch"))
++		host->caps2 |= MMC_CAP2_NO_SDIO_VOLT_SWITCH;
+ 	if (device_property_read_bool(dev, "no-sd"))
+ 		host->caps2 |= MMC_CAP2_NO_SD;
+ 	if (device_property_read_bool(dev, "no-mmc"))
+diff --git a/drivers/mmc/core/sdio.c b/drivers/mmc/core/sdio.c
+index 83085e76486a..3a8f3101b11a 100644
+--- a/drivers/mmc/core/sdio.c
++++ b/drivers/mmc/core/sdio.c
+@@ -740,7 +740,18 @@ static int mmc_sdio_init_card(struct mmc_host *host, u32 ocr,
+ 	 * to make sure which speed mode should work.
+ 	 */
+ 	if (rocr & ocr & R4_18V_PRESENT) {
+-		err = mmc_set_uhs_voltage(host, ocr_card);
++		/*
++		 * On some boards the SDIO bus is wired for 1.8V signalling
++		 * from power up, and yet the card asks for the switch and
++		 * then fails the CMD11 handshake. There is nothing to switch
++		 * there: skip CMD11, make sure the host signals at 1.8V, and
++		 * keep the UHS modes.
++		 */
++		if (host->caps2 & MMC_CAP2_NO_SDIO_VOLT_SWITCH)
++			err = mmc_set_signal_voltage(host,
++						     MMC_SIGNAL_VOLTAGE_180);
++		else
++			err = mmc_set_uhs_voltage(host, ocr_card);
+ 		if (err == -EAGAIN) {
+ 			mmc_sdio_pre_init(host, ocr_card, card);
+ 			retries--;
+diff --git a/include/linux/mmc/host.h b/include/linux/mmc/host.h
+index 032c018650e0..c26997112e37 100644
+--- a/include/linux/mmc/host.h
++++ b/include/linux/mmc/host.h
+@@ -465,6 +465,7 @@ struct mmc_host {
+ #endif
+ #define MMC_CAP2_ALT_GPT_TEGRA	(1 << 28)	/* Host with eMMC that has GPT entry at a non-standard location */
+ #define MMC_CAP2_CRYPTO_NO_REPROG (1 << 29)	/* Host handles inline crypto key reprogramming */
++#define MMC_CAP2_NO_SDIO_VOLT_SWITCH (1 << 30)	/* SDIO bus fixed at 1.8V */
+ 
+ 	bool			uhs2_sd_tran;	/* UHS-II flag for SD_TRAN state */
+ 	bool			uhs2_app_cmd;	/* UHS-II flag for APP command */
+-- 
+2.47.3
+

@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "D.R.racer" <drracer@seznam.cz>
+Date: Mon, 21 Dec 2026 07:43:58 +0100
+Subject: media: cedrus: h264 enc: refuse buffers outside the VE window
+
+The A10/A20 VE reaches only the first 256 MB of DRAM. The decoders
+allocate their internal buffers with cedrus_dma_alloc(), which refuses a
+buffer outside that window, and their buf_prepare refuses queue buffers
+outside it. The H.264 encoder did neither. Its internal buffers include
+the two reference buffer pairs (reconstruction and sub-pixel) that the
+context now owns.
+
+Allocate all encoder buffers with cedrus_dma_alloc(), and check the
+queue buffers in buf_prepare, as the decoders do. This also catches
+DMABUF imports, for example camera frames. On a variant without a
+window, nothing changes. The encoder is not enabled on the A10/A20 yet,
+so the patch that enables it does not need to add this.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ .../media/sunxi/cedrus/cedrus_enc_h264.c      | 55 ++++++++++++-------
+ 1 file changed, 34 insertions(+), 21 deletions(-)
+
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+@@ -515,7 +515,6 @@ static void cedrus_enc_h264_free(struct device *dev, unsigned int size,
+ static int cedrus_enc_h264_buffer_setup(struct cedrus_ctx *cedrus_ctx,
+ 					struct cedrus_enc_h264_buffer *h264_buffer)
+ {
+-	struct device *dev = cedrus_ctx->dev->dev;
+ 	struct v4l2_pix_format *pix_format =
+ 		&cedrus_ctx->src_fmt;
+ 	unsigned int width_mbs, height_mbs;
+@@ -532,10 +531,11 @@ static int cedrus_enc_h264_buffer_setup(struct cedrus_ctx *cedrus_ctx,
+ 
+ 	h264_buffer->subpix_size = subpix_size_width * subpix_size_height;
+ 
+-	h264_buffer->subpix = dma_alloc_attrs(dev, h264_buffer->subpix_size,
+-					      &h264_buffer->subpix_dma,
+-					      GFP_KERNEL,
+-					      DMA_ATTR_NO_KERNEL_MAPPING);
++	h264_buffer->subpix = cedrus_dma_alloc(cedrus_ctx->dev,
++					       h264_buffer->subpix_size,
++					       &h264_buffer->subpix_dma,
++					       GFP_KERNEL,
++					       DMA_ATTR_NO_KERNEL_MAPPING);
+ 	if (!h264_buffer->subpix)
+ 		return -ENOMEM;
+ 
+@@ -550,9 +550,10 @@ static int cedrus_enc_h264_buffer_setup(struct cedrus_ctx *cedrus_ctx,
+ 	h264_buffer->rec_size = ALIGN(h264_buffer->rec_luma_size +
+ 				      h264_buffer->rec_chroma_size, SZ_4K);
+ 
+-	h264_buffer->rec = dma_alloc_attrs(dev, h264_buffer->rec_size,
+-					   &h264_buffer->rec_dma, GFP_KERNEL,
+-					   DMA_ATTR_NO_KERNEL_MAPPING);
++	h264_buffer->rec = cedrus_dma_alloc(cedrus_ctx->dev,
++					    h264_buffer->rec_size,
++					    &h264_buffer->rec_dma, GFP_KERNEL,
++					    DMA_ATTR_NO_KERNEL_MAPPING);
+ 	if (!h264_buffer->rec)
+ 		return -ENOMEM;
+ 
+@@ -589,7 +590,6 @@ static void cedrus_enc_h264_cleanup(struct cedrus_ctx *cedrus_ctx)
+ 
+ static int cedrus_enc_h264_setup(struct cedrus_ctx *cedrus_ctx)
+ {
+-	struct device *dev = cedrus_ctx->dev->dev;
+ 	struct v4l2_ctrl_handler *ctrl_handler = &cedrus_ctx->hdl;
+ 	struct cedrus_enc_h264_context *h264_ctx = &cedrus_ctx->enc->h264;
+ 	struct v4l2_pix_format *pix_format =
+@@ -603,35 +603,39 @@ static int cedrus_enc_h264_setup(struct cedrus_ctx *cedrus_ctx)
+ 	/* Macroblock Information Buffer */
+ 
+ 	h264_ctx->mb_info_size = DIV_ROUND_UP(h264_ctx->width_mbs, 32) * SZ_4K;
+-	h264_ctx->mb_info = dma_alloc_attrs(dev, h264_ctx->mb_info_size,
+-					    &h264_ctx->mb_info_dma, GFP_KERNEL,
+-					    DMA_ATTR_NO_KERNEL_MAPPING);
++	h264_ctx->mb_info = cedrus_dma_alloc(cedrus_ctx->dev,
++					     h264_ctx->mb_info_size,
++					     &h264_ctx->mb_info_dma, GFP_KERNEL,
++					     DMA_ATTR_NO_KERNEL_MAPPING);
+ 	if (!h264_ctx->mb_info)
+ 		return -ENOMEM;
+ 
+ 	/* Motion Vector & Deblocking Auxiliary Buffers (required on H616/H618) */
+ 	h264_ctx->mv_buf_size = ALIGN(h264_ctx->width_mbs * h264_ctx->height_mbs * 32, SZ_4K);
+-	h264_ctx->mv_buf = dma_alloc_attrs(dev, h264_ctx->mv_buf_size,
+-					   &h264_ctx->mv_buf_dma, GFP_KERNEL,
+-					   DMA_ATTR_NO_KERNEL_MAPPING);
++	h264_ctx->mv_buf = cedrus_dma_alloc(cedrus_ctx->dev,
++					    h264_ctx->mv_buf_size,
++					    &h264_ctx->mv_buf_dma, GFP_KERNEL,
++					    DMA_ATTR_NO_KERNEL_MAPPING);
+ 	if (!h264_ctx->mv_buf) {
+ 		ret = -ENOMEM;
+ 		goto error_dma;
+ 	}
+ 
+ 	h264_ctx->deblk_size = ALIGN(max_t(unsigned int, SZ_64K, h264_ctx->width_mbs * 256), SZ_4K);
+-	h264_ctx->deblk = dma_alloc_attrs(dev, h264_ctx->deblk_size,
+-					  &h264_ctx->deblk_dma, GFP_KERNEL,
+-					  DMA_ATTR_NO_KERNEL_MAPPING);
++	h264_ctx->deblk = cedrus_dma_alloc(cedrus_ctx->dev,
++					   h264_ctx->deblk_size,
++					   &h264_ctx->deblk_dma, GFP_KERNEL,
++					   DMA_ATTR_NO_KERNEL_MAPPING);
+ 	if (!h264_ctx->deblk) {
+ 		ret = -ENOMEM;
+ 		goto error_dma;
+ 	}
+ 
+ 	h264_ctx->aux_b9c_size = ALIGN(max_t(unsigned int, SZ_256K, h264_ctx->width_mbs * h264_ctx->height_mbs * 32), SZ_4K);
+-	h264_ctx->aux_b9c = dma_alloc_attrs(dev, h264_ctx->aux_b9c_size,
+-					    &h264_ctx->aux_b9c_dma, GFP_KERNEL,
+-					    DMA_ATTR_NO_KERNEL_MAPPING);
++	h264_ctx->aux_b9c = cedrus_dma_alloc(cedrus_ctx->dev,
++					     h264_ctx->aux_b9c_size,
++					     &h264_ctx->aux_b9c_dma, GFP_KERNEL,
++					     DMA_ATTR_NO_KERNEL_MAPPING);
+ 	if (!h264_ctx->aux_b9c) {
+ 		ret = -ENOMEM;
+ 		goto error_dma;
+@@ -2354,6 +2358,15 @@ static int cedrus_enc_buf_prepare(struct vb2_buffer *vb)
+ 	if (vb2_plane_size(vb, 0) < pix->sizeimage)
+ 		return -EINVAL;
+ 
++	/* Also catches DMABUF imports that the VE could not reach. */
++	if (!cedrus_dma_in_window(ctx->dev,
++				  vb2_dma_contig_plane_dma_addr(vb, 0),
++				  vb2_plane_size(vb, 0))) {
++		dev_err_ratelimited(ctx->dev->dev,
++				    "buffer outside the DRAM window of the VE\n");
++		return -EINVAL;
++	}
++
+ 	/*
+ 	 * Capture buffers are progressive; setting the field here also
+ 	 * covers the empty LAST buffers completed by the m2m helpers.
+-- 
+Armbian

@@ -1,0 +1,122 @@
+From 6e05f92b777c56a13c92a2a3d0863e109af50d4c Mon Sep 17 00:00:00 2001
+From: Ondrej Jirman <megi@xff.cz>
+Date: Sat, 17 Oct 2026 18:34:45 +0200
+Subject: [PATCH] media: rockchip: rkcif: Report the RK3568 MIPI error
+ interrupts
+
+The RK3568 VICAP reports overflows of the DMA Y and UV FIFOs, of the
+config FIFO and of the CSI-2 receiver FIFO, and a lack of bandwidth,
+but the driver never enabled these interrupts: frames got lost or
+damaged without a trace.
+
+Enable them while a stream runs and log them, rate limited. After 100
+of them mask them until the next start, so that a persistent error does
+not keep the CPU in the handler. RK3588 lays its interrupt bits out
+differently and keeps them off.
+
+Signed-off-by: Ondrej Jirman <megi@xff.cz>
+---
+ .../rockchip/rkcif/rkcif-capture-mipi.c       | 35 +++++++++++++++++++
+ .../platform/rockchip/rkcif/rkcif-common.h    |  5 +++
+ 2 files changed, 40 insertions(+)
+
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c b/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
+index 4f1ca274b248..9e56b939336a 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
+@@ -52,6 +52,16 @@
+ 
+ #define RKCIF_MIPI_INT_FRAME0_END(id) BIT(8 + (id) * 2 + 0)
+ #define RKCIF_MIPI_INT_FRAME1_END(id) BIT(8 + (id) * 2 + 1)
++#define RKCIF_MIPI_INT_FRAME_END_ALL  GENMASK(15, 8)
++
++/*
++ * DMA Y and UV FIFO overflow, config FIFO overflow, bandwidth lack and
++ * CSI-2 receiver FIFO overflow
++ */
++#define RK3568_MIPI_INT_ERRORS	      GENMASK(20, 16)
++
++/* error interrupts after which they are masked until the next start */
++#define RKCIF_MIPI_ERRORS_MAX	      100
+ 
+ static const struct rkcif_output_fmt mipi_out_fmts[] = {
+ 	/* YUV formats */
+@@ -427,6 +437,7 @@ rkcif_rk3568_mipi_ctrl0(struct rkcif_stream *stream,
+ 
+ const struct rkcif_mipi_match_data rkcif_rk3568_vicap_mipi_match_data = {
+ 	.mipi_num = 1,
++	.int_err_mask = RK3568_MIPI_INT_ERRORS,
+ 	.mipi_ctrl0 = rkcif_rk3568_mipi_ctrl0,
+ 	.regs = {
+ 		[RKCIF_MIPI_CTRL] = 0x20,
+@@ -896,6 +907,8 @@ static int rkcif_mipi_start_streaming(struct rkcif_stream *stream)
+ 
+ 	int_mask |= RKCIF_MIPI_INT_FRAME0_END(stream->id);
+ 	int_mask |= RKCIF_MIPI_INT_FRAME1_END(stream->id);
++	int_mask |= match_data->int_err_mask;
++	interface->errors = 0;
+ 
+ 	/* the status bits are write 1 to clear: drop stale ones, then enable */
+ 	rkcif_mipi_write(interface, RKCIF_MIPI_INTSTAT, int_mask);
+@@ -944,6 +957,9 @@ static void rkcif_mipi_stop_streaming(struct rkcif_stream *stream)
+ 
+ 	int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTEN);
+ 	int_temp &= ~int_mask;
++	/* the error interrupts stay on while another stream runs */
++	if (!(int_temp & RKCIF_MIPI_INT_FRAME_END_ALL))
++		int_temp &= ~stream->rkcif->match_data->mipi->int_err_mask;
+ 	rkcif_mipi_write(interface, RKCIF_MIPI_INTEN, int_temp);
+ 
+ 	/* write 1 to clear: only this stream's bits */
+@@ -978,6 +994,25 @@ irqreturn_t rkcif_mipi_isr(int irq, void *ctx)
+ 		intstat = rkcif_mipi_read(interface, RKCIF_MIPI_INTSTAT);
+ 		rkcif_mipi_write(interface, RKCIF_MIPI_INTSTAT, intstat);
+ 
++		if (intstat & rkcif->match_data->mipi->int_err_mask) {
++			u32 err_mask = rkcif->match_data->mipi->int_err_mask;
++
++			ret = IRQ_HANDLED;
++			dev_err_ratelimited(rkcif->dev,
++					    "mipi%u: error interrupt, status %#x\n",
++					    i, intstat & err_mask);
++
++			if (++interface->errors == RKCIF_MIPI_ERRORS_MAX) {
++				dev_err(rkcif->dev,
++					"mipi%u: too many errors, masking them\n",
++					i);
++				rkcif_mipi_write(interface, RKCIF_MIPI_INTEN,
++						 rkcif_mipi_read(interface,
++								 RKCIF_MIPI_INTEN) &
++						 ~err_mask);
++			}
++		}
++
+ 		for (unsigned int j = 0; j < interface->streams_num; j++) {
+ 			struct rkcif_stream *stream = &interface->streams[j];
+ 
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-common.h b/drivers/media/platform/rockchip/rkcif/rkcif-common.h
+index 2d31a51580b8..4e0e62977bb9 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-common.h
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-common.h
+@@ -198,6 +198,9 @@ struct rkcif_interface {
+ 		struct rkcif_dvp dvp;
+ 	};
+ 
++	/* error interrupts since the last stream start */
++	unsigned int errors;
++
+ 	void (*set_crop)(struct rkcif_stream *stream, u16 left, u16 top);
+ };
+ 
+@@ -205,6 +208,8 @@ struct rkcif_mipi_match_data {
+ 	unsigned int mipi_num;
+ 	unsigned int regs[RKCIF_MIPI_REGISTER_MAX];
+ 	unsigned int regs_id[RKCIF_ID_MAX][RKCIF_MIPI_ID_REGISTER_MAX];
++	/* the error bits of the interrupt enable and status registers */
++	u32 int_err_mask;
+ 	u32 (*mipi_ctrl0)(struct rkcif_stream *stream,
+ 			  const struct rkcif_output_fmt *active_out_fmt);
+ 	u32 (*mipi_ctrl1)(struct rkcif_stream *stream,
+-- 
+2.47.3
+
