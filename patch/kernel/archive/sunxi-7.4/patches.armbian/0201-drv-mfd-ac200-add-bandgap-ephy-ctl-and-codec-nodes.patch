@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@siol.net>
+Date: Fri, 16 Aug 2019 16:38:21 +0200
+Subject: mfd: ac200: Add bandgap calibration, EPHY control and codec node
+
+Linux 7.4 has a driver for the X-Powers AC200 (1d53aa3f574b "mfd: ac200: Add
+X-Powers AC200 support"), which replaces the one this patch used to add. The
+mainline driver has no child device for the Ethernet PHY control registers, no
+compatible for the codec, and does not write the bandgap calibration. There is
+no mainline driver for the AC200 Ethernet PHY yet.
+
+Add these three on top of the mainline driver, because our AC200 EPHY control
+driver, codec driver and device trees depend on them:
+- an "ac200-ephy-ctl" cell for the "x-powers,ac200-ephy-ctl" child node
+- the "x-powers,ac200-codec" compatible for the codec cell, so that the codec
+  device gets its own device tree node, which the sound card refers to
+- the bandgap calibration from the "bandgap" nvmem cell. It is optional here,
+  as it is in the mainline binding.
+
+Drop this once the EPHY and codec use the mainline bindings.
+
+Assisted-by: LLM
+Signed-off-by: Jernej Skrabec <jernej.skrabec@siol.net>
+Signed-off-by: Andre Przywara <andre.przywara@arm.com>
+---
+ drivers/mfd/ac200.c | 35 ++++++++--
+ 1 file changed, 30 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/mfd/ac200.c b/drivers/mfd/ac200.c
+index 111111111111..222222222222 100644
+--- a/drivers/mfd/ac200.c
++++ b/drivers/mfd/ac200.c
+@@ -12,6 +12,7 @@
+ #include <linux/irq.h>
+ #include <linux/mfd/core.h>
+ #include <linux/module.h>
++#include <linux/nvmem-consumer.h>
+ #include <linux/of.h>
+ #include <linux/regmap.h>
+ 
+@@ -23,6 +24,9 @@
+ #define AC200_SYS_IRQ_RTC			BIT(12)
+ #define AC200_SYS_IRQ_EPHY			BIT(8)
+ #define AC200_SYS_IRQ_TVE			BIT(4)
++#define AC200_SYS_BG_CTL_REG			0x0050
++/* Undocumented, value taken from the vendor driver. */
++#define AC200_SYS_BG_CTL_ENABLE			0x8280
+ 
+ /* Interface register accessible from every register page. */
+ #define AC200_TWI_REG_ADDR_H	0x00fe
+@@ -72,23 +76,32 @@ static const struct resource ac200_tve_resources[] = {
+ 	DEFINE_RES_IRQ_NAMED(0, "intb"),
+ };
+ 
+-#define AC200_CELL(_name, _supplies, _resources)		\
++#define AC200_CELL(_name, _compatible, _supplies, _resources)	\
+ 	{							\
+ 		.name = (_name),				\
++		.of_compatible = (_compatible),			\
+ 		.parent_supplies = (_supplies),			\
+ 		.num_parent_supplies = ARRAY_SIZE(_supplies),	\
+ 		.resources = (_resources),			\
+ 		.num_resources = MFD_RES_SIZE(_resources),	\
+ 	}
+ 
++#define AC200_EPHY_CTL_CELL					\
++	{							\
++		.name = "ac200-ephy-ctl",			\
++		.of_compatible = "x-powers,ac200-ephy-ctl",	\
++	}
++
+ static const struct mfd_cell ac200_cells[] = {
+-	AC200_CELL("ac200-codec", ac200_codec_supplies, NULL),
+-	AC200_CELL("ac200-tve", ac200_tve_supplies, ac200_tve_resources),
++	AC200_CELL("ac200-codec", "x-powers,ac200-codec", ac200_codec_supplies, NULL),
++	AC200_CELL("ac200-tve", NULL, ac200_tve_supplies, ac200_tve_resources),
++	AC200_EPHY_CTL_CELL,
+ };
+ 
+ static const struct mfd_cell ac200_noirq_cells[] = {
+-	AC200_CELL("ac200-codec", ac200_codec_supplies, NULL),
+-	AC200_CELL("ac200-tve", ac200_tve_supplies, NULL),
++	AC200_CELL("ac200-codec", "x-powers,ac200-codec", ac200_codec_supplies, NULL),
++	AC200_CELL("ac200-tve", NULL, ac200_tve_supplies, NULL),
++	AC200_EPHY_CTL_CELL,
+ };
+ 
+ static void ac200_disable_intb(void *data)
+@@ -153,8 +166,14 @@ static int ac200_probe(struct i2c_client *client)
+ 	struct device *dev = &client->dev;
+ 	struct regmap *regmap;
+ 	struct clk *clk;
++	u16 bgval = 0;
+ 	int ret;
+ 
++	/* The bandgap calibration is optional, a missing cell is not an error. */
++	ret = nvmem_cell_read_u16(dev, "bandgap", &bgval);
++	if (ret && ret != -ENOENT)
++		return dev_err_probe(dev, ret, "failed to read bandgap calibration\n");
++
+ 	clk = devm_clk_get_enabled(dev, NULL);
+ 	if (IS_ERR(clk))
+ 		return dev_err_probe(dev, PTR_ERR(clk), "failed to enable input clock\n");
+@@ -177,6 +196,12 @@ static int ac200_probe(struct i2c_client *client)
+ 	if (ret)
+ 		return ret;
+ 
++	if (bgval) {
++		ret = regmap_write(regmap, AC200_SYS_BG_CTL_REG, AC200_SYS_BG_CTL_ENABLE | bgval);
++		if (ret)
++			return ret;
++	}
++
+ 	if (client->irq > 0) {
+ 		ret = ac200_init_irq(dev, regmap, client->irq);
+ 		if (ret)
+-- 
+Armbian
+
