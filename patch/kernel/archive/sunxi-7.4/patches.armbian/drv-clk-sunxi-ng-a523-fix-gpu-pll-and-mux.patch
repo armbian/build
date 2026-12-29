@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shivam Maurya <54358380+shvmm@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 00:00:00 +0000
+Subject: clk: sunxi-ng: a523: fix PLL_GPU layout and GPU mux parents
+
+On Allwinner A523/A527/T527 silicon, PLL_GPU (0x030) has no input divider
+at bit 1; bit 0 is the output divider (/1 or /2), verified on Radxa Cubie
+A5E hardware where the bootloader leaves 0x030 = 0xf0002301 (N=36, /2 =
+432 MHz). Model pll_gpu_clk with ccu_nm and enforce the safe N/rate range.
+
+Also exclude mux index 1 (pll-periph0-800M, documented in Allwinner's BSP
+to trigger Mali job faults) via gpu_parents_table and drop
+CLK_SET_RATE_PARENT from gpu_clk so Panfrost devfreq switches cleanly across
+fixed pll-periph0 dividers without reprogramming PLL_GPU live.
+
+Signed-off-by: Shivam Maurya <54358380+shvmm@users.noreply.github.com>
+---
+diff --git a/drivers/clk/sunxi-ng/ccu-sun55i-a523.c b/drivers/clk/sunxi-ng/ccu-sun55i-a523.c
+index 111111111111..222222222222 100644
+--- a/drivers/clk/sunxi-ng/ccu-sun55i-a523.c
++++ b/drivers/clk/sunxi-ng/ccu-sun55i-a523.c
+@@ -163,16 +163,17 @@
+ 			    pll_periph1_480M_hws, 3, 1, 0);
+ 
+ #define SUN55I_A523_PLL_GPU_REG		0x030
+-static struct ccu_nkmp pll_gpu_clk = {
++static struct ccu_nm pll_gpu_clk = {
+ 	.enable		= BIT(27),
+ 	.lock		= BIT(28),
+-	.n		= _SUNXI_CCU_MULT_MIN(8, 8, 11),
+-	.m		= _SUNXI_CCU_DIV(1, 1), /* input divider */
+-	.p		= _SUNXI_CCU_DIV(0, 1), /* output divider */
++	.n		= _SUNXI_CCU_MULT_OFFSET_MIN_MAX(8, 8, 1, 36, 105),
++	.m		= _SUNXI_CCU_DIV(0, 1), /* output divider */
++	.min_rate	= 432000000U,
++	.max_rate	= 2520000000U,
+ 	.common		= {
+ 		.reg		= 0x030,
+ 		.hw.init	= CLK_HW_INIT_PARENTS_DATA("pll-gpu", osc24M,
+-							   &ccu_nkmp_ops,
++							   &ccu_nm_ops,
+ 							   CLK_SET_RATE_GATE),
+ 	},
+ };
+@@ -440,20 +441,30 @@
+ 
+ static SUNXI_CCU_GATE_HWS(bus_g2d_clk, "bus-g2d", ahb_hws, 0x63c, BIT(0), 0);
+ 
++/*
++ * Mux index 1 (pll-periph0-800M) causes Mali job faults per Allwinner's BSP;
++ * exclude it via a mux table and omit CLK_SET_RATE_PARENT so devfreq switches
++ * cleanly across fixed pll-periph0 dividers without reprogramming PLL_GPU live.
++ */
+ static const struct clk_hw *gpu_parents[] = {
+ 	&pll_gpu_clk.common.hw,
+-	&pll_periph0_800M_clk.common.hw,
+ 	&pll_periph0_600M_clk.hw,
+ 	&pll_periph0_400M_clk.hw,
+ 	&pll_periph0_300M_clk.hw,
+ 	&pll_periph0_200M_clk.hw,
+ };
+-
+-static SUNXI_CCU_M_HW_WITH_MUX_GATE(gpu_clk, "gpu", gpu_parents, 0x670,
+-				    0, 4,	/* M */
+-				    24, 3,	/* mux */
+-				    BIT(31),	/* gate */
+-				    CLK_SET_RATE_PARENT);
++static const u8 gpu_parents_table[] = { 0, 2, 3, 4, 5 };
++
++static struct ccu_div gpu_clk = {
++	.enable		= BIT(31),
++	.div		= _SUNXI_CCU_DIV(0, 4),
++	.mux		= _SUNXI_CCU_MUX_TABLE(24, 3, gpu_parents_table),
++	.common		= {
++		.reg		= 0x670,
++		.hw.init	= CLK_HW_INIT_PARENTS_HW("gpu", gpu_parents,
++							 &ccu_div_ops, 0),
++	},
++};
+ 
+ static SUNXI_CCU_GATE_HWS(bus_gpu_clk, "bus-gpu", ahb_hws, 0x67c, BIT(0), 0);
+ 
+-- 
+Armbian
