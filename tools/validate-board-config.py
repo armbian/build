@@ -198,7 +198,7 @@ def validate(path: Path) -> list[Finding]:
         warn("FULL_DESKTOP", "unused, remove it: DESKTOP_SUPPORT=\"no\" stops desktop images")
 
     if "HAS_VIDEO_OUTPUT" in fields:
-        warn("HAS_VIDEO_OUTPUT", "deprecated: use DESKTOP_SUPPORT=\"no\", or remove it for desktop images")
+        err("HAS_VIDEO_OUTPUT", "removed: use DESKTOP_SUPPORT=\"no\", or remove it for desktop images")
     desktop_support = fields.get("DESKTOP_SUPPORT")
     if desktop_support == "yes":
         warn("DESKTOP_SUPPORT", "yes is the default, remove it")

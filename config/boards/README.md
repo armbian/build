@@ -80,7 +80,7 @@ If you are unsure about the documentation then invoke `$ grep -r -A5 -B5 "BUILD_
 	- Values:
 		- yes: Desktop and minimal images (default)
 		- no: Minimal images only. The build lists skip desktop targets, a desktop build stops with an error, and Plymouth is off.
-	- HAS_VIDEO_OUTPUT="no" is the deprecated name of DESKTOP_SUPPORT="no".
+	- HAS_VIDEO_OUTPUT is removed. The build stops with an error if a board sets it.
 - **KERNEL_TARGET** ( comma-separated list of kernel releases or branches ): declares which kernels should be used for the build
 	- Values:
 		- legacy: Use legacy kernel
