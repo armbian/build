@@ -1,0 +1,144 @@
+From 3fec6cf860738bf46b939a076d4c88bc08cfbe6f Mon Sep 17 00:00:00 2001
+From: FUJITA Tomonori <fujita.tomonori@gmail.com>
+Date: Mon, 14 Dec 2026 11:12:23 +0900
+Subject: [PATCH] rust: core_builtins: Implement __aeabi_uldivmod() for arm
+
+On 32-bit ARM, core calls __aeabi_uldivmod() for u64 division, for
+example to format integers. The kernel does not provide it, so the
+calls from core are redirected to __rust__aeabi_uldivmod(), a stub
+that panics. As a result, printing a u64 value of 1000 or more, such
+as pr_info!("{}", 1000u64), crashes the kernel:
+
+  rust_kernel: panicked at rust/core_builtins.rs:92:1:
+  __aeabi_uldivmod called: `u64` division/modulo should not be used
+  ------------[ cut here ]------------
+  kernel BUG at rust/helpers/bug.c:7!
+  Internal error: Oops - BUG: 0 [#1] SMP ARM
+
+Implement __rust__aeabi_uldivmod() with div64_u64_rem(). Only calls
+from core are redirected, so u64 division in kernel code still fails
+to link, as in C. The ARM run-time ABI returns the quotient in {r0, r1}
+and the remainder in {r2, r3}. A normal Rust function cannot return
+values this way, so the function is a naked function written in
+assembly.
+
+Naked functions were stabilized in Rust 1.88, and the attribute changed
+from #[naked] to #[unsafe(naked)] at that time. The minimum Rust
+version is 1.85, so add CONFIG_RUSTC_HAS_UNSAFE_NAKED to select the
+attribute.
+
+Add two KUnit tests on ARM. One formats a u64 value. The other calls
+__rust__aeabi_uldivmod() directly and checks the quotient, the
+remainder and that r4 is restored. The assembly has no branches, so two
+cases are enough. In the two cases, the high and the low halves of each
+register pair are all non-zero at least once.
+
+Any 32-bit architecture has the same problem. Besides ARM, the only
+32-bit architecture that supports Rust is PPC32, where core calls
+__udivdi3(). It is not fixed here.
+
+Reviewed-by: Alice Ryhl <aliceryhl@google.com>
+Acked-by: Arnd Bergmann <arnd@arndb.de>
+Reviewed-by: Gary Guo <gary@garyguo.net>
+Fixes: ccb8ce526807 ("ARM: 9441/1: rust: Enable Rust support for ARMv7")
+Signed-off-by: FUJITA Tomonori <fujita.tomonori@gmail.com>
+Cc: stable@vger.kernel.org
+Link: https://github.com/rust-lang/rust/issues/90957
+Link: https://patch.msgid.link/20261214021223.716905-1-tomo@flapping.org
+Signed-off-by: Miguel Ojeda <ojeda@kernel.org>
+[ iav: port to 7.4: the stub is in compiler_builtins.rs there; leave out the
+  KUnit tests and the rust-analyzer change ]
+---
+--- a/rust/compiler_builtins.rs
++++ b/rust/compiler_builtins.rs
+@@ -24,6 +24,9 @@
+ #![compiler_builtins]
+ #![no_builtins]
+ #![no_std]
++//
++// Stable since Rust 1.88.0.
++#![feature(naked_functions)]
+ 
+ macro_rules! define_panicking_intrinsics(
+     ($reason: tt, { $($ident: ident, )* }) => {
+@@ -92,10 +95,65 @@
+     __aeabi_dcmpun,
+ });
+ 
++// `core` uses `u64` division, for example to format integers, and the kernel
++// does not provide `__aeabi_uldivmod`. Only calls from `core` are redirected
++// here (see `redirect-intrinsics` in `rust/Makefile`), so other code that uses
++// `u64` division still fails to link.
++//
++// `__aeabi_uldivmod` returns the quotient in r0:r1 and the remainder in r2:r3.
++// A normal `extern "C"` function cannot return a value this way, so it is a
++// naked function written in assembly. It calls `div64_u64_rem()`.
++//
++// The `extern "C"` signature does not describe the real arguments and return
++// values. It is there because a naked function cannot use the Rust ABI.
++//
++// TODO: Use `extern "custom"` once the minimum Rust version supports it.
++
++/// # Safety
++///
++/// Callers must use the calling convention of `__aeabi_uldivmod`: the dividend
++/// in r0:r1 and the divisor in r2:r3.
+ #[cfg(target_arch = "arm")]
+-define_panicking_intrinsics!("`u64` division/modulo should not be used", {
+-    __aeabi_uldivmod,
+-});
++#[cfg_attr(CONFIG_RUSTC_HAS_UNSAFE_NAKED, unsafe(naked))]
++#[cfg_attr(not(CONFIG_RUSTC_HAS_UNSAFE_NAKED), naked)]
++#[export_name = "__rust__aeabi_uldivmod"]
++// `naked_asm!` needs an `unsafe` block before Rust 1.88.
++#[allow(unused_unsafe)]
++pub unsafe extern "C" fn __aeabi_uldivmod() {
++    extern "C" {
++        fn div64_u64_rem(dividend: u64, divisor: u64, remainder: *mut u64) -> u64;
++    }
++
++    // SAFETY:
++    // - The assembly follows the calling convention of `__aeabi_uldivmod`:
++    //   the arguments are in r0-r3, and the quotient and the remainder are
++    //   returned in r0:r1 and r2:r3.
++    // - It only clobbers caller-saved registers. It saves and restores r4 and
++    //   lr, and keeps sp 8-byte aligned.
++    // - `div64_u64_rem()` gets a pointer to a valid stack slot for the
++    //   remainder.
++    unsafe {
++        core::arch::naked_asm!(
++            ".fnstart",
++            ".save {{r4, lr}}",
++            "push {{r4, lr}}",
++            ".pad #16",
++            // div64_u64_rem() takes the pointer to the remainder as the third
++            // argument. r0-r3 hold the two u64 arguments, so it is passed on the
++            // stack at [sp]. The remainder is stored at [sp, #8].
++            "sub sp, sp, #16",
++            "add r4, sp, #8",
++            "str r4, [sp]",
++            "bl {div64_u64_rem}",
++            "ldr r2, [sp, #8]",
++            "ldr r3, [sp, #12]",
++            "add sp, sp, #16",
++            "pop {{r4, pc}}",
++            ".fnend",
++            div64_u64_rem = sym div64_u64_rem,
++        )
++    }
++}
+ 
+ #[cfg(target_arch = "powerpc")]
+ define_panicking_intrinsics!("`u64` division/modulo should not be used", {
+--- a/scripts/Kconfig.toolchain
++++ b/scripts/Kconfig.toolchain
+@@ -281,6 +281,9 @@
+ config RUSTC_HAS_UNNECESSARY_TRANSMUTES
+ 	def_bool RUSTC_VERSION >= 108800
+ 
++config RUSTC_HAS_UNSAFE_NAKED
++	def_bool RUSTC_VERSION >= 108800
++
+ config RUSTC_HAS_FILE_WITH_NUL
+ 	def_bool RUSTC_VERSION >= 108900
+ 
