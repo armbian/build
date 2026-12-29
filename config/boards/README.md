@@ -26,7 +26,7 @@ If you are unsure about the documentation then invoke `$ grep -r -A5 -B5 "BUILD_
 - **BOOT_LOGO** ( string ): defines whether to show the Plymouth boot logo. Set it only to change the default.
 	- Values:
 		- desktop: Show the logo on desktop images
-		- yes: Show the logo on desktop and minimal images
+		- yes: Show the logo also on standard CLI images. Minimal images have no Plymouth, unless PLYMOUTH=yes.
 		- no: Never show the logo
 	- Default: `desktop`
 - **CRUSTCONFIG** ( crust identifier ): declares the name of the crust defconfig configuration for the build. Specify only if the board has Allwinner CPU with AR100 coprocessor and SOC is supported by [crust firmware](https://github.com/crust-firmware/crust).
@@ -78,8 +78,8 @@ If you are unsure about the documentation then invoke `$ grep -r -A5 -B5 "BUILD_
       on most single-board computers
 - **DESKTOP_SUPPORT** ( boolean ): defines whether the board gets desktop images
 	- Values:
-		- yes: Desktop and minimal images (default)
-		- no: Minimal images only. The build lists skip desktop targets, a desktop build stops with an error, and Plymouth is off.
+		- yes: Desktop and CLI images (default)
+		- no: CLI images only. The build lists skip desktop targets, a desktop build stops with an error, and Plymouth is off.
 	- HAS_VIDEO_OUTPUT is removed. The build stops with an error if a board sets it.
 - **KERNEL_TARGET** ( comma-separated list of kernel releases or branches ): declares which kernels should be used for the build
 	- Values:
