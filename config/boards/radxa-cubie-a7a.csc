@@ -8,7 +8,6 @@ INTRODUCED="2026"
 KERNEL_TARGET="vendor,edge"
 KERNEL_TEST_TARGET="vendor,edge"
 IMAGE_PARTITION_TABLE="msdos"
-HAS_VIDEO_OUTPUT="yes"
 
 BOOTCONFIG_EDGE="radxa_cubie_a7a_defconfig"
 BOOT_FDT_FILE="allwinner/sun60i-a733-cubie-a7a.dtb"

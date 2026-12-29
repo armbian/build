@@ -76,10 +76,11 @@ If you are unsure about the documentation then invoke `$ grep -r -A5 -B5 "BUILD_
          - yes: Enable power-management sleep features (allow systemd sleep modes)
          - no: Disable all sleep modes (default), as suspend/hibernate are unstable
       on most single-board computers
-- **HAS_VIDEO_OUTPUT** ( boolean ): defines whether the board gets desktop images
+- **DESKTOP_SUPPORT** ( boolean ): defines whether the board gets desktop images
 	- Values:
 		- yes: Desktop and minimal images (default)
 		- no: Minimal images only. The build lists skip desktop targets, a desktop build stops with an error, and Plymouth is off.
+	- HAS_VIDEO_OUTPUT="no" is the deprecated name of DESKTOP_SUPPORT="no".
 - **KERNEL_TARGET** ( comma-separated list of kernel releases or branches ): declares which kernels should be used for the build
 	- Values:
 		- legacy: Use legacy kernel

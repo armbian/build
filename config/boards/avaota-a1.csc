@@ -9,7 +9,6 @@ OVERLAY_PREFIX="sun55i-t527"
 KERNEL_TARGET="edge"
 KERNEL_TEST_TARGET="edge"
 BOOT_FDT_FILE="allwinner/sun55i-t527-avaota-a1.dtb"
-HAS_VIDEO_OUTPUT="yes"
 
 # GPT is overwritten by the eGON bootloader image at 8 KiB (issue #10647)
 IMAGE_PARTITION_TABLE="msdos"

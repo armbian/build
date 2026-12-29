@@ -10,7 +10,7 @@ BOOT_FDT_FILE="rockchip/rk3568-nanopi-r5c.dtb"
 SRC_EXTLINUX="no"
 ASOUND_STATE="asound.state.station-m2" # TODO verify me
 IMAGE_PARTITION_TABLE="gpt"
-HAS_VIDEO_OUTPUT="no"
+DESKTOP_SUPPORT="no"
 
 # Enable btrfs support in u-boot
 enable_extension "uboot-btrfs"

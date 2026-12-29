@@ -134,6 +134,12 @@ function config_source_board_file() {
 
 	track_general_config_variables "after sourcing board"
 
+	# HAS_VIDEO_OUTPUT="no" is the old name of DESKTOP_SUPPORT="no". Keep it for userpatches.
+	if [[ "${HAS_VIDEO_OUTPUT}" == "no" ]]; then
+		display_alert "HAS_VIDEO_OUTPUT is deprecated" "use DESKTOP_SUPPORT=\"no\" in the board config" "warn"
+		declare -g DESKTOP_SUPPORT="no"
+	fi
+
 	# this is (100%?) rewritten by family config!
 	# answer: this defaults LINUXFAMILY to BOARDFAMILY. that... shouldn't happen, extensions might change it too.
 	# @TODO: better to check for empty after sourcing family config and running extensions, *warning about it*, and only then default to BOARDFAMILY.

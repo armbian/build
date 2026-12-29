@@ -195,7 +195,15 @@ def validate(path: Path) -> list[Finding]:
 
     # Variables that do nothing or repeat the default
     if "FULL_DESKTOP" in fields:
-        warn("FULL_DESKTOP", "unused, remove it: HAS_VIDEO_OUTPUT=\"no\" stops desktop images")
+        warn("FULL_DESKTOP", "unused, remove it: DESKTOP_SUPPORT=\"no\" stops desktop images")
+
+    if "HAS_VIDEO_OUTPUT" in fields:
+        warn("HAS_VIDEO_OUTPUT", "deprecated: use DESKTOP_SUPPORT=\"no\", or remove it for desktop images")
+    desktop_support = fields.get("DESKTOP_SUPPORT")
+    if desktop_support == "yes":
+        warn("DESKTOP_SUPPORT", "yes is the default, remove it")
+    elif desktop_support is not None and desktop_support != "no":
+        err("DESKTOP_SUPPORT", "must be yes or no")
 
     boot_logo = fields.get("BOOT_LOGO")
     if boot_logo == "desktop":

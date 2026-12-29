@@ -10,7 +10,7 @@ KERNEL_TEST_TARGET="edge"
 BOOT_FDT_FILE="rockchip/rk3528-radxa-e20c.dtb"
 BOOT_SCENARIO="spl-blobs"
 IMAGE_PARTITION_TABLE="gpt"
-HAS_VIDEO_OUTPUT="no"
+DESKTOP_SUPPORT="no"
 DEFAULT_CONSOLE="serial"
 
 function post_family_config__radxa_e20c_mainline() {

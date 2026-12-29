@@ -11,7 +11,6 @@ KERNEL_TEST_TARGET="current"
 FORCE_BOOTSCRIPT_UPDATE="yes"
 OVERLAY_PREFIX="sun50i-h616"
 BOOT_FDT_FILE="sun50i-h616-bigtreetech-pi.dtb"
-HAS_VIDEO_OUTPUT="yes"
 
 function post_config_uboot_target__mangopi_mq_quad_uboot_config() {
 	display_alert "$BOARD" "u-boot: AXP313A PMIC (1.5V DDR3), BTT Pi DTB, broken-cd" "info"

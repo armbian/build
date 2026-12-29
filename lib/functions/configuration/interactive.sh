@@ -359,8 +359,8 @@ function interactive_config_ask_release() {
 function interactive_config_ask_desktop_build() {
 	# don't show desktop option if we choose minimal build
 	[[ $BUILD_MINIMAL == yes ]] && BUILD_DESKTOP=no
-	# No video: skip the question. Keep an explicit BUILD_DESKTOP=yes: main-config rejects it.
-	[[ $HAS_VIDEO_OUTPUT == no && -z $BUILD_DESKTOP ]] && BUILD_DESKTOP=no
+	# No desktop support: skip the question. Keep an explicit BUILD_DESKTOP=yes: main-config rejects it.
+	[[ $DESKTOP_SUPPORT == no && -z $BUILD_DESKTOP ]] && BUILD_DESKTOP=no
 
 	[[ -n ${BUILD_DESKTOP} ]] && return 0
 

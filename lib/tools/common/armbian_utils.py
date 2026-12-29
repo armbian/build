@@ -183,10 +183,8 @@ def armbian_parse_board_file_for_static_info(board_file, board_id, core_or_userp
 		if core_or_userpatched == "core":
 			log.warning(f"BOARD_MAINTAINER not found in '{board_file}', syntax error?, missing quotes? stray space? missing info?")
 
-	board_has_video = True
-	if "HAS_VIDEO_OUTPUT" in generic_vars:
-		if generic_vars["HAS_VIDEO_OUTPUT"] == "no":
-			board_has_video = False
+	# DESKTOP_SUPPORT="no" means no desktop images. HAS_VIDEO_OUTPUT="no" is its deprecated name.
+	board_has_video = not (generic_vars.get("DESKTOP_SUPPORT") == "no" or generic_vars.get("HAS_VIDEO_OUTPUT") == "no")
 
 	if "BOARDFAMILY" not in generic_vars:
 		log.warning(f"BOARDFAMILY not found in '{board_file}', syntax error?, missing quotes?")

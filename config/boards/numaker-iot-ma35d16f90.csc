@@ -16,4 +16,3 @@ DEFAULT_CONSOLE="serial"
 SERIALCON="ttyS0:115200"
 
 # Hardware features
-HAS_VIDEO_OUTPUT="yes"

@@ -356,9 +356,9 @@ function do_main_configuration() {
 	###
 	source_family_config_and_arch
 
-	if [[ "$HAS_VIDEO_OUTPUT" == "no" ]]; then
+	if [[ "$DESKTOP_SUPPORT" == "no" ]]; then
 		PLYMOUTH="no"
-		[[ $BUILD_DESKTOP != "no" ]] && exit_with_error "HAS_VIDEO_OUTPUT is set to no. So we shouldn't build desktop environment"
+		[[ $BUILD_DESKTOP != "no" ]] && exit_with_error "Board '${BOARD}' has DESKTOP_SUPPORT=no: no desktop images"
 	fi
 
 	# Kernel security fixes that stable does not carry yet, from armbian/cve. Off until proven reliable; KERNEL_CVE_PATCHES=yes enables them.
