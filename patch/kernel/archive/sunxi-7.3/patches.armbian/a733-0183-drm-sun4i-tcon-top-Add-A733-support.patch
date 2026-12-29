@@ -1,0 +1,183 @@
+From c32c8bcd3b8088aba17f803f7e11c5871e3e2e84 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Sat, 5 Sep 2026 00:43:15 +0200
+Subject: [PATCH 183/211] drm/sun4i: tcon-top: Add A733 support
+
+The A733 has one of these blocks in front of each video output island.
+It is a cut down version: there is no mixer to TCON mux and no TV
+encoder, so the only pieces that matter are the gate that lets the first
+TV timing controller run, the gate on the path from that controller to
+HDMI, and a select that decides whether the controller takes its pixel
+clock from the CCU or from the HDMI PHY. The gate register happens to sit
+at the same offset with the same bits as on the older parts, so only the
+clock select and the missing pieces need describing.
+
+Because the pixel clock comes from the CCU here, this block hands out no
+clocks of its own and the timing controller names the CCU clock directly.
+Two resets guard the island rather than one, so fetch them as an array,
+which is the same thing for the single reset the other variants have.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ drivers/gpu/drm/sun4i/sun8i_tcon_top.c | 53 ++++++++++++++++++++++++--
+ drivers/gpu/drm/sun4i/sun8i_tcon_top.h | 10 +++++
+ 2 files changed, 60 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/sun4i/sun8i_tcon_top.c b/drivers/gpu/drm/sun4i/sun8i_tcon_top.c
+index b9aea4fae75d..c6b3fba2df3c 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_tcon_top.c
++++ b/drivers/gpu/drm/sun4i/sun8i_tcon_top.c
+@@ -18,6 +18,14 @@
+ struct sun8i_tcon_top_quirks {
+ 	bool has_tcon_tv1;
+ 	bool has_dsi;
++	/*
++	 * The A733 generation has no mixer to TCON mux and no TVE, and its
++	 * TCON TV clocks come straight from the CCU, so it hands out no
++	 * clocks of its own.
++	 */
++	bool has_port_sel;
++	bool has_clk_outputs;
++	bool tv_clk_from_ccu;
+ };
+ 
+ static bool sun8i_tcon_top_node_is_tcon_top(struct device_node *node)
+@@ -109,6 +117,10 @@ int sun8i_tcon_top_de_config(struct device *dev, int mixer, int tcon)
+ 		return -EINVAL;
+ 	}
+ 
++	/* Without a mux there is only ever one way through. */
++	if (!tcon_top->quirks->has_port_sel)
++		return 0;
++
+ 	if (mixer > 1) {
+ 		dev_err(dev, "Mixer index is too high!\n");
+ 		return -EINVAL;
+@@ -193,11 +205,12 @@ static int sun8i_tcon_top_bind(struct device *dev, struct device *master,
+ 		return -ENOMEM;
+ 	clk_data->num = CLK_NUM;
+ 	tcon_top->clk_data = clk_data;
++	tcon_top->quirks = quirks;
+ 	tcon_top->tcon_map = sun8i_tcon_top_get_tcon_map(dev->of_node);
+ 
+ 	spin_lock_init(&tcon_top->reg_lock);
+ 
+-	tcon_top->rst = devm_reset_control_get(dev, NULL);
++	tcon_top->rst = devm_reset_control_array_get_exclusive(dev);
+ 	if (IS_ERR(tcon_top->rst)) {
+ 		dev_err(dev, "Couldn't get our reset line\n");
+ 		return PTR_ERR(tcon_top->rst);
+@@ -226,9 +239,23 @@ static int sun8i_tcon_top_bind(struct device *dev, struct device *master,
+ 		goto err_assert_reset;
+ 	}
+ 
+-	writel(0, regs + TCON_TOP_PORT_SEL_REG);
++	if (quirks->has_port_sel)
++		writel(0, regs + TCON_TOP_PORT_SEL_REG);
+ 	writel(0, regs + TCON_TOP_GATE_SRC_REG);
+ 
++	if (quirks->tv_clk_from_ccu) {
++		writel(SUN60I_A733_TCON_TOP_TV0_FROM_CCU,
++		       regs + TCON_TOP_TCON_TV_SETUP_REG);
++		/*
++		 * The TCON TV clock arrives from the CCU, so this gate is not
++		 * a clock this block hands out. Open it, along with the path
++		 * from the first TCON TV to HDMI, and leave them open.
++		 */
++		writel(TCON_TOP_TCON_TV0_GATE_MSK |
++		       FIELD_PREP(TCON_TOP_HDMI_SRC_MSK, 1),
++		       regs + TCON_TOP_GATE_SRC_REG);
++	}
++
+ 	/*
+ 	 * TCON TOP has two muxes, which select parent clock for each TCON TV
+ 	 * channel clock. Parent could be either TCON TV or TVE clock. For now
+@@ -237,6 +264,11 @@ static int sun8i_tcon_top_bind(struct device *dev, struct device *master,
+ 	 * if TVE is active on each TCON TV. If it is, mux should be switched
+ 	 * to TVE clock parent.
+ 	 */
++	if (!quirks->has_clk_outputs) {
++		dev_set_drvdata(dev, tcon_top);
++		return 0;
++	}
++
+ 	i = 0;
+ 	clk_data->hws[CLK_TCON_TOP_TV0] =
+ 		sun8i_tcon_top_register_gate(dev, "tcon-tv0", regs,
+@@ -313,20 +345,31 @@ static void sun8i_tcon_top_remove(struct platform_device *pdev)
+ }
+ 
+ static const struct sun8i_tcon_top_quirks sun8i_r40_tcon_top_quirks = {
++	.has_clk_outputs = true,
+ 	.has_tcon_tv1	= true,
+ 	.has_dsi	= true,
++	.has_port_sel	= true,
+ };
+ 
+ static const struct sun8i_tcon_top_quirks sun20i_d1_tcon_top_quirks = {
++	.has_clk_outputs = true,
+ 	.has_dsi	= true,
++	.has_port_sel	= true,
+ };
+ 
+ static const struct sun8i_tcon_top_quirks sun50i_h6_tcon_top_quirks = {
+-	/* Nothing special */
++	.has_clk_outputs = true,
++	.has_port_sel	= true,
+ };
+ 
+ static const struct sun8i_tcon_top_quirks sun50i_h616_tcon_top_quirks = {
++	.has_clk_outputs = true,
+ 	.has_tcon_tv1	= true,
++	.has_port_sel	= true,
++};
++
++static const struct sun8i_tcon_top_quirks sun60i_a733_tcon_top_quirks = {
++	.tv_clk_from_ccu = true,
+ };
+ 
+ /* sun4i_drv uses this list to check if a device node is a TCON TOP */
+@@ -347,6 +390,10 @@ const struct of_device_id sun8i_tcon_top_of_table[] = {
+ 		.compatible = "allwinner,sun50i-h616-tcon-top",
+ 		.data = &sun50i_h616_tcon_top_quirks
+ 	},
++	{
++		.compatible = "allwinner,sun60i-a733-tcon-top",
++		.data = &sun60i_a733_tcon_top_quirks
++	},
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, sun8i_tcon_top_of_table);
+diff --git a/drivers/gpu/drm/sun4i/sun8i_tcon_top.h b/drivers/gpu/drm/sun4i/sun8i_tcon_top.h
+index 2b887470a49f..d5c3b817f90f 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_tcon_top.h
++++ b/drivers/gpu/drm/sun4i/sun8i_tcon_top.h
+@@ -10,6 +10,12 @@
+ #include <linux/spinlock.h>
+ 
+ #define TCON_TOP_TCON_TV_SETUP_REG	0x00
++/*
++ * On the A733 generation this register picks where each TCON TV takes its
++ * pixel clock from. Everything we drive wants the CCU rather than the HDMI
++ * PHY, and HDMI rather than eDP, which is all zeroes except for this bit.
++ */
++#define SUN60I_A733_TCON_TOP_TV0_FROM_CCU	BIT(3)
+ 
+ #define TCON_TOP_PORT_SEL_REG		0x1C
+ #define TCON_TOP_PORT_DE0_MSK			GENMASK(1, 0)
+@@ -23,11 +29,15 @@
+ #define TCON_TOP_HDMI_SRC_MSK			GENMASK(29, 28)
+ #define TCON_TOP_TCON_TV1_GATE			24
+ #define TCON_TOP_TCON_TV0_GATE			20
++#define TCON_TOP_TCON_TV0_GATE_MSK		BIT(20)
+ #define TCON_TOP_TCON_DSI_GATE			16
+ 
+ #define CLK_NUM					3
+ 
++struct sun8i_tcon_top_quirks;
++
+ struct sun8i_tcon_top {
++	const struct sun8i_tcon_top_quirks *quirks;
+ 	struct clk			*bus;
+ 	struct clk_hw_onecell_data	*clk_data;
+ 	void __iomem			*regs;

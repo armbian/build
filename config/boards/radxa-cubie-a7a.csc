@@ -2,14 +2,14 @@
 
 BOARD_NAME="Cubie A7A"
 BOARD_VENDOR="radxa"
-BOARDFAMILY="sun60iw2"
+BOARDFAMILY="sunxi64"
 BOARD_MAINTAINER=""
 INTRODUCED="2026"
-KERNEL_TARGET="vendor,edge"
-KERNEL_TEST_TARGET="vendor,edge"
+KERNEL_TARGET="current"
+KERNEL_TEST_TARGET="current"
 IMAGE_PARTITION_TABLE="msdos"
 
-BOOTCONFIG_EDGE="radxa_cubie_a7a_defconfig"
+BOOTCONFIG="radxa_cubie_a7a_defconfig"
 BOOT_FDT_FILE="allwinner/sun60i-a733-cubie-a7a.dtb"
 
 # Open-source GPU: the in-tree drm/imagination driver (AW_DRM_POWERVR) uses
@@ -33,6 +33,28 @@ enable_extension "npu-teflon"
 # board revisions). AC101B units must leave it unset. The overlay is only
 # built for the vendor kernel, so ignore the option on edge.
 : "${A7A_AC101:=no}"
+
+
+# The A733 needs Jernej's a733 ATF and the sun60iw2 U-Boot 2026.07 series;
+# family config is sourced after the board config, so set these in a hook.
+function post_family_config__cubie_a7a_a733_boot() {
+	declare -g ATFSOURCE='https://github.com/jernejsk/arm-trusted-firmware'
+	declare -g ATFBRANCH='branch:a733'
+	declare -g ATFDIR='arm-trusted-firmware-sun60iw2-edge'
+	declare -g ATFPATCHDIR='atf-sun60iw2-edge'
+	declare -g ATF_TARGET_MAP="PLAT=sun60i_a733 DEBUG=1 bl31;;build/sun60i_a733/debug/bl31.bin"
+	declare -g ATF_COMPILE="yes"
+
+	declare -g BOOTSOURCE="https://source.denx.de/u-boot/u-boot.git"
+	declare -g BOOTBRANCH="tag:v2026.07"
+	declare -g BOOTDIR="u-boot-sun60iw2-edge"
+	declare -g BOOTPATCHDIR="v2026.07-sun60iw2-edge"
+	declare -g BOOTCONFIG="radxa_cubie_a7a_defconfig"
+	declare -g BOOTSCRIPT="boot-sun60iw2.cmd:boot.cmd"
+	declare -g BOOTENV_FILE="sun60iw2.txt"
+	declare -g UBOOT_COMPILER="aarch64-linux-gnu-"
+	declare -g UBOOT_TARGET_MAP="BINMAN_ALLOW_MISSING=1 BL31=bl31.bin;;u-boot-sunxi-with-spl.bin"
+}
 
 # BRANCH is not set yet when this file is sourced (interactive mode asks for
 # it later), so select branch options from post_family_config hooks.
