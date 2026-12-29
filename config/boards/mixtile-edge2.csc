@@ -29,8 +29,8 @@ function post_family_config__mixtile_edge2_use_mainline_uboot() {
 	declare -g BOOTDELAY=1
 	declare -g BOOTCONFIG="mixtile-edge2-rk3568_defconfig"
 	declare -g BOOTSOURCE="https://github.com/u-boot/u-boot.git"
-	declare -g BOOTBRANCH="tag:v2026.10"
-	declare -g BOOTPATCHDIR="v2026.10"
+	declare -g BOOTBRANCH="tag:v2027.01-rc5"
+	declare -g BOOTPATCHDIR="v2027.01"
 	declare -g BOOTDIR="u-boot-${BOARD}" # do not share u-boot directory
 
 	declare -g UBOOT_TARGET_MAP="BL31=${RKBIN_DIR}/${BL31_BLOB} ROCKCHIP_TPL=${RKBIN_DIR}/${DDR_BLOB};;u-boot-rockchip.bin"
