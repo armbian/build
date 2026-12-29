@@ -14,9 +14,9 @@ function post_family_tweaks_bsp__aic8800_bluetooth_service() {
 	: "${destination:?destination is not set}"
 
 	# bluetooth.service needs /sys/class/bluetooth before aic-bluetooth runs
-	# aic8800_btlpm_sdio is not needed: aic8800_bsp_sdio uploads the Bluetooth firmware, btlpm only adds an rfkill
+	# aic-bluetooth unblocks the rfkill of aic8800_btlpm_sdio, which waits for the firmware upload
 	run_host_command_logged mkdir -p "${destination}/etc/modules-load.d"
-	printf '%s\n' hidp rfcomm bnep > "${destination}/etc/modules-load.d/aic8800-bluetooth.conf"
+	printf '%s\n' hidp rfcomm bnep aic8800_btlpm_sdio > "${destination}/etc/modules-load.d/aic8800-bluetooth.conf"
 
 	run_host_command_logged install -D -m 0755 "${SRC}/packages/bsp/aic8800/aic-bluetooth" "${destination}/usr/bin/aic-bluetooth"
 	run_host_command_logged sed -i "'s|/dev/ttyS1|${AIC8800_BT_UART}|g'" "${destination}/usr/bin/aic-bluetooth"
