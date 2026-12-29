@@ -49,3 +49,9 @@ with PCS". `0043` stops the USXGMII link flapping.
 `0016` now matches Frank-W's commit in the TDMA hang check. The earlier port
 inverted the RX and TX FSM compares. On an idle MT7988 the check then fired
 every poll, and the frame engine reset every 3 seconds.
+
+## BPI-R4 fixes from the 6.18 series
+
+`0052` to `0055` come from the Armbian 6.18 series (`0017`, `0023`, `0024`,
+`0027`). Mainline does not have them. `0052` keeps `sfp_quirk_oem_2_5g()`,
+because other modules still use it.
