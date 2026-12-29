@@ -11,7 +11,7 @@ BOOTCONFIG="mt7981_glinet_gl-mt2500_defconfig"
 BOOT_FDT_FILE="mediatek/mt7981b-glinet-gl-mt2500-v2.dtb"
 SRC_EXTLINUX="yes"
 SRC_CMDLINE="console=ttyS0,115200n8 rootwait rootdelay=10 cgroup_enable cgroup_memory=1 init=/sbin/init"
-HAS_VIDEO_OUTPUT="no"
+DESKTOP_SUPPORT="no"
 
 function post_family_tweaks_bsp__gl_mt2500_v2_airoha_firmware_in_initrd() {
 	display_alert "Adding to bsp-cli" "${BOARD}: Airoha EN8811H firmware in initrd" "info"

@@ -18,8 +18,6 @@ declare -g SERIALCON="${SERIALCON:-tty1}"
 enable_extension "grub"
 enable_extension "grub-with-dtb" # important, puts the whole DTB handling in place.
 
-# declare -g BOOT_LOGO=desktop
-
 # Use the full firmware, complete linux-firmware plus Armbian's
 declare -g BOARD_FIRMWARE_INSTALL="-full"
 

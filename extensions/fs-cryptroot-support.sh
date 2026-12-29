@@ -58,57 +58,23 @@ function prepare_root_device__250_encrypt_root_device() {
 	add_cleanup_handler cleanup_cryptroot
 	display_alert "Extension: ${EXTENSION}: Root partition encryption complete." "" "ext"
 	# TODO: pass /dev/mapper to Docker
-	rootdevice=/dev/mapper/$CRYPTROOT_MAPPER # used by `mkfs` and `mount` commands
+	rootdevice=/dev/mapper/$CRYPTROOT_BUILD_MAPPER # used by `mkfs` and `mount` commands
 }
 
-# The image needs the fixed CRYPTROOT_MAPPER name: cryptsetup-initramfs finds the root in crypttab by its live name.
-# Mapper names are global to the host kernel. Wait while another build on this host uses the name.
-# The owner holds the mapping open until cleanup. A mapping unused for 2 minutes is stale: its build is gone.
+# Mapper names are global to the host kernel, also across Docker containers.
+# The build opens the root with its own name: parallel builds do not collide.
+# The image keeps CRYPTROOT_MAPPER: crypttab has the "initramfs" option, so
+# cryptsetup-initramfs takes the root entry under any live name.
 function cryptroot_open_mapper() {
-	declare -i waited=0 idle=0 timeout="${CRYPTROOT_MAPPER_TIMEOUT:-3600}"
-	declare seen="" uuid="" open=""
-	declare -i rc
-	while true; do
-		if [[ $CRYPTROOT_AUTOUNLOCK == "yes" ]]; then
-			cryptsetup luksOpen --key-file "$cryptroot_autounlock_key_file" "$rootdevice" "$CRYPTROOT_MAPPER" && break || rc=$?
-		else
-			echo -n "$CRYPTROOT_PASSPHRASE" | cryptsetup luksOpen "$rootdevice" "$CRYPTROOT_MAPPER" - && break || rc=$?
-		fi
-		# Exit code 5: the device exists or is busy. Any other failure is fatal.
-		((rc == 5)) || exit_with_error "cryptsetup luksOpen failed with code ${rc}" "$rootdevice"
-		if ((waited >= timeout)); then
-			exit_with_error "Mapper name in use after ${timeout}s" "close a stale mapping: cryptsetup luksClose $CRYPTROOT_MAPPER"
-		fi
-		((waited == 0)) && display_alert "Mapper name in use, another build runs" "waiting for /dev/mapper/$CRYPTROOT_MAPPER" "wrn"
-		# The UUID changes with each luksFormat. Count idle time for one mapping only.
-		read -r uuid open < <(dmsetup info -c --noheadings --separator ' ' -o uuid,open "$CRYPTROOT_MAPPER" 2> /dev/null) || true
-		if [[ -z $uuid || $uuid != "$seen" || $open != 0 ]]; then
-			seen="$uuid"
-			idle=0
-		elif ((idle >= 120)); then
-			display_alert "Closing stale mapping, unused for ${idle}s" "$CRYPTROOT_MAPPER $uuid" "wrn"
-			# Remove by UUID, not by name: another build can create a new mapping with the same name.
-			dmsetup remove -u "$uuid" || true # Another waiting build can remove it first.
-			idle=0
-			continue
-		else
-			idle+=15
-		fi
-		sleep 15
-		waited+=15
-	done
-	# Keep the open count above 0, also between mkfs and mount. A helper process holds the mapping:
-	# a fd in this shell leaks into each child process, and the close at cleanup then fails.
-	# The helper exits when the build ends, also when the build is killed.
-	(
-		declare fd
-		for fd in /proc/self/fd/*; do # Inherited fds such as the log pipe: the log must not wait for the helper.
-			fd="${fd##*/}"
-			((fd > 2)) && exec {fd}>&-
-		done
-		exec tail --pid=$$ -f /dev/null < "/dev/mapper/$CRYPTROOT_MAPPER" > /dev/null 2>&1
-	) &
-	cryptroot_hold_pid=$!
+	# The complete build ID: without uuidgen, IDs share the "no-uuidgen-yet-" prefix.
+	declare -g CRYPTROOT_BUILD_MAPPER="${CRYPTROOT_MAPPER}-${ARMBIAN_BUILD_UUID}"
+	if [[ $CRYPTROOT_AUTOUNLOCK == "yes" ]]; then
+		cryptsetup luksOpen --key-file "$cryptroot_autounlock_key_file" "$rootdevice" "$CRYPTROOT_BUILD_MAPPER" ||
+			exit_with_error "cryptsetup luksOpen failed" "$rootdevice"
+	else
+		echo -n "$CRYPTROOT_PASSPHRASE" | cryptsetup luksOpen "$rootdevice" "$CRYPTROOT_BUILD_MAPPER" - ||
+			exit_with_error "cryptsetup luksOpen failed" "$rootdevice"
+	fi
 }
 
 # local-bottom/cryptroot (cryptsetup 2.8) calls realpath. The busybox of
@@ -180,15 +146,20 @@ function pre_install_kernel_debs__adjust_dropbear_configuration() {
 	fi
 }
 
-# The cryptsetup-initramfs hook adds the "adiantum" module, but not the XChaCha12
-# module: the kernel loads it on request. List both; the alias fits every kernel.
-function pre_update_initramfs__cryptroot_adiantum_modules() {
-	[[ "${CRYPTROOT_CIPHER} ${CRYPTROOT_PARAMETERS}" == *adiantum* ]] || return 0
-	local mod modules="${MOUNT}/etc/initramfs-tools/modules"
-	for mod in adiantum xchacha12; do
+# The live name differs from crypttab: the cryptsetup-initramfs hook cannot read
+# the cipher of the root, and with MODULES=dep the initramfs misses its modules.
+# List them. Adiantum also needs XChaCha12: the kernel loads it on request.
+function pre_update_initramfs__cryptroot_cipher_modules() {
+	local mod modules="${MOUNT}/etc/initramfs-tools/modules" list
+	case "${CRYPTROOT_CIPHER} ${CRYPTROOT_PARAMETERS}" in
+		*adiantum*) list="dm_crypt adiantum xchacha12" ;;
+		*--cipher*) list="dm_crypt" ;; # Another cipher in CRYPTROOT_PARAMETERS: add its modules there.
+		*) [[ -z ${CRYPTROOT_CIPHER} || ${CRYPTROOT_CIPHER} == aes-xts* ]] && list="dm_crypt aes xts" || list="dm_crypt" ;;
+	esac
+	for mod in $list; do
 		grep -qx "$mod" "$modules" 2> /dev/null || echo "$mod" >> "$modules"
 	done
-	display_alert "Extension: ${EXTENSION}: Adiantum modules for the initramfs" "adiantum xchacha12" "info"
+	display_alert "Extension: ${EXTENSION}: cipher modules for the initramfs" "$list" "info"
 }
 
 function post_umount_final_image__export_private_key() {
@@ -206,24 +177,19 @@ function post_umount_final_image__750_cryptroot_cleanup() {
 }
 
 function cleanup_cryptroot() {
-	if [[ -n $cryptroot_hold_pid ]]; then
-		kill "$cryptroot_hold_pid" 2> /dev/null || true
-		wait "$cryptroot_hold_pid" 2> /dev/null || true
-		unset cryptroot_hold_pid
-	fi
-	if cryptsetup close "${CRYPTROOT_MAPPER}" 2>&1; then
-		display_alert "Cryptroot closed ${CRYPTROOT_MAPPER}" "${EXTENSION}" "info"
+	if cryptsetup close "${CRYPTROOT_BUILD_MAPPER}" 2>&1; then
+		display_alert "Cryptroot closed ${CRYPTROOT_BUILD_MAPPER}" "${EXTENSION}" "info"
 		return 0
 	fi
 	# The kernel removes the mapping when the last holder exits.
 	declare dm_node holders="" fd pid
-	dm_node="$(readlink -f "/dev/mapper/${CRYPTROOT_MAPPER}")"
+	dm_node="$(readlink -f "/dev/mapper/${CRYPTROOT_BUILD_MAPPER}")"
 	for fd in /proc/[0-9]*/fd/*; do
 		[[ "$(readlink "$fd" 2> /dev/null)" == "$dm_node" ]] || continue
 		pid="${fd#/proc/}" && pid="${pid%%/*}"
 		holders+="${pid}:$(cat "/proc/${pid}/comm" 2> /dev/null) "
 	done
-	display_alert "Cryptroot busy, trying deferred close of ${CRYPTROOT_MAPPER}" "holders: ${holders:-unknown}" "wrn"
-	cryptsetup close --deferred "${CRYPTROOT_MAPPER}" 2>&1 || return $?
-	display_alert "Cryptroot deferred removal scheduled" "${CRYPTROOT_MAPPER}" "info"
+	display_alert "Cryptroot busy, trying deferred close of ${CRYPTROOT_BUILD_MAPPER}" "holders: ${holders:-unknown}" "wrn"
+	cryptsetup close --deferred "${CRYPTROOT_BUILD_MAPPER}" 2>&1 || return $?
+	display_alert "Cryptroot deferred removal scheduled" "${CRYPTROOT_BUILD_MAPPER}" "info"
 }

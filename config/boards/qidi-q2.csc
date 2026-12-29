@@ -18,7 +18,6 @@ KERNEL_TEST_TARGET="current"
 
 DEFAULT_CONSOLE="both"
 SERIALCON="ttyS3"
-HAS_VIDEO_OUTPUT="yes"
 MODULES_BLACKLIST="analogix_dp dw_mipi_dsi dw_hdmi gpu_sched lima hantro_vpu panfrost"
 
 BOOTBRANCH_BOARD="tag:v2026.10"

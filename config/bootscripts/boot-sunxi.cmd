@@ -94,7 +94,6 @@ fi
 
 if test "${docker_optimizations}" = "on"; then setenv bootargs "${bootargs} cgroup_enable=memory"; fi
 
-load ${devtype} ${devnum} ${ramdisk_addr_r} ${prefix}uInitrd
 load ${devtype} ${devnum} ${kernel_addr_r} ${prefix}zImage
 
 if test -e ${devtype} ${devnum} "${prefix}.next"; then
@@ -139,10 +138,14 @@ if test -e ${devtype} ${devnum} "${prefix}.next"; then
 			source ${load_addr}
 		fi
 	fi
+	# Load the initrd last: a large one (above 28 MiB) reaches load_addr. Each file
+	# loaded there later (overlay, fixup script) would overwrite the end of the initrd.
+	load ${devtype} ${devnum} ${ramdisk_addr_r} ${prefix}uInitrd
 	bootz ${kernel_addr_r} ${ramdisk_addr_r} ${fdt_addr_r}
 else
 	echo "Found legacy kernel configuration"
 	load ${devtype} ${devnum} ${fdt_addr_r} ${prefix}script.bin
+	load ${devtype} ${devnum} ${ramdisk_addr_r} ${prefix}uInitrd
 	bootz ${kernel_addr_r} ${ramdisk_addr_r}
 fi
 

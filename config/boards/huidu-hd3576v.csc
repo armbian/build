@@ -8,8 +8,6 @@ BOOTCONFIG="huidu-hd3576v-rk3576_defconfig"
 # vendor 6.1 only: RK628 (HDMI-IN + LVDS/GVI bridge), NPU, MPP, Mali need the Rockchip BSP kernel
 KERNEL_TARGET="vendor"
 KERNEL_TEST_TARGET="vendor"
-FULL_DESKTOP="yes"
-BOOT_LOGO="desktop"
 BOOT_FDT_FILE="rockchip/rk3576-huidu-hd3576v.dtb"
 # overlays=panel-vbo-4k | uart7-rs485  (in /boot/armbianEnv.txt)
 OVERLAY_PREFIX_BOARD="huidu-hd3576v"
