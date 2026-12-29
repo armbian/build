@@ -70,7 +70,7 @@ fi
 
 part uuid ${devtype} ${devnum}:1 partuuid
 
-if test -z "${rootdev}"; then rootdev=PARTUUID="${partuuid}"; fi
+if test -z "${rootdev}"; then setenv rootdev "PARTUUID=${partuuid}"; fi
 
 setenv bootargs "root=${rootdev} rootwait rootfstype=${rootfstype} ${consoleargs} consoleblank=0 loglevel=${verbosity} clk_ignore_unused swiotlb=65536 usb-storage.quirks=${usbstoragequirks} ${extraargs} ${extraboardargs}"
 
