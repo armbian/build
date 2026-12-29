@@ -10,8 +10,7 @@ BOOT_FDT_FILE="rockchip/rk3568-nanopi-r5s.dtb"
 SRC_EXTLINUX="no"
 ASOUND_STATE="asound.state.station-m2" # TODO verify me
 IMAGE_PARTITION_TABLE="gpt"
-FULL_DESKTOP="yes"
-BOOT_LOGO="desktop"
+DESKTOP_SUPPORT="no"
 
 BOOTBRANCH_BOARD="tag:v2026.07"
 BOOTPATCHDIR="v2026.07"

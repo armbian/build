@@ -183,10 +183,8 @@ def armbian_parse_board_file_for_static_info(board_file, board_id, core_or_userp
 		if core_or_userpatched == "core":
 			log.warning(f"BOARD_MAINTAINER not found in '{board_file}', syntax error?, missing quotes? stray space? missing info?")
 
-	board_has_video = True
-	if "HAS_VIDEO_OUTPUT" in generic_vars:
-		if generic_vars["HAS_VIDEO_OUTPUT"] == "no":
-			board_has_video = False
+	# DESKTOP_SUPPORT="no" means no desktop images.
+	board_has_video = generic_vars.get("DESKTOP_SUPPORT") != "no"
 
 	if "BOARDFAMILY" not in generic_vars:
 		log.warning(f"BOARDFAMILY not found in '{board_file}', syntax error?, missing quotes?")
@@ -451,7 +449,13 @@ def armbian_get_all_boards_inventory():
 				info_for_board[uboard_name] = uboard
 			else:
 				log.debug(f"Userpatched Board {uboard_name} is already in core boards")
-				info_for_board[uboard_name] = {**info_for_board[uboard_name], **uboard}
+				core_board = info_for_board[uboard_name]
+				merged = {**core_board, **uboard}
+				# A userpatch without DESKTOP_SUPPORT keeps the core value: the build sources both files.
+				if "DESKTOP_SUPPORT" not in uboard["BOARD_TOP_LEVEL_VARS"]:
+					merged["BOARD_HAS_VIDEO"] = core_board["BOARD_HAS_VIDEO"]
+					merged["BOARD_TOP_LEVEL_VARS"]["BOARD_HAS_VIDEO"] = core_board["BOARD_HAS_VIDEO"]
+				info_for_board[uboard_name] = merged
 
 	# Resolve ARCH per-board. Prefer an explicit board-level ARCH
 	# declaration (picked up by the generic board-file regex into

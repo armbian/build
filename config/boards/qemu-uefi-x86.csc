@@ -19,7 +19,6 @@ declare -g INTRODUCED="2022"
 declare -g KERNEL_TARGET="current,edge,legacy"
 declare -g SERIALCON="tty1,ttyS0"
 
-declare -g BOOT_LOGO=desktop
 
 declare -g GRUB_CMDLINE_LINUX_DEFAULT="earlyprintk=ttyS0,115200,keep"
 declare -g DEFAULT_CONSOLE="both"
