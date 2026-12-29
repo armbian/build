@@ -1,0 +1,2657 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nazar Kompanets <xlie7669@gmail.com>
+Date: Wed, 14 Oct 2026 18:55:56 +0300
+Subject: power: supply: oplus_battmgr: add some new things
+
+---
+ drivers/power/supply/oplus_battmgr.c | 1633 +++++++---
+ drivers/power/supply/oplus_battmgr.h |  601 +++-
+ drivers/power/supply/qcom_battmgr.c  |    8 -
+ drivers/power/supply/qcom_battmgr.h  |    8 +
+ 4 files changed, 1739 insertions(+), 511 deletions(-)
+
+diff --git a/drivers/power/supply/oplus_battmgr.c b/drivers/power/supply/oplus_battmgr.c
+index 111111111111..222222222222 100644
+--- a/drivers/power/supply/oplus_battmgr.c
++++ b/drivers/power/supply/oplus_battmgr.c
+@@ -8,15 +8,425 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/nvmem-consumer.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/gpio.h>
+ #include <linux/of_device.h>
+ #include <linux/property.h>
+ #include <linux/math.h>
+ #include <linux/units.h>
+ #include <linux/sched/clock.h>
++#include <linux/delay.h>
+ 
+ #include "qcom_battmgr.h"
+ #include "oplus_battmgr.h"
+ 
++static const u8 usb_prop_map[USB_PROP_MAX];
++
++static int oplus_battmgr_request_property(struct qcom_battmgr *battmgr, int opcode,
++					 int property, u32 value)
++{
++	int ret;
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request_property(battmgr, opcode, property, value);
++	mutex_unlock(&battmgr->lock);
++	return ret;
++}
++
++
++static int oplus_ap_init_adsp_gague(struct qcom_battmgr *battmgr)
++{
++	int ret;
++
++	ret = oplus_battmgr_request_property(battmgr, BC_BATTERY_STATUS_SET, BATT_ADSP_GAUGE_INIT, 1);
++	if (ret)
++		chg_err("init adsp gague fail, ret=%d\n", ret);
++	else
++		chg_err("init adsp gague sucess.");
++
++	return ret;
++}
++
++static int oplus_adsp_voocphy_enable(struct qcom_battmgr *battmgr, bool enable)
++{
++	int ret;
++
++	ret = oplus_battmgr_request_property(battmgr, BC_USB_STATUS_SET, USB_VOOCPHY_ENABLE, enable);
++	if (ret)
++		chg_err("set enable adsp voocphy fail, ret=%d\n", ret);
++	else
++		chg_err("set enable adsp voocphy success, ret=%d\n", ret);
++
++	return ret;
++}
++
++static int smbchg_charging_disable(struct qcom_battmgr *battmgr)
++{
++	int ret;
++	struct battery_chg_dev *bcdev = battmgr->bcdev;
++
++	mutex_lock(&bcdev->chg_en_lock);
++	ret = oplus_battmgr_request_property(battmgr, BC_USB_STATUS_SET, BATT_CHG_EN, 0);
++	if (ret)
++		chg_err("set disable charging fail, ret=%d\n", ret);
++	else {
++		bcdev->chg_en = false;
++		chg_err("set disable charging sucess.\n");
++	}
++	mutex_unlock(&bcdev->chg_en_lock);
++
++	return ret;
++}
++
++static int smbchg_charging_enable(struct qcom_battmgr *battmgr)
++{
++	int ret;
++	struct battery_chg_dev *bcdev = battmgr->bcdev;
++
++	mutex_lock(&bcdev->chg_en_lock);
++	ret = oplus_battmgr_request_property(battmgr, BC_USB_STATUS_SET, BATT_CHG_EN, 1);
++	if (ret)
++		chg_err("set enable charging fail, ret=%d\n", ret);
++	else {
++		bcdev->chg_en = true;
++		chg_err("set enable charging sucess.");
++	}
++	mutex_unlock(&bcdev->chg_en_lock);
++
++	return ret;
++}
++
++static int smbchg_get_charge_enable(struct qcom_battmgr *battmgr)
++{
++	int ret;
++	struct battery_chg_dev *bcdev = battmgr->bcdev;
++
++	mutex_lock(&bcdev->chg_en_lock);
++	ret = bcdev->chg_en;
++	mutex_unlock(&bcdev->chg_en_lock);
++
++	return ret;
++}
++
++static int smbchg_usb_suspend_enable(struct qcom_battmgr *battmgr)
++{
++	unsigned int prop;
++	int ret;
++
++	prop = usb_prop_map[POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT];
++	ret = oplus_battmgr_request_property(battmgr, BC_USB_STATUS_SET, prop, 0);
++	if (ret)
++		chg_err("set suspend fail, ret=%d\n", ret);
++	else
++		chg_err("set chg suspend\n");
++
++	return ret;
++}
++
++static int smbchg_usb_suspend_disable(struct qcom_battmgr *battmgr)
++{
++	unsigned int prop;
++	int ret;
++
++	prop = usb_prop_map[POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT];
++	ret = oplus_battmgr_request_property(battmgr, BC_USB_STATUS_SET, prop, 0xFFFFFFFF);
++	if (ret)
++		chg_err("set unsuspend to fail, ret=%d\n", ret);
++	else
++		chg_err("set chg unsuspend\n");
++
++	return ret;
++}
++
++static bool smbchg_usb_check_suspend_charger(struct qcom_battmgr *battmgr)
++{
++	struct battery_chg_dev *bcdev = battmgr->bcdev;
++	int ret;
++
++	ret = oplus_battmgr_request_property(battmgr, BC_USB_STATUS_GET, USB_SUSPEND_PMIC, 0);
++	if (ret)
++		chg_err("read chg suspend status fail, ret=%d\n", ret);
++	else
++		chg_err("read chg suspend status[%d]\n", bcdev->usb.usb_suspend_pmic);
++
++	return bcdev->usb.usb_suspend_pmic;
++}
++
++static int oplus_otg_ap_enable(struct qcom_battmgr *battmgr, bool enable)
++{
++	int ret;
++
++	ret = oplus_battmgr_request_property(battmgr, BC_USB_STATUS_SET, USB_OTG_AP_ENABLE, enable);
++	if (ret)
++		chg_err("oplus_otg_ap_enable fail, ret=%d\n", ret);
++	else
++		chg_err("oplus_otg_ap_enable, ret=%d\n", ret);
++
++	// oplus_get_otg_online_status_with_cid_scheme();
++	// if (bcdev->cid_status != 0) {
++	// 	chg_err("Oplus_otg_ap_enable,flag bcdev->cid_status != 0\n");
++	// 	oplus_ccdetect_enable();
++	// }
++
++	return ret;
++}
++
++static void oplus_otg_init_status_func(struct work_struct *work)
++{
++	int count = 20;
++	struct battery_chg_dev *bcdev = container_of(work,
++					struct battery_chg_dev, otg_init_work.work);
++	// struct oplus_chg_chip *chip = g_oplus_chip;
++ //
++	// if (!bcdev || !chip) {
++	// 	pr_err("bcdev is null or chip is null, return\n");
++	// 	return;
++	// }
++
++	// if (bcdev->otg_boost_src == OTG_BOOST_SOURCE_EXTERNAL) {
++	// 	while (count--) {
++	// 		if (is_wls_ocm_available(chip))
++	// 			break;
++ //
++	// 		msleep(500);
++	// 	}
++	// }
++
++	printk(KERN_ERR "!!!!oplus_otg_init_status_func, count[%d]\n", count);
++	oplus_otg_ap_enable(bcdev->battmgr, true);
++}
++
++static int oplus_adsp_voocphy_reset_again(struct qcom_battmgr *battmgr)
++{
++	int ret;
++	ret = oplus_battmgr_request_property(battmgr, BC_USB_STATUS_SET, USB_VOOCPHY_RESET_AGAIN, true);
++	if (ret)
++		chg_err("set adsp voocphy reset again fail, ret=%d\n", ret);
++	else
++		chg_err("set adsp voocphy reset again success, ret=%d\n", ret);
++
++	return ret;
++}
++
++static int opchg_get_charger_type(struct battery_chg_dev *bcdev)
++{
++	int ret;
++	unsigned int prop;
++	static int charger_type = POWER_SUPPLY_TYPE_UNKNOWN;
++	struct qcom_battmgr *battmgr = bcdev->battmgr;
++	struct oplus_chg_chip *chip = bcdev->chip;
++
++	if (!chip) {
++		return POWER_SUPPLY_TYPE_UNKNOWN;
++	}
++
++	// if (!chip->charger_exist) {
++	// 	return POWER_SUPPLY_TYPE_UNKNOWN;
++	// }
++
++	if (!chip->charger_type == POWER_SUPPLY_TYPE_UNKNOWN) {
++		return POWER_SUPPLY_TYPE_UNKNOWN;
++	}
++
++	prop = usb_prop_map[POWER_SUPPLY_PROP_USB_TYPE];
++	ret = oplus_battmgr_request_property(battmgr, BC_USB_STATUS_GET, prop, 0);
++	if (ret) {
++		chg_err("read usb charger_type fail, ret=%d\n", ret);
++		goto get_type_done;
++	}
++	switch (battmgr->usb.usb_type) {
++	case POWER_SUPPLY_USB_TYPE_UNKNOWN:
++		charger_type = POWER_SUPPLY_TYPE_UNKNOWN;
++		break;
++	case POWER_SUPPLY_USB_TYPE_SDP:
++		charger_type = POWER_SUPPLY_TYPE_USB;
++		break;
++	case POWER_SUPPLY_USB_TYPE_CDP:
++		charger_type = POWER_SUPPLY_TYPE_USB_CDP;
++		break;
++	case POWER_SUPPLY_USB_TYPE_DCP:
++		charger_type = POWER_SUPPLY_TYPE_USB_DCP;
++		break;
++	case POWER_SUPPLY_USB_TYPE_PD_SDP:
++		charger_type = POWER_SUPPLY_TYPE_USB_PD_SDP;
++		break;
++	default:
++		charger_type = POWER_SUPPLY_TYPE_USB_DCP;
++		break;
++	}
++
++get_type_done:
++	if (bcdev->pd_svooc == true) {
++		charger_type = POWER_SUPPLY_TYPE_USB_DCP;
++	}
++
++	// if (chip && chip->wireless_support &&
++	// 		(oplus_wpc_get_wireless_charge_start() == true || oplus_chg_is_wls_present()))
++	// 	charger_type = POWER_SUPPLY_TYPE_WIRELESS;
++	return charger_type;
++}
++
++static int oplus_chg_get_charger_subtype(struct battery_chg_dev *bcdev)
++{
++	int ret;
++	unsigned int prop;
++	static int charg_subtype = CHARGER_SUBTYPE_DEFAULT;
++	struct qcom_battmgr *battmgr = bcdev->battmgr;
++	struct oplus_chg_chip *chip = bcdev->chip;
++
++	if (!chip) {
++		return CHARGER_SUBTYPE_DEFAULT;
++	}
++
++	// if (!chip->charger_exist)
++	// 	return CHARGER_SUBTYPE_DEFAULT;
++
++	if (!chip->charger_type == POWER_SUPPLY_TYPE_UNKNOWN)
++		return CHARGER_SUBTYPE_DEFAULT;
++
++	// charg_subtype = oplus_ufcs_get_fastchg_type();
++	// if (charg_subtype != CHARGER_SUBTYPE_DEFAULT)
++	// 	return CHARGER_SUBTYPE_UFCS;
++
++
++	prop = usb_prop_map[POWER_SUPPLY_PROP_USB_TYPE];
++	ret = oplus_battmgr_request_property(battmgr, BC_USB_STATUS_GET, prop, 0);
++	if (ret) {
++		chg_err("read charger type fail, ret=%d\n", ret);
++		if (!chip->charger_type == POWER_SUPPLY_TYPE_UNKNOWN)
++			charg_subtype = CHARGER_SUBTYPE_DEFAULT;
++		return charg_subtype;
++	}
++	switch (battmgr->usb.usb_type) {
++		case POWER_SUPPLY_USB_TYPE_PD:
++		case POWER_SUPPLY_USB_TYPE_PD_DRP:
++			charg_subtype = CHARGER_SUBTYPE_PD;
++			break;
++		case POWER_SUPPLY_USB_TYPE_PD_PPS:
++			charg_subtype = CHARGER_SUBTYPE_PD;
++			// if (oplus_pps_get_chg_status() != PPS_NOT_SUPPORT
++			// 		&& oplus_get_pps_type() == true
++			// 		&& (chip->pd_svooc || oplus_pps_check_third_pps_support()))
++			// 	charg_subtype = CHARGER_SUBTYPE_PPS;
++			break;
++		default:
++			charg_subtype = CHARGER_SUBTYPE_DEFAULT;
++			break;
++	}
++
++	if (charg_subtype == CHARGER_SUBTYPE_DEFAULT) {
++		ret = oplus_battmgr_request_property(battmgr, BC_USB_STATUS_GET, USB_ADAP_SUBTYPE, 0);
++		if (ret) {
++			chg_err("read charger subtype fail, ret=%d\n", ret);
++			// if (!chip->charger_exist)
++			if (!chip->charger_type == POWER_SUPPLY_TYPE_UNKNOWN)
++				charg_subtype = CHARGER_SUBTYPE_DEFAULT;
++			return charg_subtype;
++		}
++		switch (bcdev->usb.usb_subtype) {
++			case CHARGER_SUBTYPE_FASTCHG_VOOC:
++				charg_subtype = CHARGER_SUBTYPE_FASTCHG_VOOC;
++				break;
++			case CHARGER_SUBTYPE_FASTCHG_SVOOC:
++				charg_subtype = CHARGER_SUBTYPE_FASTCHG_SVOOC;
++				break;
++			case CHARGER_SUBTYPE_QC:
++				charg_subtype = CHARGER_SUBTYPE_QC;
++				break;
++			default:
++				charg_subtype = CHARGER_SUBTYPE_DEFAULT;
++				break;
++		}
++	}
++
++	return charg_subtype;
++}
++
++static int oplus_sm8150_get_pd_type(struct battery_chg_dev *bcdev)
++{
++	int ret;
++	unsigned int prop;
++	static int is_pd_type = 0;
++	struct qcom_battmgr *battmgr = bcdev->battmgr;
++
++	prop = usb_prop_map[POWER_SUPPLY_PROP_USB_TYPE];
++	ret = oplus_battmgr_request_property(battmgr, BC_USB_STATUS_GET, prop, 0);
++	if (ret) {
++		chg_err("read usb pd_type fail, ret=%d\n", ret);
++		// if (!chip->charger_exist)
++		if (!bcdev->chip->charger_type == POWER_SUPPLY_TYPE_UNKNOWN)
++			is_pd_type = 0;
++		return is_pd_type;
++	}
++	chg_err("oplus_sm8150_get_pd_type, pst->prop[prop_id]=%d\n", battmgr->usb.usb_type);
++	switch (battmgr->usb.usb_type) {
++		case POWER_SUPPLY_USB_TYPE_PD:
++		case POWER_SUPPLY_USB_TYPE_PD_DRP:
++			is_pd_type = PD_ACTIVE;
++			break;
++		case POWER_SUPPLY_USB_TYPE_PD_PPS:
++			// if (oplus_pps_get_chg_status() != PPS_NOT_SUPPORT
++			// 		&& oplus_get_pps_type() == true) {
++			// 	is_pd_type = PD_PPS_ACTIVE;
++			// } else {
++				is_pd_type = PD_ACTIVE;
++			// }
++			break;
++		default:
++			is_pd_type = 0;
++			break;
++	}
++
++	return is_pd_type;
++}
++
++static void oplus_chg_status_send_adsp_work(struct work_struct *work)
++{
++	int ret;
++	struct battery_chg_dev *bcdev = container_of(work,
++						     struct battery_chg_dev, chg_status_send_work.work);
++	bool chg_enable = false, chg_suspend = true, chg_status = false;
++	struct qcom_battmgr *battmgr = bcdev->battmgr;
++
++	chg_enable = smbchg_get_charge_enable(battmgr);
++	chg_suspend = smbchg_usb_check_suspend_charger(battmgr);
++	if (!bcdev->chip->adsp_notify_ap_suspend && chg_enable && !chg_suspend)
++		chg_status = true;
++
++	ret = oplus_battmgr_request_property(battmgr, BC_BATTERY_STATUS_SET, BATT_SEND_CHG_STATUS, chg_status);
++	if (ret)
++		chg_err("send chg status fail, ret=%d\n", ret);
++	else
++		chg_err("send chg status success, chg_status=%d\n", chg_status);
++}
++
++static bool oplus_chg_is_usb_present(struct battery_chg_dev *bcdev)
++{
++	bool vbus_rising = false;
++	struct oplus_chg_chip *chip = bcdev->chip;
++
++	if (!chip) {
++		return false;
++	}
++
++	vbus_rising = bcdev->usb_in_status;
++
++	// if (vbus_rising == false && (oplus_wpc_get_wireless_charge_start() || oplus_chg_is_wls_present())) {
++	// 	chg_err("USBIN_PLUGIN_RT_STS_BIT low but wpc has started\n");
++	// 	vbus_rising = true;
++	// }
++
++	// if ((oplus_chg_get_voocphy_support() != ADSP_VOOCPHY) &&
++	//     vbus_rising == false && oplus_vooc_get_fastchg_started() == true) {
++	// 	chg_err("USBIN_PLUGIN_RT_STS_BIT low but fastchg started true and chg vol > 2V\n");
++	// 	vbus_rising = true;
++	// }
++
++	// if (chip->support_check_usbin_status)
++	// 	schedule_delayed_work(&bcdev->check_abnormal_usbin_status_work, 0);
++
++	return vbus_rising;
++}
+ 
+ static bool oplus_chg_wls_is_present(struct battery_chg_dev *bcdev)
+ {
+@@ -24,12 +434,10 @@ static bool oplus_chg_wls_is_present(struct battery_chg_dev *bcdev)
+ 	int ret;
+ 	int usb_sns_status = 0;
+ 
+-	mutex_lock(&battmgr->lock);
+ 	if (bcdev->soccp_support)
+-		ret = qcom_battmgr_request_property(battmgr, OPLUS_OPCODE_GET_REQ, OPLUS_USB_SNS_STATUS, 0);
++		ret = oplus_battmgr_request_property(battmgr, OPLUS_OPCODE_GET_REQ, OPLUS_USB_SNS_STATUS, 0);
+ 	else
+-		ret = qcom_battmgr_request_property(battmgr, BC_USB_STATUS_GET, USB_SNS_STATUS, 0);
+-	mutex_unlock(&battmgr->lock);
++		ret = oplus_battmgr_request_property(battmgr, BC_USB_STATUS_GET, USB_SNS_STATUS, 0);
+ 
+ 	// if (bcdev->soccp_support)
+ 	// 	usb_sns_status = bcdev->oplus_psy.prop[OPLUS_USB_SNS_STATUS];
+@@ -42,228 +450,459 @@ static bool oplus_chg_wls_is_present(struct battery_chg_dev *bcdev)
+ 		return false;
+ }
+ 
+-// static void oplus_plugin_irq_work(struct work_struct *work)
+-// {
+-// 	struct battery_chg_dev *bcdev = container_of(work, struct battery_chg_dev, plugin_irq_work.work);
+-// 	struct qcom_battmgr *battmgr = bcdev->battmgr;
+-//
+-// 	// struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_USB];
+-// 	static bool usb_pre_plugin_status;
+-// 	static bool usb_plugin_status;
+-// 	int ret;
+-// 	int prop_id = 0;
+-// 	int type = 0;
+-// 	int sub_type = 0;
+-// 	static int pre_type = 0;
+-// 	static int pre_sub_type = 0;
+-// 	int usb_in = 0;
+-//
+-// 	mutex_lock(&battmgr->lock);
+-// 	if (bcdev->soccp_support)
+-// 		ret = qcom_battmgr_request_property(battmgr, OPLUS_OPCODE_GET_REQ, OPLUS_USB_IN_STATUS, 0);
+-// 	else
+-// 		ret = qcom_battmgr_request_property(battmgr, BC_USB_STATUS_GET, USB_IN_STATUS, 0);
+-// 	mutex_unlock(&battmgr->lock);
+-// 	if (ret) {
+-// 		bcdev->usb_in_status = 0;
+-// 		chg_err("read usb_in_status fail, ret=%d\n", ret);
+-// 		return;
+-// 	}
+-// 	if (bcdev->soccp_support)
+-// 		usb_in = bcdev->oplus_psy.prop[OPLUS_USB_IN_STATUS];
+-// 	else
+-// 		usb_in = bcdev->usb.usb_in_status;
+-//
+-// 	if (usb_in > 0 && oplus_chg_wls_is_present(bcdev)) {
+-// 		chg_info("USBIN irq but wls present\n");
+-// 		return;
+-// 	}
+-// 	if (usb_in > 0) {
+-// 		bcdev->rerun_max = 3;
+-// 		bcdev->usb_in_status = 1;
+-// 	} else {
+-// 		bcdev->usb_in_status = 0;
+-// 		bcdev->abnormal_usbin_count = 0;
+-// 		cancel_delayed_work(&bcdev->check_abnormal_usbin_status_work);
+-// 	}
+-// 	usb_plugin_status = usb_in & 0xff;
+-// 	chg_info("prop[%d], usb_online[%d]\n", usb_in,
+-// 		 bcdev->usb_in_status);
+-//
+-//
+-// 	oplus_adsp_voocphy_set_fastchg_start(false);
+-// 	chg_err("!!!prop[%d], usb_online[%d]\n", pst->prop[USB_IN_STATUS], bcdev->usb_in_status);
+-// 	oplus_quirks_notify_plugin(bcdev->usb_in_status);
+-// 	oplus_chg_track_check_wired_charging_break(usb_plugin_status);
+-// 	if (oplus_voocphy_get_bidirect_cp_support()) {
+-// 		chg_err("is_abnormal_adapter[%d]\n", chip->is_abnormal_adapter);
+-// 		oplus_chg_check_break(usb_plugin_status);
+-// 		if (!bcdev->usb_in_status) {
+-// 			if (oplus_vooc_get_fastchg_started() == true) {
+-// 				chg_err("!!!Air charging happen,need check charger out\n");
+-// 				schedule_delayed_work(&bcdev->check_charger_out_work,
+-// 							round_jiffies_relative(msecs_to_jiffies(1500)));
+-// 			} else {
+-// 				schedule_delayed_work(&bcdev->check_charger_out_work,
+-// 							round_jiffies_relative(msecs_to_jiffies(3000)));
+-// 			}
+-// 		}
+-// 	}
+-// 	bcdev->real_chg_type = POWER_SUPPLY_TYPE_UNKNOWN;
+-//
+-// 	if (bcdev && bcdev->ctrl_lcm_frequency.work.func) {
+-// 		mod_delayed_work(system_highpri_wq, &bcdev->ctrl_lcm_frequency, 50);
+-// 	}
+-//
+-// 	prop_id = get_property_id(pst, POWER_SUPPLY_PROP_USB_TYPE);
+-// 	if (bcdev->soccp_support)
+-// 		rc = read_property_id(bcdev, &bcdev->oplus_psy, OPLUS_USB_TYPE);
+-// 	else
+-// 		rc = read_property_id(bcdev, pst, prop_id);
+-// 	if (rc < 0) {
+-// 		chg_err("read usb charger_type fail, rc=%d\n", rc);
+-// 	} else {
+-// 		if (bcdev->soccp_support)
+-// 			type = bcdev->oplus_psy.prop[OPLUS_USB_TYPE];
+-// 		else
+-// 			type = pst->prop[prop_id];
+-// 	}
+-//
+-// 	if (bcdev->soccp_support)
+-// 		rc = read_property_id(bcdev, &bcdev->oplus_psy, OPLUS_USB_SUBTYPE);
+-// 	else
+-// 		rc = read_property_id(bcdev, pst, USB_ADAP_SUBTYPE);
+-// 	if (rc < 0) {
+-// 		chg_err("read charger subtype fail, rc=%d\n", rc);
+-// 	} else {
+-// 		if (bcdev->soccp_support)
+-// 			sub_type = bcdev->oplus_psy.prop[OPLUS_USB_SUBTYPE];
+-// 		else
+-// 			sub_type = pst->prop[USB_ADAP_SUBTYPE];
+-// 	}
+-// 	if (usb_plugin_status && usb_plugin_status == usb_pre_plugin_status &&
+-// 	    type == pre_type && sub_type == pre_sub_type) {
+-// 		chg_info("usb_plugin_status:%d, type:%d, sub_type:%d, no change, return\n",
+-// 			 usb_plugin_status, type, sub_type);
+-// 		return;
+-// 	}
+-//
+-// 	pre_type = type;
+-// 	pre_sub_type = sub_type;
+-//
+-// 	if (bcdev->usb_ocm) {
+-// 		if (bcdev->usb_in_status == 1) {
+-// 			if (g_oplus_chip && g_oplus_chip->charger_type == POWER_SUPPLY_TYPE_WIRELESS)
+-// 				g_oplus_chip->charger_type = POWER_SUPPLY_TYPE_UNKNOWN;
+-// 			oplus_chg_global_event(bcdev->usb_ocm, OPLUS_CHG_EVENT_ONLINE);
+-// 		} else {
+-// 			if ((oplus_get_wired_chg_present() == false)
+-// 			    && (g_oplus_chip->charger_volt < CHARGER_PRESENT_VOLT_MV)) {
+-// 				bcdev->pd_svooc = false; /* remove svooc flag */
+-// 			}
+-// 			oplus_chg_global_event(bcdev->usb_ocm, OPLUS_CHG_EVENT_OFFLINE);
+-// 		}
+-// 	}
+-//
+-// 	chg_info("usb_pre_plugin_status[%d], usb_plugin_status[%d]\n",
+-// 		 usb_pre_plugin_status, usb_plugin_status);
+-// 	if (usb_pre_plugin_status != usb_plugin_status || !usb_plugin_status) {
+-// 		oplus_chg_suspend_charger(false, PD_PDO_ICL_VOTER);
+-// 		oplus_chg_ic_virq_trigger(bcdev->buck_ic, OPLUS_IC_VIRQ_PLUGIN);
+-// 		if (bcdev->qcom_gauge_cali_track_support &&
+-// 		    usb_pre_plugin_status != usb_plugin_status)
+-// 			schedule_work(&bcdev->gauge_cali_track_by_plug_work);
+-// 	}
+-// 	if (usb_pre_plugin_status != usb_plugin_status && !usb_pre_plugin_status)
+-// 		bcdev->read_by_reg = 0;
+-//
+-// 	if (bcdev->usb_in_status == 0 && usb_pre_plugin_status != 0) {
+-// 		bcdev->pd_svooc = false;
+-// 		bcdev->ufcs_power_ready = false;
+-// 		bcdev->ufcs_handshake_ok = false;
+-// 		bcdev->ufcs_pdo_ready = false;
+-// 		bcdev->ufcs_verify_auth_ready = false;
+-// 		bcdev->adapter_verify_auth = false;
+-// 		bcdev->ufcs_power_info_ready = false;
+-// 		bcdev->ufcs_vdm_emark_ready = false;
+-// 		bcdev->bc12_completed = false;
+-// 		bcdev->ufcs_exiting = false;
+-// 		bcdev->pd_chg_volt = OPLUS_PD_5V;
+-// 		bcdev->hvdcp_detach_time = cpu_clock(smp_processor_id()) / CPU_CLOCK_TIME_MS;
+-// 		chg_err("the hvdcp_detach_time:%llu, detect time %llu \n",
+-// 			bcdev->hvdcp_detach_time, bcdev->hvdcp_detect_time);
+-// 		if (bcdev->hvdcp_detach_time - bcdev->hvdcp_detect_time <= OPLUS_HVDCP_DETECT_TO_DETACH_TIME) {
+-// 			bcdev->hvdcp_disable = true;
+-// 			schedule_delayed_work(&bcdev->hvdcp_disable_work, OPLUS_HVDCP_DISABLE_INTERVAL);
+-// 		} else {
+-// 			bcdev->hvdcp_detect_ok = false;
+-// 			bcdev->hvdcp_detect_time = 0;
+-// 			bcdev->hvdcp_disable = false;
+-// 		}
+-// 		bcdev->voocphy_err_check = false;
+-// 		if (bcdev->soccp_support && bcdev->qos_status) {
+-// 			cancel_delayed_work(&bcdev->request_qos_work);
+-// 			schedule_delayed_work(&bcdev->release_qos_work, 0);
+-// 		}
+-// 		cancel_delayed_work_sync(&bcdev->voocphy_err_work);
+-// 	}
+-//
+-// 	/* Note: triger chg type change to update the real charger type. */
+-// 	if ((bcdev->usb_in_status == 1) && (usb_pre_plugin_status != usb_plugin_status))
+-// 		schedule_delayed_work(&bcdev->pd_only_check_work, OPLUS_PD_ONLY_CHECK_INTERVAL);
+-// 	else
+-// 		oplus_chg_ic_virq_trigger(bcdev->buck_ic, OPLUS_IC_VIRQ_CHG_TYPE_CHANGE);
+-//
+-// 	usb_pre_plugin_status = usb_plugin_status;
+-// }
+-
+-// static void oplus_chg_update_work(struct work_struct *work)
+-// {
+-// 	struct delayed_work *dwork = to_delayed_work(work);
+-// 	struct oplus_chg_chip *chip = container_of(dwork, struct oplus_chg_chip, update_work);
+-//
+-// 	oplus_charger_detect_check(chip);
+-// 	oplus_chg_get_battery_data(chip);
+-// 	oplus_check_battery_vol_diff(chip);
+-// 	if (chip->charger_exist) {
+-// 		oplus_chg_aicl_check(chip);
+-// 		oplus_chg_protection_check(chip);
+-// 		oplus_chg_check_tbatt_normal_status(chip);
+-// 		oplus_chg_check_status_full(chip);
+-// 		oplus_chg_battery_notify_check(chip);
+-// 		oplus_comm_check_fgreset(chip);
+-// 		oplus_chg_pd_config(chip);
+-// 	} else {
+-// 		oplus_gauge_bqfs_data_check();
+-// 		aicl_delay_count = 0;
+-// 	}
+-// 	oplus_chg_dual_charger_config(chip);
+-// 	oplus_chg_qc_config(chip);
+-// 	oplus_chg_pdqc_to_normal(chip);
+-// 	oplus_chg_ibatt_check_and_set(chip);
+-// 	if (chip->shortc_thread)
+-// 		wake_up_process(chip->shortc_thread);
+-// 	oplus_chg_battery_update_status(chip);
+-// 	oplus_chg_kpoc_power_off_check(chip);
+-// 	oplus_chg_cool_down_match_err_check(chip);
+-// 	oplus_chg_gauge_update_check(chip, false);
+-// 	oplus_chg_other_thing(chip);
+-// 	/* run again after interval */
+-// 	if (timer_pending(&chip->update_work.timer) && !delayed_work_pending(&chip->update_work)) {
+-// 		mod_delayed_work(system_wq, &chip->update_work,
+-// 				 OPLUS_CHG_UPDATE_INTERVAL(oplus_chg_update_slow(chip)));
+-// 	} else {
+-// 		schedule_delayed_work(&chip->update_work, OPLUS_CHG_UPDATE_INTERVAL(oplus_chg_update_slow(chip)));
+-// 	}
+-// }
+-
+-static bool oplus_chg_wake_update_work(struct battery_chg_dev *bcdev)
++
++
++void oplus_chg_variables_reset(struct oplus_chg_chip *chip, bool in)
+ {
++	int i;
++	// oplus_ufcs_variables_reset(in);
++	if (in) {
++		schedule_delayed_work(&chip->check_pd_svooc_work, msecs_to_jiffies(PD_SVOOC_CHECK_TIME));
++		chip->charger_exist = true;
++		chip->chging_on = true;
++		chip->slave_charger_enable = false;
++		chip->read_by_reg = 0;
++
++		if (chip->hmac == false && chip->external_gauge) {
++			chip->hmac = oplus_gauge_get_batt_hmac();
++			if (oplus_switching_support_parallel_chg() &&
++			    chip->balancing_bat_status == PARALLEL_BAT_BALANCE_ERROR_STATUS8)
++				chip->hmac = false;
++		}
++
++		if (!oplus_chg_show_vooc_logo_ornot() && chip->pre_charger_exist == false) {
++			chip->quick_mode_time = current_kernel_time();
++			chip->start_time = chip->quick_mode_time.tv_sec;
++			chip->quick_mode_gain_time_ms = 0;
++			chip->quick_mode_start_time = 0;
++			chip->quick_mode_stop_time = 0;
++			chip->quick_mode_start_cap = -1;
++			chip->quick_mode_stop_cap = -1;
++			chip->quick_mode_stop_temp = -1;
++			chip->quick_mode_stop_soc = -1;
++		}
++		if (chip->balancing_bat_status != PARALLEL_BAT_BALANCE_ERROR_STATUS8 &&
++		    chip->balancing_bat_status != PARALLEL_BAT_BALANCE_ERROR_STATUS9) {
++			chip->balancing_bat_stop_chg = 0;
++			chip->balancing_bat_status = -1;
++			chip->balancing_bat_stop_fastchg = 0;
++		}
++		oplus_first_enable_adsp_voocphy();
++		oplus_comm_fginfo_reset(chip);
++	} else {
++		chip->check_pd_svooc_complete = false;
++		cancel_delayed_work(&chip->check_pd_svooc_work);
++		// if (oplus_chg_get_voocphy_support() == ADSP_VOOCPHY)
++			oplus_adsp_voocphy_clear_status();
++
++		if (!oplus_chg_show_vooc_logo_ornot()) {
++			if (chip->decimal_control) {
++				cancel_delayed_work_sync(&g_charger_chip->ui_soc_decimal_work);
++				chip->last_decimal_ui_soc = (chip->ui_soc_integer + chip->ui_soc_decimal);
++				oplus_chg_ui_soc_decimal_deinit();
++				pr_err("[oplus_chg_variables_reset]cancel last_decimal_ui_soc:%d",
++				       chip->last_decimal_ui_soc);
++			}
++			chip->calculate_decimal_time = 0;
++			chip->bms_heat_temp_compensation = 0;
++			mutex_lock(&chip->slow_chg_mutex);
++			chip->slow_chg_pct = 0;
++			chip->slow_chg_watt = 0;
++			chip->slow_chg_enable = false;
++			chip->slow_chg_batt_limit = 0;
++			mutex_unlock(&chip->slow_chg_mutex);
++		}
++		if ((chip->mmi_fastchg == 1) && (chip->chg_cycle_status & CHG_CYCLE_VOTER__USER)) {
++			chip->chg_cycle_status &= ~(int)CHG_CYCLE_VOTER__USER;
++			if (!chip->chg_cycle_status) {
++				chip->stop_chg = 1;
++				// if (oplus_chg_get_voocphy_support() == ADSP_VOOCPHY)
++					oplus_adsp_voocphy_turn_on();
++			}
++		}
++		chip->unwakelock_chg = 0;
++		chip->allow_swtich_to_fastchg = 1;
++		chip->charger_exist = false;
++		chip->chging_on = false;
++		chip->charger_type = POWER_SUPPLY_TYPE_UNKNOWN;
++		chip->charger_subtype = CHARGER_SUBTYPE_DEFAULT;
++		chip->real_charger_type = POWER_SUPPLY_TYPE_UNKNOWN;
++		chip->usbtemp_batt_current = 0;
++		chip->usbtemp_pre_batt_current = 0;
++		chip->usbtemp_change_across_unplug = true;
++		vbatt_higherthan_4180mv = false;
++		mcu_update = false;
++		suspend_charger = false;
++		chip->pd_svooc = false;
++		chip->notify_flag = 0;
++		chip->fg_soft_reset_done = true;
++		if (oplus_chg_get_voocphy_support() == AP_SINGLE_CP_VOOCPHY ||
++		    oplus_chg_get_voocphy_support() == AP_DUAL_CP_VOOCPHY) {
++			oplus_voocphy_clear_variables();
++		}
++	}
++	// if (chip->plc_support && chip->mmi_fastchg) {
++	// 	if (chip->charger_exist) {
++	// 		chip->curr_plc_status = PLC_STATUS_DISABLE;
++	// 		chip->plc_status = PLC_STATUS_DISABLE;
++	// 	} else {
++	// 		chip->curr_plc_status = PLC_STATUS_NOT_ALLOW;
++	// 		chip->plc_status = PLC_STATUS_NOT_ALLOW;
++	// 	}
++	// }
++	chip->pre_charger_exist = chip->charger_exist;
++	chip->qc_abnormal_check_count = 0;
++	chip->limits.vbatt_pdqc_to_9v_thr = oplus_get_vbatt_pdqc_to_9v_thr();
++	chip->sw_full_count = 0;
++	chip->sw_full = false;
++	chip->full_data.vbat_counts_hw = 0;
++	chip->full_data.sub_vbat_counts_hw = 0;
++	chip->full_data.hw_full = false;
++	chip->full_data.sub_hw_full = false;
++	chip->full_data.clear_full_check_count = 0;
++	chip->hw_full_by_sw = false;
++	chip->sw_sub_batt_full_count = 0;
++	chip->sw_sub_batt_full = false;
++	chip->hw_sub_batt_full_by_sw = false;
++	chip->vchg_status = CHARGER_STATUS__GOOD;
++	chip->batt_full = false;
++	chip->real_batt_full = false;
++	chip->tbatt_when_full = 200;
++	chip->recharge_after_ffc = false;
++	chip->tbatt_status = BATTERY_STATUS__NORMAL;
++	chip->tbatt_pre_shake = TBATT_PRE_SHAKE_INVALID;
++	chip->tbatt_normal_status = BATTERY_STATUS__NORMAL_PHASE1;
++	chip->tbatt_normal_pre_shake = TBATT_PRE_SHAKE_INVALID;
++	chip->tbatt_cold_status = BATTERY_STATUS__COLD_PHASE1;
++	chip->tbatt_cold_pre_shake = TBATT_PRE_SHAKE_INVALID;
++	chip->low_temp_check_jiffies = jiffies;
++	chip->vbatt_over = 0;
++	chip->total_time = 0;
++	chip->chging_over_time = 0;
++	chip->in_rechging = 0;
++	chip->adsp_notify_ap_suspend = 0;
++	chip->stop_voter = 0x00;
++	chip->charging_state = CHARGING_STATUS_CCCV;
++	chip->pre_chg_up_limit_mmi_val = 0;
++	chip->usb_aicl_enable_flag = false;
++	if (chip->mmi_fastchg == 0) {
++		chip->mmi_chg = 0;
++		// if (oplus_chg_get_voocphy_support() == ADSP_VOOCPHY)
++			oplus_adsp_voocphy_turn_off();
++	} else {
++		if (!in)
++			chip->mmi_chg = 1;
++	}
++	chip->unwakelock_chg = 0;
++	chip->notify_code = 0;
++	chip->check_time_sec = 0;
++	chip->fastchg_check_first_time = true;
++	if (!((chip->charger_type == POWER_SUPPLY_TYPE_USB_DCP) || (oplus_vooc_get_fastchg_started() == true) ||
++	      (oplus_vooc_get_fastchg_to_warm() == true) || (oplus_vooc_get_fastchg_dummy_started() == true) ||
++	      (oplus_vooc_get_adapter_update_status() == ADAPTER_FW_NEED_UPDATE) ||
++	      (oplus_vooc_get_btb_temp_over() == true) || oplus_quirks_keep_connect_status())) {
++		chip->cool_down = 0;
++		chip->cool_down_done = false;
++	}
++	chip->cool_down_force_5v = false;
++	chip->limits.cold_bat_decidegc = chip->anti_shake_bound.cold_bound;
++	chip->limits.freeze_bat_decidegc = chip->anti_shake_bound.freeze_bound;
++	chip->limits.little_cold_bat_decidegc = chip->anti_shake_bound.little_cold_bound;
++	chip->limits.cool_bat_decidegc = chip->anti_shake_bound.cool_bound;
++	chip->limits.little_cool_bat_decidegc = chip->anti_shake_bound.little_cool_bound;
++	chip->limits.normal_bat_decidegc = chip->anti_shake_bound.normal_bound;
++	chip->limits.warm_bat_decidegc = chip->anti_shake_bound.warm_bound;
++	chip->limits.hot_bat_decidegc = chip->anti_shake_bound.hot_bound;
++
++	chip->limits.normal_phase1_bat_decidegc = chip->tbatt_normal_anti_shake_bound.phase1_bound;
++	chip->limits.normal_phase2_bat_decidegc = chip->tbatt_normal_anti_shake_bound.phase2_bound;
++	chip->limits.normal_phase3_bat_decidegc = chip->tbatt_normal_anti_shake_bound.phase3_bound;
++	chip->limits.normal_phase4_bat_decidegc = chip->tbatt_normal_anti_shake_bound.phase4_bound;
++	chip->limits.normal_phase5_bat_decidegc = chip->tbatt_normal_anti_shake_bound.phase5_bound;
++	chip->limits.normal_phase6_bat_decidegc = chip->tbatt_normal_anti_shake_bound.phase6_bound;
++
++	chip->limits.vfloat_over_counts = 0;
++	chip->limits.led_warm_bat_decidegc_antishake = chip->limits.led_warm_bat_decidegc;
++	chip->limits.led_high_bat_decidegc_antishake = chip->limits.led_high_bat_decidegc;
++	chip->led_temp_change = false;
++	chip->limits.vooc_warm_bat_decidegc_antishake = chip->limits.vooc_warm_bat_decidegc;
++	chip->limits.vooc_normal_bat_decidegc_antishake = chip->limits.vooc_normal_bat_decidegc;
++	chip->vooc_temp_change = false;
++	if (chip->temperature > chip->limits.led_high_bat_decidegc) {
++		chip->led_temp_status = LED_TEMP_STATUS__HIGH;
++	} else if (chip->temperature > chip->limits.led_warm_bat_decidegc) {
++		chip->led_temp_status = LED_TEMP_STATUS__WARM;
++	} else {
++		chip->led_temp_status = LED_TEMP_STATUS__NORMAL;
++	}
++	chip->dod0_counts = 0;
++	chip->fastchg_to_ffc = false;
++	chip->fastchg_ffc_status = 0;
++	chip->chg_ctrl_by_lcd = chip->chg_ctrl_by_lcd_default;
++	chip->chg_ctrl_by_vooc = chip->chg_ctrl_by_vooc_default;
++	chip->ffc_temp_status = FFC_TEMP_STATUS__NORMAL;
++	chip->vooc_temp_status = VOOC_TEMP_STATUS__NORMAL;
++	chip->limits.iterm_ma = chip->limits.default_iterm_ma;
++	chip->limits.sub_iterm_ma = chip->limits.default_sub_iterm_ma;
++	chip->limits.temp_normal_fastchg_current_ma = chip->limits.default_temp_normal_fastchg_current_ma;
++	chip->limits.normal_vfloat_sw_limit = chip->limits.default_normal_vfloat_sw_limit;
++	chip->limits.temp_normal_vfloat_mv = chip->limits.default_temp_normal_vfloat_mv;
++	chip->limits.normal_vfloat_over_sw_limit = chip->limits.default_normal_vfloat_over_sw_limit;
++	chip->limits.temp_little_cool_fastchg_current_ma = chip->limits.default_temp_little_cool_fastchg_current_ma;
++	chip->limits.little_cool_vfloat_sw_limit = chip->limits.default_little_cool_vfloat_sw_limit;
++	chip->limits.temp_little_cool_vfloat_mv = chip->limits.default_temp_little_cool_vfloat_mv;
++	chip->limits.little_cool_vfloat_over_sw_limit = chip->limits.default_little_cool_vfloat_over_sw_limit;
++	chip->limits.temp_little_cool_fastchg_current_ma_high =
++		chip->limits.default_temp_little_cool_fastchg_current_ma_high;
++	chip->limits.temp_little_cool_fastchg_current_ma_low =
++		chip->limits.default_temp_little_cool_fastchg_current_ma_low;
++	chip->limits.temp_little_cold_fastchg_current_ma_high =
++		chip->limits.default_temp_little_cold_fastchg_current_ma_high;
++	chip->limits.temp_little_cold_fastchg_current_ma_low =
++		chip->limits.default_temp_little_cold_fastchg_current_ma_low;
++	chip->limits.temp_cold_fastchg_current_ma_high = chip->limits.default_temp_cold_fastchg_current_ma_high;
++	chip->limits.temp_cold_fastchg_current_ma_low = chip->limits.default_temp_cold_fastchg_current_ma_low;
++	chip->limits.temp_cool_fastchg_current_ma_high = chip->limits.default_temp_cool_fastchg_current_ma_high;
++	chip->limits.temp_cool_fastchg_current_ma_low = chip->limits.default_temp_cool_fastchg_current_ma_low;
++	chip->limits.temp_warm_fastchg_current_ma = chip->limits.default_temp_warm_fastchg_current_ma;
++	chip->limits.input_current_charger_ma = chip->limits.default_input_current_charger_ma;
++	chip->limits.input_current_vooc_ma_high = chip->limits.default_input_current_vooc_ma_high;
++	chip->limits.input_current_vooc_ma_warm = chip->limits.default_input_current_vooc_ma_warm;
++	chip->limits.input_current_vooc_ma_normal = chip->limits.default_input_current_vooc_ma_normal;
++	chip->limits.pd_input_current_charger_ma = chip->limits.default_pd_input_current_charger_ma;
++	chip->limits.qc_input_current_charger_ma = chip->limits.default_qc_input_current_charger_ma;
++	oplus_chg_aging_ffc_variable_reset(chip);
++	reset_mcu_delay = 0;
++	efttest_count = 1;
++	high_vol_light = 0;
++	chip->pmic_spmi.aicl_suspend = false;
++	oplus_chg_battery_authenticate_check(chip);
++	chip->chargerid_volt = 0;
++	chip->chargerid_volt_got = false;
++	chip->short_c_batt.in_idle = true; /* defualt in idle for userspace */
++	chip->short_c_batt.cv_satus = false; /* defualt not in cv chg */
++	chip->short_c_batt.disable_rechg = false;
++	chip->short_c_batt.limit_chg = false;
++	chip->short_c_batt.limit_rechg = false;
++	chip->chg_ctrl_by_cool_down = false;
++	chip->smart_charge_user = SMART_CHARGE_USER_OTHER;
++	chip->usbtemp_cool_down = 0;
++	chip->pd_chging = false;
++	chip->pps_to_pd_chging = false;
++	chip->pd_wait_svid = true;
++	chip->vooc_start_fail = false;
++	for (i = 0; i < ARRAY_SIZE(chip->ibat_save); i++)
++		chip->ibat_save[i] = 500;
++	chip->pd_wait_svid = true;
++	chg_ctrl_by_sale_mode = false;
++	chip->pd_adapter_support_9v = true;
++	chip->vooc_start_fail = false;
++	chip->cool_down_check_done = false;
++	chip->pd_authentication = -ENODATA;
++	chip->pps_force_svooc = false;
++	chip->usbtemp_curr_status = 0;
++	oplus_pps_variables_reset(in);
++	chip->bcc_cool_down = 0;
++	chip->bcc_curr_done = BCC_CURR_DONE_UNKNOW;
++	chip->limits.force_input_current_ma = 0;
++	chip->batt_target_curr = 0;
++	chip->pre_charging_current = 0;
++	chip->aicl_done = false;
++	if (oplus_switching_support_parallel_chg() == PARALLEL_MOS_CTRL) {
++		oplus_chg_parellel_variables_reset();
++		oplus_init_parallel_temp_threshold();
++	}
++	chip->parallel_error_flag &= ~(REASON_SOC_NOT_FULL);
++	chip->soc_not_full_report = false;
++	chip->voocphy_notify_ap_suspend = false;
++	chg_err("charger detect is %d\n", in);
++}
++
+ 
+-	if (bcdev->update_work.work.func)
+-		mod_delayed_work(system_wq, &bcdev->update_work, 0);
+ 
+-	return true;
++int oplus_chg_set_pd_config(struct battery_chg_dev *bcdev)
++{
++	int ret;
++	struct oplus_chg_chip *chip = bcdev->chip;
++	struct qcom_battmgr *battmgr = bcdev->battmgr;
++	// int vbatt_pdqc_to_9v_thr_dt = oplus_get_vbatt_pdqc_to_9v_thr();
++
++	if (!chip) {
++		chg_err("chip is NULL!\n");
++		return -1;
++	}
++	// bcdev = chip->pmic_spmi.bcdev_chip;
++	// pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
++
++	// if (!is_ext_chg_ops() && (vbatt_pdqc_to_9v_thr_dt > 4100)) {
++	// 	chip->limits.vbatt_pdqc_to_9v_thr = vbatt_pdqc_to_9v_thr_dt;
++	// }
++
++	// if (chip->batt_volt < chip->limits.vbatt_pdqc_to_9v_thr) {
++	if (chip->batt_volt < 5000) {
++		// if (oplus_chg_get_voocphy_support() == AP_SINGLE_CP_VOOCPHY ||
++		//     oplus_chg_get_voocphy_support() == AP_DUAL_CP_VOOCPHY) {
++		// 	oplus_voocphy_set_pdqc_config();
++		// }
++		// if(is_ext_chg_ops())
++		smbchg_usb_suspend_enable(battmgr);
++		// oplus_chg_config_charger_vsys_threshold(0x02);/*set Vsys Skip threshold 104%*/
++		chip->pd_volt = PDO_9V;
++		// rc = write_property_id(bcdev, pst, BATT_SET_PDO, chip->pd_volt);
++		return oplus_battmgr_request_property(battmgr, BC_BATTERY_STATUS_SET, BATT_SET_PDO, chip->pd_volt);
++		if (ret)
++			chg_err("set PDO 9V fail, ret=%d\n", ret);
++		else
++			chg_err("set PDO 9V OK\n");
++		msleep(300);
++
++		// if (chip->pdqc_9v_voltage_adaptive && is_ext_chg_ops())
++		// 	oplus_chg_pdqc9v_vindpm_vol_switch(OPLUS_PDQC_5VTO9V);
++
++		// if(is_ext_chg_ops())
++		smbchg_usb_suspend_disable(battmgr);
++	}
++
++	return ret;
++}
++
++
++
++
++#define UNKNOW_TYPE_DETECT_RETRY_TIME 2
++void oplus_charger_detect_check(struct battery_chg_dev *bcdev)
++{
++	struct voocphy_manager *vooc = bcdev->vooc_chip;
++	static bool charger_resumed = true;
++	static int unknow_type_check = 0;
++
++	if (oplus_chg_is_usb_present(bcdev)) {
++		// oplus_chg_set_awake(chip, true);
++		// if (chip->wireless_support && (oplus_wpc_get_fw_updating() || oplus_chg_is_wls_fw_upgrading())) {
++		// 	return;
++		// }
++
++		// if (oplus_switching_support_parallel_chg() == PARALLEL_MOS_CTRL)
++		// 	parallel_chg_check_balance_bat_status();
++
++		if (chip->charger_type == POWER_SUPPLY_TYPE_UNKNOWN) {
++			// noplug_temperature = oplus_get_report_batt_temp();
++			// noplug_batt_volt_max = chip->batt_volt_max;
++			// noplug_batt_volt_min = chip->batt_volt_min;
++			oplus_chg_variables_reset(chip, true);
++			oplus_charger_dec_cv_check(chip);
++
++			chip->charger_type = opchg_get_charger_type(bcdev);
++
++			charger_xlog_printk(CHG_LOG_CRTI, "Charger in 1 charger_type=%d, unknow_type_check[%d]\n",
++					    chip->charger_type, unknow_type_check);
++			if (chip->charger_type == POWER_SUPPLY_TYPE_UNKNOWN)
++				unknow_type_check++;
++			else
++				unknow_type_check = 0;
++
++			if (unknow_type_check >= UNKNOW_TYPE_DETECT_RETRY_TIME && (vooc->fastchg_dummy_started == true ||
++			     vooc->fastchg_to_normal == true || vooc->fastchg_to_warm == true || vooc->btb_temp_over == true))
++				chip->charger_type = POWER_SUPPLY_TYPE_USB_DCP;
++
++			if (vooc->fastchg_dummy_started == true &&
++				  vooc->reset_adapter  == true) {
++				charger_xlog_printk(CHG_LOG_CRTI, "dummy_start is true,don't turn on charge here\n");
++				oplus_chg_turn_on_charging(chip);
++				oplus_chg_switch(chip);
++			} else if (oplus_wpc_get_wireless_charge_start() == false && !oplus_chg_is_wls_present()) {
++				charger_xlog_printk(CHG_LOG_CRTI, "oplus_wpc_get_wireless_charge_start == false\n");
++				charger_resumed = true;
++				oplus_chg_turn_on_charging(chip);
++				oplus_chg_switch(chip);
++			} else
++				oplus_chg_switch(chip);
++			// if (oplus_switching_support_parallel_chg() == PARALLEL_MOS_CTRL &&
++			//     oplus_support_normal_batt_spec_check()) {
++			// 	chip->batt_target_curr = 0;
++			// 	chip->pre_charging_current = 0;
++			// 	oplus_chg_parellel_variables_reset();
++			// 	schedule_delayed_work(&chip->parallel_batt_chg_check_work,
++			// 			      OPLUS_CHG_UPDATE_INTERVAL(PARALLEL_CHECK_TIME));
++			// }
++		} else {
++			if (vooc->fastchg_started == false && charger_resumed == false) {
++				charger_resumed = true;
++				// if (oplus_vooc_get_reply_bits() == 7) {
++				// 	oplus_chg_switch(chip);
++				// 	oplus_chg_turn_on_charging(chip);
++				// } else {
++					oplus_chg_turn_on_charging(chip);
++					oplus_chg_switch(chip);
++				// }
++
++			} else
++				oplus_chg_switch(chip);
++		}
++		
++	} else {
++		// if (oplus_switching_support_parallel_chg() == PARALLEL_MOS_CTRL) {
++		// 	parallel_chg_check_balance_bat_status();
++		// 	if (oplus_support_normal_batt_spec_check()) {
++		// 		chip->batt_target_curr = 0;
++		// 		chip->pre_charging_current = 0;
++		// 		oplus_chg_parellel_variables_reset();
++		// 		cancel_delayed_work_sync(&chip->parallel_batt_chg_check_work);
++		// 	}
++		// }
++
++		unknow_type_check = 0;
++		oplus_chg_variables_reset(chip, false);
++		if (!chip->mmi_fastchg)
++			oplus_mmi_fastchg_in(chip);
++
++
++		if (chip->chg_ops->get_charging_enable() == true)
++			oplus_chg_turn_off_charging(chip);
++
++		// oplus_chg_set_awake(chip, false);
++
++	}
++}
++
++static void oplus_chg_update_work(struct battery_chg_dev *bcdev)
++{
++	struct oplus_chg_chip *chip = bcdev->chip;
++
++	// oplus_charger_detect_check(bcdev);
++	// oplus_chg_get_battery_data(chip);
++	// oplus_check_battery_vol_diff(chip);
++	// if (chip->charger_exist) {
++	if (chip->charger_type == POWER_SUPPLY_TYPE_UNKNOWN) {
++		// oplus_chg_aicl_check(chip);
++		// oplus_chg_protection_check(chip);
++		// oplus_chg_check_tbatt_normal_status(chip);
++		// oplus_chg_check_status_full(chip);
++		// oplus_chg_battery_notify_check(chip);
++		// oplus_comm_check_fgreset(chip);
++		// oplus_chg_pd_config(bcdev);
++	} else {
++		// oplus_gauge_bqfs_data_check();
++		// aicl_delay_count = 0;
++	}
++	// oplus_chg_dual_charger_config(chip);
++	// oplus_chg_qc_config(chip);
++	// oplus_chg_pdqc_to_normal(chip);
++	// oplus_chg_ibatt_check_and_set(chip);
++	// if (chip->shortc_thread)
++	// 	wake_up_process(chip->shortc_thread);
++	// oplus_chg_battery_update_status(chip);
++	// oplus_chg_kpoc_power_off_check(chip);
++	// oplus_chg_cool_down_match_err_check(chip);
++	// oplus_chg_gauge_update_check(chip, false);
++	// oplus_chg_other_thing(chip);
++	// /* run again after interval */
++	// if (timer_pending(&chip->update_work.timer) && !delayed_work_pending(&chip->update_work)) {
++	// 	mod_delayed_work(system_wq, &chip->update_work,
++	// 			 OPLUS_CHG_UPDATE_INTERVAL(oplus_chg_update_slow(chip)));
++	// } else {
++	// 	schedule_delayed_work(&chip->update_work, OPLUS_CHG_UPDATE_INTERVAL(oplus_chg_update_slow(chip)));
++	// }
+ }
+ 
+ static void oplus_plugin_irq_work(struct work_struct *work)
+@@ -273,7 +912,7 @@ static void oplus_plugin_irq_work(struct work_struct *work)
+ 	static bool usb_pre_plugin_status = false, usb_plugin_status = false;
+ 	int ret;
+ 
+-	ret = qcom_battmgr_request_property(battmgr, BC_USB_STATUS_GET, USB_IN_STATUS, 0);
++	ret = oplus_battmgr_request_property(battmgr, BC_USB_STATUS_GET, USB_IN_STATUS, 0);
+ 	if (ret) {
+ 		bcdev->usb_in_status = false;
+ 		chg_err("read usb_in_status fail, ret=%d\n", ret);
+@@ -314,7 +953,7 @@ static void oplus_plugin_irq_work(struct work_struct *work)
+ 	if (usb_pre_plugin_status != usb_plugin_status || !usb_plugin_status) {
+ 		// if (usb_plugin_status)
+ 		// 	oplus_chg_set_charger_type_unknown();
+-		oplus_chg_wake_update_work(bcdev);
++		oplus_chg_update_work(bcdev);
+ 	}
+ 	usb_pre_plugin_status = usb_plugin_status;
+ 
+@@ -335,7 +974,7 @@ static void oplus_plugin_irq_work(struct work_struct *work)
+ 	// 			bcdev->chargerid_volt = 0;
+ 	// 			bcdev->chargerid_volt_got = false;
+ 	// 			bcdev->charger_type = POWER_SUPPLY_TYPE_UNKNOWN;
+-	// 			oplus_chg_wake_update_work();
++	// 			oplus_chg_update_work();
+ 	// 		} else if (oplus_vooc_get_fastchg_started() == false) {
+ 	// 			printk(KERN_ERR "[%s]: plug out fastchg_to_normal/warm/dummy or not vooc\n", __func__);
+ 	// 			if (oplus_switching_support_parallel_chg()) {
+@@ -346,7 +985,7 @@ static void oplus_plugin_irq_work(struct work_struct *work)
+ 	// 			bcdev->chargerid_volt = 0;
+ 	// 			bcdev->chargerid_volt_got = false;
+ 	// 			bcdev->charger_type = POWER_SUPPLY_TYPE_UNKNOWN;
+-	// 			oplus_chg_wake_update_work();
++	// 			oplus_chg_update_work();
+ 	// 		}
+ 	// 	}
+ 	// }
+@@ -365,15 +1004,273 @@ static void oplus_plugin_irq_work(struct work_struct *work)
+ 	bcdev->adsp_voocphy_err_check = false;
+ 	bcdev->pd_type_checked = false;
+ 	// cancel_delayed_work_sync(&bcdev->pd_type_check_work);
+-	// cancel_delayed_work_sync(&bcdev->adsp_voocphy_err_work);
++	cancel_delayed_work_sync(&bcdev->adsp_voocphy_err_work);
+ 
+ 	printk(KERN_ERR "!!!pd_svooc[%d]\n", bcdev->pd_svooc);
+ }
+ 
++static void oplus_chg_check_pd_svooc_work(struct work_struct *work)
++{
++	struct delayed_work *dwork = to_delayed_work(work);
++	struct oplus_chg_chip *chip = container_of(dwork, struct oplus_chg_chip, check_pd_svooc_work);
++
++	if (!chip) {
++		chg_err("chip is NULL\n");
++		return;
++	}
++
++	chip->check_pd_svooc_complete = true;
++}
++
++static void oplus_set_otg_boost_en_val(struct battery_chg_dev *bcdev, int value)
++{
++
++	if (IS_ERR_OR_NULL(bcdev->oplus_custom_gpio.otg_boost_en_gpio)) {
++		chg_err("otg_boost_en_gpio not exist, return\n");
++		return;
++	}
++
++	if (IS_ERR_OR_NULL(bcdev->oplus_custom_gpio.otg_boost_en_pinctrl)
++		|| IS_ERR_OR_NULL(bcdev->oplus_custom_gpio.otg_boost_en_active)
++		|| IS_ERR_OR_NULL(bcdev->oplus_custom_gpio.otg_boost_en_sleep)) {
++		chg_err("otg_boost_en pinctrl null, return\n");
++		return;
++	}
++
++	if (value) {
++		gpiod_direction_output(bcdev->oplus_custom_gpio.otg_boost_en_gpio , 1);
++		pinctrl_select_state(bcdev->oplus_custom_gpio.otg_boost_en_pinctrl,
++				bcdev->oplus_custom_gpio.otg_boost_en_active);
++	} else {
++		gpiod_direction_output(bcdev->oplus_custom_gpio.otg_boost_en_gpio, 0);
++		pinctrl_select_state(bcdev->oplus_custom_gpio.otg_boost_en_pinctrl,
++				bcdev->oplus_custom_gpio.otg_boost_en_sleep);
++	}
++
++	// chg_err("<~OTG~>set value:%d, gpio_val:%d\n", value,
++	// 	gpio_get_value(bcdev->oplus_custom_gpio.otg_boost_en_gpio));
++}
++
++static void oplus_set_otg_ovp_en_val(struct battery_chg_dev *bcdev, int value)
++{
++
++
++	if (IS_ERR_OR_NULL(bcdev->oplus_custom_gpio.otg_ovp_en_gpio)) {
++		chg_err("otg_ovp_en_gpio not exist, return\n");
++		return;
++	}
++
++	if (IS_ERR_OR_NULL(bcdev->oplus_custom_gpio.otg_ovp_en_pinctrl)
++		|| IS_ERR_OR_NULL(bcdev->oplus_custom_gpio.otg_ovp_en_active)
++		|| IS_ERR_OR_NULL(bcdev->oplus_custom_gpio.otg_ovp_en_sleep)) {
++		chg_err("otg_ovp_en pinctrl null, return\n");
++		return;
++	}
++
++	if (value) {
++		gpiod_direction_output(bcdev->oplus_custom_gpio.otg_ovp_en_gpio , 1);
++		pinctrl_select_state(bcdev->oplus_custom_gpio.otg_ovp_en_pinctrl,
++				bcdev->oplus_custom_gpio.otg_ovp_en_active);
++	} else {
++		gpiod_direction_output(bcdev->oplus_custom_gpio.otg_ovp_en_gpio, 0);
++		pinctrl_select_state(bcdev->oplus_custom_gpio.otg_ovp_en_pinctrl,
++				bcdev->oplus_custom_gpio.otg_ovp_en_sleep);
++	}
++
++	// chg_err("<~OTG~>set value:%d, gpio_val:%d\n", value,
++	// 	gpio_get_value(bcdev->oplus_custom_gpio.otg_ovp_en_gpio));
++}
++
++static void otg_notification_handler(struct work_struct *work)
++{
++	struct battery_chg_dev *bcdev = container_of(work, struct battery_chg_dev, otg_vbus_enable_work.work);
++	// struct oplus_chg_chip *chip = g_oplus_chip;
++	bool enable = false;
++	int (*otg_func_ptr)(void) = NULL;
++
++	if (!bcdev /*|| !chip*/) {
++		pr_err("bcdev is null or chip is null, return\n");
++		return;
++	}
++
++	if (bcdev->otg_boost_src == OTG_BOOST_SOURCE_EXTERNAL) {
++		if (bcdev->otg_online) {
++			if (bcdev->usb_ocm) {
++				// oplus_chg_global_event(bcdev->usb_ocm, OPLUS_CHG_EVENT_OTG_ENABLE);
++				msleep(50);
++			}
++			oplus_set_otg_ovp_en_val(bcdev, 1);
++			oplus_set_otg_boost_en_val(bcdev, 1);
++		} else {
++			oplus_set_otg_ovp_en_val(bcdev, 0);
++			oplus_set_otg_boost_en_val(bcdev, 0);
++			if (bcdev->usb_ocm) {
++				msleep(50);
++				// oplus_chg_global_event(bcdev->usb_ocm, OPLUS_CHG_EVENT_OTG_DISABLE);
++			}
++		}
++	} else if (bcdev->otg_boost_src == OTG_BOOST_SOURCE_PMIC) {
++		enable = (bcdev->otg_prohibited ? false : bcdev->otg_online);
++		// oplus_voocphy_set_chg_auto_mode(enable);
++		// otg_func_ptr = (enable ? chip->chg_ops->otg_enable : chip->chg_ops->otg_disable);
++		if (otg_func_ptr != NULL) {
++			otg_func_ptr();
++		}
++	}
++}
++
++static void oplus_adsp_voocphy_err_work(struct work_struct *work)
++{
++
++	struct battery_chg_dev *bcdev = container_of(work, struct battery_chg_dev, adsp_voocphy_err_work.work);
++	struct qcom_battmgr *battmgr = bcdev->battmgr;
++	struct oplus_chg_chip *chip = bcdev->chip;
++
++	if (!chip) {
++		printk(KERN_ERR "!!!chip null, oplus_adsp_voocphy_err_work\n");
++		return;
++	}
++
++	chg_err("!!!call\n");
++	if (/*oplus_voocphy_get_fastchg_ing() == false && */bcdev->adsp_voocphy_err_check) {
++		chg_err("!!!happend\n");
++		bcdev->adsp_voocphy_err_check = false;
++		smbchg_usb_suspend_enable(battmgr);
++		usleep_range(1000000, 1000010);
++		// if (chip->mmi_chg) {
++			smbchg_usb_suspend_disable(battmgr);
++			smbchg_charging_enable(battmgr);
++			oplus_adsp_voocphy_reset_again(battmgr);
++		// }
++	}
++}
++
++static struct power_supply_desc usb_psy_desc;
+ 
++static void battery_chg_update_usb_type_work(struct work_struct *work)
++{
++	int ret;
++	int chg_type;
++	int sub_chg_type;
++	static int last_usb_adap_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
++	struct battery_chg_dev *bcdev = container_of(work,
++					struct battery_chg_dev, usb_type_work.work);
++	struct qcom_battmgr *battmgr = bcdev->battmgr;
+ 
++	// struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_USB];
+ 
++	ret = oplus_battmgr_request_property(battmgr, BC_USB_STATUS_GET, USB_ADAP_TYPE, 0);
++	if (ret) {
++		pr_err("Failed to read USB_ADAP_TYPE ret=%d\n", ret);
++		return;
++	}
+ 
++	/* Reset usb_icl_ua whenever USB adapter type changes */
++	if (battmgr->usb.usb_type != POWER_SUPPLY_USB_TYPE_SDP &&
++	    battmgr->usb.usb_type != POWER_SUPPLY_USB_TYPE_PD)
++		bcdev->usb_icl_ua = 0;
++
++	chg_err("usb_adap_type: %u\n", battmgr->usb.usb_type);
++
++	chg_type = opchg_get_charger_type(bcdev);
++	sub_chg_type = oplus_chg_get_charger_subtype(bcdev);
++	bcdev->real_chg_type = chg_type | (sub_chg_type << 8);
++
++	switch (battmgr->usb.usb_type) {
++	case POWER_SUPPLY_USB_TYPE_SDP:
++		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB;
++		break;
++	case POWER_SUPPLY_USB_TYPE_DCP:
++	case POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID:
++	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP:
++	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3:
++	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3P5:
++		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_DCP;
++		break;
++	case POWER_SUPPLY_USB_TYPE_CDP:
++		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_CDP;
++		break;
++	case POWER_SUPPLY_USB_TYPE_ACA:
++		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_ACA;
++		break;
++	case POWER_SUPPLY_USB_TYPE_C:
++		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_TYPE_C;
++		break;
++	case POWER_SUPPLY_USB_TYPE_PD:
++	case POWER_SUPPLY_USB_TYPE_PD_DRP:
++		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_PD;
++		if (!bcdev->pd_type_checked) {
++			bcdev->pd_type_checked = true;
++			chg_err("start check pd type\n");
++			schedule_delayed_work(&bcdev->pd_type_check_work, OPLUS_PD_TYPE_CHECK_INTERVAL);
++		}
++		break;
++	case POWER_SUPPLY_USB_TYPE_PD_PPS:
++	case POWER_SUPPLY_USB_TYPE_PD_SDP:
++		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_PD;
++		break;
++	default:
++		ret = oplus_battmgr_request_property(battmgr, BC_USB_STATUS_GET, USB_ONLINE, 0);
++		if (ret) {
++			pr_err("Failed to read USB_ONLINE ret=%d\n", ret);
++			return;
++		}
++		if (battmgr->usb.online == 0) {
++			/*pr_err("lizhijie USB_ONLINE 00000\n");*/
++			// if (!(((oplus_chg_get_voocphy_support() == ADSP_VOOCPHY ||
++			// 	oplus_chg_get_voocphy_support() == AP_SINGLE_CP_VOOCPHY ||
++			// 	oplus_chg_get_voocphy_support() == AP_DUAL_CP_VOOCPHY) &&
++			// 	g_oplus_chip && g_oplus_chip->mmi_fastchg == 0) || oplus_quirks_keep_connect_status()))
++			// 	usb_psy_desc.type = POWER_SUPPLY_TYPE_UNKNOWN;
++		}
++		break;
++	}
++
++	if (usb_psy_desc.type != POWER_SUPPLY_TYPE_UNKNOWN) {
++		if (chg_type == POWER_SUPPLY_TYPE_USB_DCP
++			&& battmgr->usb.usb_type != POWER_SUPPLY_USB_TYPE_DCP
++			&& bcdev->hvdcp_disable == false) {
++			usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_DCP;
++		} else if (chg_type == POWER_SUPPLY_TYPE_USB
++			&& battmgr->usb.usb_type != POWER_SUPPLY_USB_TYPE_SDP) {
++			usb_psy_desc.type = POWER_SUPPLY_TYPE_USB;
++		} else if (chg_type == POWER_SUPPLY_TYPE_USB_CDP
++			&& battmgr->usb.usb_type != POWER_SUPPLY_USB_TYPE_CDP) {
++			usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_CDP;
++		}
++	}
++
++	// if (usb_psy_desc.type == POWER_SUPPLY_TYPE_UNKNOWN &&
++	//     (oplus_chg_get_voocphy_support() != ADSP_VOOCPHY)) {
++	// 	chg_err("!!! usb_psy_desc.type: [%d]to_warm[%d]dummy[%d]to_normal[%d]started[%d]\n",
++	// 		usb_psy_desc.type,
++	// 		oplus_vooc_get_fastchg_to_warm(),
++	// 		oplus_vooc_get_fastchg_dummy_started(),
++	// 		oplus_vooc_get_fastchg_to_normal(),
++	// 		oplus_vooc_get_fastchg_started());
++	// 	if (oplus_vooc_get_fastchg_to_warm() == true ||
++	// 	    oplus_vooc_get_fastchg_dummy_started() == true ||
++	// 	    oplus_vooc_get_fastchg_to_normal() == true ||
++	// 	    oplus_vooc_get_fastchg_started() == true) {
++	// 		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_DCP;
++	// 		chg_err("!!! usb_psy_desc.type: [%d]\n", usb_psy_desc.type);
++	// 	}
++	// }
++
++	if (!((last_usb_adap_type == POWER_SUPPLY_USB_TYPE_PD_PPS
++	    || last_usb_adap_type == POWER_SUPPLY_USB_TYPE_PD
++	    || last_usb_adap_type == POWER_SUPPLY_USB_TYPE_PD_DRP)
++	    && battmgr->usb.usb_type != POWER_SUPPLY_USB_TYPE_PD_PPS
++	    && battmgr->usb.usb_type != POWER_SUPPLY_USB_TYPE_PD
++	    && battmgr->usb.usb_type != POWER_SUPPLY_USB_TYPE_PD_DRP)
++	    && battmgr->usb.usb_type != POWER_SUPPLY_USB_TYPE_UNKNOWN
++	    && last_usb_adap_type != battmgr->usb.usb_type) {
++		chg_err("oplus_chg_wake_update_work\n");
++		power_supply_changed(battmgr->bat_psy);
++		oplus_chg_update_work(bcdev);
++	}
++	last_usb_adap_type = battmgr->usb.usb_type;
++}
+ 
+ static int __battery_psy_set_charge_current(struct qcom_battmgr *battmgr,
+ 					u32 fcc_ua)
+@@ -386,9 +1283,7 @@ static int __battery_psy_set_charge_current(struct qcom_battmgr *battmgr,
+ 		fcc_ua = min_t(u32, fcc_ua, bcdev->thermal_fcc_ua);
+ 	}
+ 
+-	mutex_lock(&battmgr->lock);
+-	ret = qcom_battmgr_request_property(battmgr, BC_BATTERY_STATUS_SET, BATT_CHG_CTRL_LIM, fcc_ua);
+-	mutex_unlock(&battmgr->lock);
++	ret = oplus_battmgr_request_property(battmgr, BC_BATTERY_STATUS_SET, BATT_CHG_CTRL_LIM, fcc_ua);
+ 
+ 	if (ret < 0)
+ 		chg_err("Failed to set FCC %u, ret=%d\n", fcc_ua, ret);
+@@ -458,18 +1353,13 @@ static int bat_update(struct qcom_battmgr *battmgr,
+ 					  enum power_supply_property psp)
+ {
+ 	unsigned int prop;
+-	int ret;
+ 
+ 	if (psp >= ARRAY_SIZE(bat_prop_map))
+ 		return -EINVAL;
+ 
+ 	prop = bat_prop_map[psp];
+ 
+-	mutex_lock(&battmgr->lock);
+-	ret = qcom_battmgr_request_property(battmgr, BC_BATTERY_STATUS_GET, prop, 0);
+-	mutex_unlock(&battmgr->lock);
+-
+-	return ret;
++	return oplus_battmgr_request_property(battmgr, BC_BATTERY_STATUS_GET, prop, 0);;
+ }
+ 
+ static int battery_get_property(struct power_supply *psy,
+@@ -709,18 +1599,13 @@ static int oplus_battmgr_usb_update(struct qcom_battmgr *battmgr,
+ 					  enum power_supply_property psp)
+ {
+ 	unsigned int prop;
+-	int ret;
+ 
+ 	if (psp >= ARRAY_SIZE(usb_prop_map))
+ 		return -EINVAL;
+ 
+ 	prop = usb_prop_map[psp];
+ 
+-	mutex_lock(&battmgr->lock);
+-	ret = qcom_battmgr_request_property(battmgr, BC_BATTERY_STATUS_GET, prop, 0);
+-	mutex_unlock(&battmgr->lock);
+-
+-	return ret;
++	return oplus_battmgr_request_property(battmgr, BC_BATTERY_STATUS_GET, prop, 0);
+ }
+ 
+ static int usb_get_property(struct power_supply *psy,
+@@ -783,8 +1668,8 @@ static const enum power_supply_property usb_props[] = {
+ 	POWER_SUPPLY_PROP_TEMP,
+ };
+ 
+-static const struct power_supply_desc usb_psy_desc = {
+-	.name = "oplus-battmgr-usb",
++static struct power_supply_desc usb_psy_desc = {
++	.name = "usb",
+ 	.type = POWER_SUPPLY_TYPE_USB,
+ 	.properties = usb_props,
+ 	.num_properties = ARRAY_SIZE(usb_props),
+@@ -805,7 +1690,6 @@ static int oplus_battmgr_wls_sm8450_update(struct qcom_battmgr *battmgr,
+ 					  enum power_supply_property psp)
+ {
+ 	unsigned int prop;
+-	int ret;
+ 
+ 
+ 	if (psp >= ARRAY_SIZE(sm8450_wls_prop_map))
+@@ -813,18 +1697,13 @@ static int oplus_battmgr_wls_sm8450_update(struct qcom_battmgr *battmgr,
+ 
+ 	prop = sm8450_wls_prop_map[psp];
+ 
+-	mutex_lock(&battmgr->lock);
+-	ret = qcom_battmgr_request_property(battmgr, BC_WLS_STATUS_GET, prop, 0);
+-	mutex_unlock(&battmgr->lock);
+-
+-	return ret;
++	return oplus_battmgr_request_property(battmgr, BC_WLS_STATUS_GET, prop, 0);;
+ }
+ 
+ static int oplus_battmgr_wls_adsp_update(struct qcom_battmgr *battmgr,
+ 					  enum power_supply_property psp)
+ {
+ 	unsigned int prop;
+-	int ret;
+ 
+ 
+ 	if (psp >= ARRAY_SIZE(adsp_wls_prop_map))
+@@ -832,11 +1711,7 @@ static int oplus_battmgr_wls_adsp_update(struct qcom_battmgr *battmgr,
+ 
+ 	prop = adsp_wls_prop_map[psp];
+ 
+-	mutex_lock(&battmgr->lock);
+-	ret = qcom_battmgr_request_property(battmgr, BC_WLS_STATUS_GET, prop, 0);
+-	mutex_unlock(&battmgr->lock);
+-
+-	return ret;
++	return oplus_battmgr_request_property(battmgr, BC_WLS_STATUS_GET, prop, 0);
+ }
+ 
+ static int wls_get_property(struct power_supply *psy,
+@@ -930,6 +1805,9 @@ static void oplus_battmgr_notification(struct qcom_battmgr *battmgr,
+ 	size_t payload_len = len - sizeof(struct pmic_glink_hdr);
+ 	unsigned int notification;
+ 
++	int chg_type;
++	int sub_chg_type;
++
+ 	if (payload_len != sizeof(msg->notification)) {
+ 		dev_warn(battmgr->dev, "ignoring notification with invalid length\n");
+ 		return;
+@@ -944,19 +1822,19 @@ static void oplus_battmgr_notification(struct qcom_battmgr *battmgr,
+ 		pm_wakeup_dev_event(battmgr->dev, 50, true);
+ 		break;
+ 	case BC_USB_STATUS_GET:
++		schedule_delayed_work(&bcdev->usb_type_work, 0);
+ 		power_supply_changed(battmgr->usb_psy);
+ 		pm_wakeup_dev_event(battmgr->dev, 50, true);
+-		// schedule_work(&bcdev->usb_type_work);
+ 		break;
+ 	case BC_WLS_STATUS_GET:
+ 		power_supply_changed(battmgr->wls_psy);
+ 		pm_wakeup_dev_event(battmgr->dev, 50, true);
+ 		break;
+ 	case BC_PD_SVOOC:
++		printk(KERN_ERR "!!!:%s, should set pd_svooc\n", __func__);
+ 		bcdev->pd_svooc = true;
+-		// if (battmgr->bcdev->variant == OPLUS_BATTMGR_SM8650 || battmgr->bcdev->variant == OPLUS_BATTMGR_SM8750)
+-		// 	oplus_chg_ic_virq_trigger(bcdev->buck_ic, OPLUS_IC_VIRQ_SVID);
+-		chg_info("pd_svooc = %d\n", bcdev->pd_svooc);
++		// g_oplus_chip->pd_svooc = true;
++		printk(KERN_ERR "!!!:%s, pd_svooc[%d]\n", __func__, bcdev->pd_svooc);
+ 		break;
+ 	case BC_ABNORMAL_PD_SVOOC_ADAPTER:
+ 		printk(KERN_ERR "!!!:%s, is_abnormal_adapter\n", __func__);
+@@ -966,100 +1844,71 @@ static void oplus_battmgr_notification(struct qcom_battmgr *battmgr,
+ 		// schedule_delayed_work(&bcdev->adsp_voocphy_status_work, 0);
+ 		break;
+ 	case BC_OTG_ENABLE:
+-		chg_info("enable otg\n");
++		printk(KERN_ERR "!!!!!enable otg\n");
+ 		power_supply_changed(battmgr->usb_psy);
+ 		pm_wakeup_dev_event(battmgr->dev, 50, true);
+ 		bcdev->otg_online = true;
+ 		bcdev->pd_svooc = false;
+-/*
+-		if (battmgr->bcdev->variant == OPLUS_BATTMGR_SM8650 || battmgr->bcdev->variant == OPLUS_BATTMGR_SM8750) {
+-			ret = oplus_chg_ic_virq_trigger(bcdev->buck_ic, OPLUS_IC_VIRQ_OTG_ENABLE);
+-			if (ret != -EAGAIN && is_usb_psy_available(bcdev))
+-				power_supply_changed(battmgr->usb_psy);
+-			else
+-				schedule_work(&bcdev->wired_otg_enable_work);
+-		} else
+-			schedule_delayed_work(&bcdev->otg_vbus_enable_work, 0);*/
++		schedule_delayed_work(&bcdev->otg_vbus_enable_work, 0);
+ 		break;
+ 	case BC_OTG_DISABLE:
+-		chg_info("disable otg\n");
++		printk(KERN_ERR "!!!!!disable otg\n");
+ 		power_supply_changed(battmgr->usb_psy);
+ 		pm_wakeup_dev_event(battmgr->dev, 50, true);
+ 		bcdev->otg_online = false;
+-
+-		// if (battmgr->bcdev->variant == OPLUS_BATTMGR_SM8650 || battmgr->bcdev->variant == OPLUS_BATTMGR_SM8750) {
+-		// 	oplus_chg_ic_virq_trigger(bcdev->buck_ic, OPLUS_IC_VIRQ_OTG_ENABLE);
+-		// 	schedule_delayed_work(&bcdev->cid_status_change_work, msecs_to_jiffies(800));
+-		// 	if (is_usb_psy_available(bcdev))
+-		// 		power_supply_changed(battmgr->usb_psy);
+-		// 	bcdev->reverse_enable = false;
+-		// 	oplus_chg_ic_virq_trigger(bcdev->reverse_chg_ic_dev, OPLUS_IC_VIRQ_REVERSE_ENABLE);
+-		// } else
+-		// 	schedule_delayed_work(&bcdev->otg_vbus_enable_work, 0);
++		schedule_delayed_work(&bcdev->otg_vbus_enable_work, 0);
+ 		break;
+ 	case BC_ADSP_NOTIFY_TRACK:
+ 		pr_info("!!!!!adsp track notify\n");
+ 		// schedule_delayed_work(&bcdev->adsp_track_notify_work, 0);
+ 		break;
+ 	case BC_VOOC_VBUS_ADC_ENABLE:
+-		chg_info("BC_VOOC_VBUS_ADC_ENABLE\n");
+-		bcdev->voocphy_err_check = true;
+-		// cancel_delayed_work_sync(&bcdev->voocphy_err_work);
+-		// schedule_delayed_work(&bcdev->voocphy_err_work, msecs_to_jiffies(8500));
+-		// if (bcdev->is_external_chg) {
+-		// 	/* excute in glink loop for real time */
+-		// 	oplus_chg_disable_charger(true, FASTCHG_VOTER);
+-		// 	oplus_chg_suspend_charger(true, FASTCHG_VOTER);
+-		// } else {
+-		// 	/* excute in work to avoid glink dead loop */
+-		// 	schedule_delayed_work(&bcdev->vbus_adc_enable_work, 0);
+-		// }
++		printk(KERN_ERR "!!!!!vooc_vbus_adc_enable\n");
++		bcdev->adsp_voocphy_err_check = true;
++		bcdev->vooc_chip.adspvoocphy_fastchg_start = true;
++		cancel_delayed_work_sync(&bcdev->adsp_voocphy_err_work);
++		schedule_delayed_work(&bcdev->adsp_voocphy_err_work, msecs_to_jiffies(8500));
++		smbchg_charging_disable(battmgr);
++		smbchg_usb_suspend_enable(battmgr);/*excute in glink loop for real time*/
+ 		break;
+ 	case BC_CID_DETECT:
+-		chg_info("cid detect\n");
++		printk(KERN_ERR "!!!!!cid detect || no detect\n");
+ 		// schedule_delayed_work(&bcdev->cid_status_change_work, 0);
+-		// if (battmgr->bcdev->variant == OPLUS_BATTMGR_SM8650 || battmgr->bcdev->variant == OPLUS_BATTMGR_SM8750)
+-		// 	oplus_chg_ic_virq_trigger(bcdev->buck_ic, OPLUS_IC_VIRQ_CC_DETECT);
+ 		break;
+ 	case BC_QC_DETECT:
++		chg_type = opchg_get_charger_type(bcdev);
++		sub_chg_type = oplus_chg_get_charger_subtype(bcdev);
++		bcdev->real_chg_type = chg_type | (sub_chg_type << 8);
+ 		bcdev->hvdcp_detect_ok = true;
+ 		break;
+ 	case BC_TYPEC_STATE_CHANGE:
+-		// if (battmgr->bcdev->variant == OPLUS_BATTMGR_SM8650 || battmgr->bcdev->variant == OPLUS_BATTMGR_SM8750) {
+-		// 	oplus_chg_ic_virq_trigger(bcdev->buck_ic, OPLUS_IC_VIRQ_CC_CHANGED);
+-		// 	oplus_chg_ic_virq_trigger(bcdev->buck_ic, OPLUS_IC_VIRQ_TYPEC_STATE);
+-		// } else
+-		// 	schedule_delayed_work(&bcdev->typec_state_change_work, 0);
+-		break;
+-	case BC_POWER_ROLE_STATUS:
+-		chg_info("BC_POWER_ROLE_STATUS\n");
+-		// oplus_chg_ic_virq_trigger(bcdev->buck_ic, OPLUS_IC_VIRQ_POWER_ROLE_STATUS);
++		printk(KERN_ERR "!!!!!typec_state_change_work\n");
++		// schedule_delayed_work(&bcdev->typec_state_change_work, 0);
+ 		break;
+ 	case BC_PLUGIN_IRQ:
+-		chg_info("BC_PLUGIN_IRQ\n");
++		printk(KERN_ERR "!!!!!oplus_plugin_irq_work\n");
+ 		schedule_delayed_work(&bcdev->plugin_irq_work, 0);
+ 		break;
+ 	case BC_APSD_DONE:
+-		// if (battmgr->bcdev->variant == OPLUS_BATTMGR_SM8650 || battmgr->bcdev->variant == OPLUS_BATTMGR_SM8750)
+-		// 	bcdev->bc12_completed = true;
+-		// else
+-		// 	schedule_delayed_work(&bcdev->apsd_done_work, 0);
+-		chg_info("BC_APSD_DONE\n");
++		printk(KERN_ERR "!!!!!oplus_apsd_done_work\n");
++		// schedule_delayed_work(&bcdev->apsd_done_work, 0);
+ 		break;
+ 	case BC_CHG_STATUS_GET:
+-		chg_info("BC_CHG_STATUS_GET");
+-		// schedule_delayed_work(&bcdev->chg_status_send_work, 0);
++		schedule_delayed_work(&bcdev->chg_status_send_work, 0);
+ 		break;
+ 	case BC_ADSP_NOTIFY_AP_SUSPEND_CHG:
+ 		printk(KERN_ERR "!!!!!oplus_apsd_notify_ap_suspend_chg\n");
++		bcdev->chip->adsp_notify_ap_suspend = true;
+ 		// oplus_chg_set_adsp_notify_ap_suspend();
+ 		break;
+ 	case BC_PD_SOFT_RESET:
+ 		printk(KERN_ERR "!!!!!PD hard reset happend\n");
+ 		break;
++	case PD_SOURCECAP_DONE:
++		// schedule_delayed_work(&bcdev->pd_set_aicl_work, 0);
++		break;
+ 	case BC_CHG_STATUS_SET:
+-		chg_info("BC_CHG_STATUS_SET");
+-		// schedule_delayed_work(&bcdev->unsuspend_usb_work, 0);
++		smbchg_usb_suspend_disable(battmgr);
+ 		break;
+ 	case BC_ADSP_NOTIFY_AP_CP_BYPASS_INIT:
+ 		printk(KERN_ERR "!!!!!BC_ADSP_NOTIFY_AP_CP_BYPASS_INIT\n");
+@@ -1083,87 +1932,7 @@ static void oplus_battmgr_notification(struct qcom_battmgr *battmgr,
+ 		break;
+ 	case BC_PPS_OPLUS:
+ 		printk(KERN_ERR "!!!!!BC_PPS_OPLUS\n");
+-		// oplus_chg_wake_update_work();
+-		break;
+-	case BC_UFCS_TEST_MODE_TRUE:
+-		bcdev->ufcs_test_mode = true;
+-		chg_info("ufcs test mode change = %d\n", bcdev->ufcs_test_mode);
+-		break;
+-	case BC_UFCS_TEST_MODE_FALSE:
+-		bcdev->ufcs_test_mode = false;
+-		chg_info("ufcs test mode change = %d\n", bcdev->ufcs_test_mode);
+-		break;
+-	case BC_UFCS_POWER_READY:
+-		bcdev->ufcs_power_ready = true;
+-		chg_info("ufcs power ready = %d\n", bcdev->ufcs_power_ready);
+-		break;
+-	case BC_UFCS_HANDSHAKE_OK:
+-		bcdev->ufcs_handshake_ok = true;
+-		chg_info("ufcs handshake ok = %d\n", bcdev->ufcs_handshake_ok);
+-		break;
+-	case BC_VOOC_GAN_MOS_ERROR:
+-		// voocphy_push_gan_mos_err(bcdev->buck_ic);
+-		chg_err("gan_mos_err\n");
+-		break;
+-	case BC_UFCS_DISABLE_MOS:
+-		// if (oplus_cpa_get_protocol_allow(bcdev) != CHG_PROTOCOL_VOOC) {
+-		// 	chg_info("ufcs exit and disabe mos");
+-		// 	plat_ufcs_send_state(PLAT_UFCS_NOTIFY_EXIT, NULL);
+-		// }
+-		// schedule_delayed_work(&bcdev->publish_close_cp_item_work, 0);
+-		break;
+-	case BC_UFCS_PDO_READY:
+-		bcdev->ufcs_pdo_ready = true;
+-		chg_info("ufcs pdo ready = %d\n", bcdev->ufcs_pdo_ready);
+-		break;
+-	case BC_UFCS_VERIFY_AUTH_READY:
+-		bcdev->ufcs_verify_auth_ready = true;
+-		break;
+-	case BC_UFCS_PWR_INFO_READY:
+-		bcdev->ufcs_power_info_ready = true;
+-		chg_info("ufcs power info ready = %d\n", bcdev->ufcs_power_info_ready);
+-		break;
+-	case BC_UFCS_VDM_EMARK_READY:
+-		bcdev->ufcs_vdm_emark_ready = true;
+-		chg_info("ufcs vnd emark ready = %d\n", bcdev->ufcs_vdm_emark_ready);
+-		break;
+-	case BC_BATTERY_RESET_START:
+-		// if (oplus_chg_get_voocphy_support(bcdev) == ADSP_VOOCPHY &&
+-		//     oplus_get_ufcs_charging(bcdev) && !bcdev->adspfg_i2c_reset_processing) {
+-		// 	bcdev->adspfg_i2c_reset_processing = true;
+-		// 	bcdev->adspfg_i2c_reset_notify_done = false;
+-		// 	schedule_delayed_work(&bcdev->check_adspfg_status, 0);
+-		// }
+-		break;
+-	case PD_SOURCECAP_DONE:
+-		chg_info("PD_SOURCECAP_DONE\n");
+-		// if (battmgr->bcdev->variant == OPLUS_BATTMGR_SM8650 || battmgr->bcdev->variant == OPLUS_BATTMGR_SM8750) {
+-		// 	if (oplus_chg_get_common_charge_icl_support_flags())
+-		// 		schedule_delayed_work(&bcdev->sourcecap_done_work, 0);
+-		// } else
+-		// 	schedule_delayed_work(&bcdev->pd_set_aicl_work, 0);
+-		break;
+-	case REQUEST_QOS:
+-		chg_info("REQUEST_QOS\n");
+-		// cancel_delayed_work(&bcdev->release_qos_work);
+-		// schedule_delayed_work(&bcdev->request_qos_work, 0);
+-		break;
+-	case RELEASE_QOS:
+-		chg_info("RELEASE_QOS\n");
+-		// cancel_delayed_work(&bcdev->request_qos_work);
+-		// schedule_delayed_work(&bcdev->release_qos_work, 0);
+-		break;
+-	case HMAC_UPDATE:
+-		// oplus_chg_ic_virq_trigger(bcdev->gauge_ic, OPLUS_IC_VIRQ_HMAC_UPDATE);
+-		break;
+-	case GAUGE_INITED:
+-		chg_info("GAUGE_INITED notify\n");
+-		// cancel_delayed_work(&bcdev->gauge_register_work);
+-		// schedule_delayed_work(&bcdev->gauge_register_work, 0);
+-		break;
+-	case UFCS_EXIT_MODE_NOTIFY:
+-		chg_info("ufcs reset notify\n");
+-		// schedule_delayed_work(&bcdev->ufcs_reset_work, msecs_to_jiffies(500));
++		oplus_chg_update_work(bcdev);
+ 		break;
+ 	default:
+ 		dev_err(battmgr->dev, "unknown notification: %#x\n", notification);
+@@ -1333,6 +2102,12 @@ static void battmgr_callback(struct qcom_battmgr *battmgr,
+ 		case USB_IN_STATUS:
+ 			bcdev->usb.usb_in_status = le32_to_cpu(resp->intval.value);
+ 			break;
++		case USB_SUSPEND_PMIC:
++			bcdev->usb.usb_suspend_pmic = le32_to_cpu(resp->intval.value);
++			break;
++		case USB_ADAP_SUBTYPE:
++			bcdev->usb.usb_subtype = le32_to_cpu(resp->intval.value);
++			break;
+ 		default:
+ 			dev_warn(battmgr->dev, "unknown property %#x\n", property);
+ 			break;
+@@ -1406,6 +2181,49 @@ static void oplus_battmgr_callback(const void *data, size_t len, void *priv)
+ 		battmgr_callback(battmgr, data, len);
+ }
+ 
++static void oplus_battmgr_enable_worker(struct work_struct *work)
++{
++	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr, enable_work);
++	struct qcom_battmgr_enable_request req = {
++		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
++		.hdr.type = cpu_to_le32(PMIC_GLINK_NOTIFY),
++		.hdr.opcode = cpu_to_le32(BC_SET_NOTIFY_REQ),
++	};
++	int ret;
++
++	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
++	if (ret)
++		dev_err(battmgr->dev, "failed to request power notifications\n");
++
++	schedule_delayed_work(&battmgr->bcdev->adsp_crash_recover_work, round_jiffies_relative(msecs_to_jiffies(1500)));
++}
++
++static void oplus_adsp_crash_recover_func(struct work_struct *work)
++{
++	struct battery_chg_dev *bcdev = container_of(work, struct battery_chg_dev, adsp_crash_recover_work.work);
++	struct oplus_chg_chip *chip = bcdev->chip;
++
++	if (!chip) {
++		printk(KERN_ERR "!!!chip null\n");
++		return;
++	}
++
++	// if (chip->voocphy_support == ADSP_VOOCPHY) {
++		oplus_ap_init_adsp_gague(bcdev->battmgr);
++		// oplus_adsp_voocphy_reset_status_when_crash_recover();
++	// }
++	chip->charger_type  = POWER_SUPPLY_TYPE_UNKNOWN;
++	// if (chip->voocphy_support == ADSP_VOOCPHY)
++		oplus_adsp_voocphy_enable(bcdev->battmgr, true);
++
++	schedule_delayed_work(&bcdev->otg_init_work, round_jiffies_relative(msecs_to_jiffies(2000)));
++	oplus_chg_update_work(bcdev);
++	// schedule_delayed_work(&bcdev->adsp_voocphy_enable_check_work, round_jiffies_relative(msecs_to_jiffies(0)));
++	// schedule_delayed_work(&bcdev->check_charger_out_work, round_jiffies_relative(msecs_to_jiffies(3000)));
++	// if (oplus_ccdetect_check_is_gpio(chip) == true)
++	// 	oplus_ccdetect_before_irq_register(chip);
++}
++
+ static const struct of_device_id oplus_battmgr_of_variants[] = {
+ 	{ .compatible = "oplus,kaanapali-pmic-glink", .data = (void *)OPLUS_BATTMGR_SM8750 },
+ 	{ .compatible = "oplus,sm8750-pmic-glink", .data = (void *)OPLUS_BATTMGR_SM8750 },
+@@ -1442,6 +2260,10 @@ static int oplus_battmgr_probe(struct auxiliary_device *adev,
+ 	battmgr->bcdev = bcdev;
+ 	bcdev->battmgr = battmgr;
+ 
++	bcdev->chip = devm_kzalloc(dev, sizeof(*bcdev->chip), GFP_KERNEL);
++	if (!bcdev->chip)
++		return -ENOMEM;
++
+ 	psy_cfg.drv_data = battmgr;
+ 	psy_cfg.fwnode = dev_fwnode(&adev->dev);
+ 
+@@ -1453,23 +2275,28 @@ static int oplus_battmgr_probe(struct auxiliary_device *adev,
+ 	mutex_init(&battmgr->lock);
+ 	init_completion(&battmgr->ack);
+ 
++	// INIT_DELAYED_WORK(&bcdev->typec_state_change_work, oplus_typec_state_change_work);
++	INIT_DELAYED_WORK(&bcdev->chg_status_send_work, oplus_chg_status_send_adsp_work);
++	// INIT_DELAYED_WORK(&bcdev->pd_set_aicl_work, oplus_chg_pd_set_aicl_work);
+ 	// INIT_WORK(&bcdev->subsys_up_work, battery_chg_subsys_up_work);
+-	// INIT_WORK(&bcdev->usb_type_work, battery_chg_update_usb_type_work);
++	INIT_DELAYED_WORK(&bcdev->usb_type_work, battery_chg_update_usb_type_work);
+ 	// INIT_WORK(&bcdev->plc_status_update_work, oplus_chg_adsp_plc_status_update_work);
+ 	// INIT_WORK(&bcdev->gauge_cali_track_by_plug_work, oplus_plat_gauge_cali_track_by_plug_work);
+ 	// INIT_WORK(&bcdev->gauge_cali_track_by_full_work, oplus_plat_gauge_cali_track_by_full_work);
+ 	// INIT_DELAYED_WORK(&bcdev->adsp_voocphy_status_work, oplus_adsp_voocphy_status_func);
+ 	// INIT_DELAYED_WORK(&bcdev->unsuspend_usb_work, oplus_unsuspend_usb_work);
+-	// INIT_DELAYED_WORK(&bcdev->otg_init_work, oplus_otg_init_status_func);
++	INIT_DELAYED_WORK(&bcdev->otg_init_work, oplus_otg_init_status_func);
+ 	// INIT_DELAYED_WORK(&bcdev->cid_status_change_work, oplus_cid_status_change_work);
+-	// INIT_DELAYED_WORK(&bcdev->adsp_crash_recover_work, oplus_adsp_crash_recover_func);
++	INIT_DELAYED_WORK(&bcdev->adsp_crash_recover_work, oplus_adsp_crash_recover_func);
+ 	// INIT_DELAYED_WORK(&bcdev->crash_track_work, oplus_crash_track_work);
+ 	// INIT_DELAYED_WORK(&bcdev->voocphy_enable_check_work, oplus_voocphy_enable_check_func);
+-	// INIT_DELAYED_WORK(&bcdev->otg_vbus_enable_work, otg_notification_handler);
++	// INIT_DELAYED_WORK(&bcdev->adsp_voocphy_enable_check_work, oplus_adsp_voocphy_enable_check_func);
++	INIT_DELAYED_WORK(&bcdev->otg_vbus_enable_work, otg_notification_handler);
+ 	// INIT_DELAYED_WORK(&bcdev->hvdcp_disable_work, oplus_hvdcp_disable_work);
+ 	// INIT_DELAYED_WORK(&bcdev->pd_only_check_work, oplus_pd_only_check_work);
+ 	// INIT_DELAYED_WORK(&bcdev->otg_status_check_work, oplus_otg_status_check_work);
+ 	// INIT_DELAYED_WORK(&bcdev->vbus_adc_enable_work, oplus_vbus_enable_adc_work);
++	INIT_DELAYED_WORK(&bcdev->adsp_voocphy_err_work, oplus_adsp_voocphy_err_work);
+ 	// INIT_DELAYED_WORK(&bcdev->oem_lcm_en_check_work, oplus_oem_lcm_en_check_work);
+ 	// INIT_DELAYED_WORK(&bcdev->voocphy_err_work, oplus_voocphy_err_work);
+ 	// INIT_DELAYED_WORK(&bcdev->ctrl_lcm_frequency, oplus_chg_ctrl_lcm_work);
+@@ -1493,6 +2320,8 @@ static int oplus_battmgr_probe(struct auxiliary_device *adev,
+ 	// INIT_DELAYED_WORK(&bcdev->check_abnormal_usbin_status_work, oplus_check_abnormal_usbin_status_work);
+ 	// INIT_DELAYED_WORK(&bcdev->source_pdo_check_work, oplus_source_pdo_check_work);
+ 	// INIT_DELAYED_WORK(&bcdev->vchg_trig_work, oplus_vchg_trig_work);
++	// INIT_DELAYED_WORK(&bcdev->adsp_track_notify_work, adsp_track_notification_handler);
++	INIT_DELAYED_WORK(&chip->check_pd_svooc_work, oplus_chg_check_pd_svooc_work);
+ 
+ 
+ 	match = of_match_device(oplus_battmgr_of_variants, dev->parent);
+@@ -1530,7 +2359,7 @@ static int oplus_battmgr_probe(struct auxiliary_device *adev,
+ 				     "failed to register wireless charing power supply\n");
+ 
+ 	ret = devm_work_autocancel(dev, &battmgr->enable_work,
+-				   qcom_battmgr_enable_worker);
++				   oplus_battmgr_enable_worker);
+ 	if (ret)
+ 		return ret;
+ 
+diff --git a/drivers/power/supply/oplus_battmgr.h b/drivers/power/supply/oplus_battmgr.h
+index 111111111111..222222222222 100644
+--- a/drivers/power/supply/oplus_battmgr.h
++++ b/drivers/power/supply/oplus_battmgr.h
+@@ -28,6 +28,11 @@
+ #define chg_err(fmt, ...)                                                      \
+ 	printk(KERN_ERR "[OPLUS_CHG][%s]" fmt, __func__, ##__VA_ARGS__)
+ 
++#define charger_xlog_printk(num, fmt, ...)                                                                             \
++	do {                                                                                                           \
++			printk(KERN_NOTICE pr_fmt("[OPLUS_CHG][%s]" fmt), __func__, ##__VA_ARGS__);                    \
++	} while (0)
++
+ #define OPLUS_PD_TYPE_CHECK_INTERVAL round_jiffies_relative(msecs_to_jiffies(1500))
+ #define OPLUS_HVDCP_DISABLE_INTERVAL round_jiffies_relative(msecs_to_jiffies(15000))
+ #define OPLUS_HVDCP_DETECT_TO_DETACH_TIME 3600
+@@ -38,6 +43,11 @@
+ #define LCM_CHECK_COUNT  3
+ #define CHG_OPS_LEN 64
+ 
++#define PDO_9V 9000
++#define PDO_5V 5000
++#define PDO_2A 2000
++#define PDO_3A 2000
++
+ enum oplus_battmgr_variant {
+ 	OPLUS_BATTMGR_SM8450,
+ 	OPLUS_BATTMGR_SM8550,
+@@ -320,7 +330,7 @@ struct oplus_opcode_usb {
+ 	unsigned int typec_mode;
+ 	unsigned int typec_mode_sinkonly;
+ 	bool otg_vbus;
+-	unsigned int chg_param_info
++	unsigned int chg_param_info;
+ };
+ 
+ struct oplus_opcode {
+@@ -330,15 +340,450 @@ struct oplus_opcode {
+ struct oplus_battmgr_usb {
+ 	unsigned int usb_in_status;
+ 	unsigned int usb_sns_status;
++	unsigned int usb_suspend_pmic;
++	unsigned int usb_subtype;
++};
++
++struct oplus_chg_mod {
++	const struct oplus_chg_mod_desc *desc;
++
++	char **supplied_to;
++	size_t num_supplicants;
++
++	struct device_node *of_node;
++	void *drv_data;
++
++	/* private */
++	struct device dev;
++	struct work_struct changed_work;
++	struct delayed_work deferred_register_work;
++	struct atomic_notifier_head *notifier;
++	spinlock_t changed_lock;
++	bool changed;
++	bool initialized;
++	bool removing;
++	atomic_t use_cnt;
++	struct list_head list;
++};
++
++struct oplus_custom_gpio_pinctrl {
++	int vchg_trig_gpio;
++	int ccdetect_gpio;
++	struct gpio_desc *otg_boost_en_gpio;
++	struct gpio_desc *otg_ovp_en_gpio;
++	int tx_boost_en_gpio;
++	int tx_ovp_en_gpio;
++	int wrx_ovp_off_gpio;
++	int mcu_en_gpio;
++	struct mutex pinctrl_mutex;
++	struct mutex switch1_pinctrl_mutex;
++	struct pinctrl *vchg_trig_pinctrl;
++	struct pinctrl_state *vchg_trig_default;
++	struct pinctrl		*ccdetect_pinctrl;
++	struct pinctrl_state	*ccdetect_active;
++	struct pinctrl_state	*ccdetect_sleep;
++	struct pinctrl			*usbtemp_l_gpio_pinctrl;
++	struct pinctrl_state	*usbtemp_l_gpio_default;
++	struct pinctrl			*usbtemp_r_gpio_pinctrl;
++	struct pinctrl_state	*usbtemp_r_gpio_default;
++	struct pinctrl			*subboard_temp_gpio_pinctrl;
++	struct pinctrl_state	*subboard_temp_gpio_default;
++	struct pinctrl		*batt1_con_therm_gpio_pinctrl;
++	struct pinctrl_state	*batt1_con_therm_gpio_default;
++	struct pinctrl		*otg_boost_en_pinctrl;
++	struct pinctrl_state	*otg_boost_en_active;
++	struct pinctrl_state	*otg_boost_en_sleep;
++	struct pinctrl		*otg_ovp_en_pinctrl;
++	struct pinctrl_state	*otg_ovp_en_active;
++	struct pinctrl_state	*otg_ovp_en_sleep;
++	struct pinctrl		*tx_boost_en_pinctrl;
++	struct pinctrl_state	*tx_boost_en_active;
++	struct pinctrl_state	*tx_boost_en_sleep;
++	struct pinctrl		*tx_ovp_en_pinctrl;
++	struct pinctrl_state	*tx_ovp_en_active;
++	struct pinctrl_state	*tx_ovp_en_sleep;
++	struct pinctrl		*wrx_ovp_off_pinctrl;
++	struct pinctrl_state	*wrx_ovp_off_active;
++	struct pinctrl_state	*wrx_ovp_off_sleep;
++	struct pinctrl		*mcu_en_pinctrl;
++	struct pinctrl_state *mcu_en_active;
++	struct pinctrl_state *mcu_en_sleep;
++};
++
++struct oplus_chg_limits {
++	int force_input_current_ma;
++	int input_current_cdp_ma;
++	int input_current_charger_ma;
++	int pd_input_current_charger_ma;
++	int default_pd_input_current_charger_ma;
++	int qc_input_current_charger_ma;
++	int default_qc_input_current_charger_ma;
++	int input_current_usb_ma;
++	int input_current_camera_ma;
++	int input_current_calling_ma;
++	int input_current_led_ma;
++	int input_current_cool_down_ma;
++	int input_current_vooc_led_ma_high;
++	int input_current_vooc_led_ma_warm;
++	int input_current_vooc_led_ma_normal;
++	int vooc_high_bat_decidegc; /*>=45C*/
++	int input_current_vooc_ma_high;
++	int default_input_current_vooc_ma_high;
++	int vooc_warm_bat_decidegc; /*38C*/
++	int vooc_warm_bat_decidegc_antishake; /*38C*/
++	int input_current_vooc_ma_warm;
++	int default_input_current_vooc_ma_warm;
++	int vooc_normal_bat_decidegc; /*34C*/
++	int vooc_normal_bat_decidegc_antishake;
++	int input_current_vooc_ma_normal; /*<34c*/
++	int default_input_current_vooc_ma_normal;
++	int charger_current_vooc_ma_normal;
++	int iterm_ma;
++	int sub_iterm_ma;
++	bool iterm_disabled;
++	int recharge_mv;
++	int batt_full_time;
++	int usb_high_than_bat_decidegc; /*10C*/
++	int removed_bat_decidegc; /*-19C*/
++	int cold_bat_decidegc; /*-20C*/
++	int temp_cold_vfloat_mv;
++	int temp_cold_fastchg_current_ma;
++	int temp_cold_fastchg_current_ma_high;
++	int temp_cold_fastchg_current_ma_low;
++	int pd_temp_cold_fastchg_current_ma_high;
++	int pd_temp_cold_fastchg_current_ma_low;
++	int qc_temp_cold_fastchg_current_ma_high;
++	int qc_temp_cold_fastchg_current_ma_low;
++
++	int freeze_bat_decidegc; /*-10C*/
++	int temp_freeze_fastchg_current_ma;
++	int temp_freeze_fastchg_current_ma_high;
++	int temp_freeze_fastchg_current_ma_low;
++	int pd_temp_freeze_fastchg_current_ma_high;
++	int pd_temp_freeze_fastchg_current_ma_low;
++	int qc_temp_freeze_fastchg_current_ma_high;
++	int qc_temp_freeze_fastchg_current_ma_low;
++
++	int little_cold_bat_decidegc; /*0C*/
++	int temp_little_cold_vfloat_mv;
++	int temp_little_cold_fastchg_current_ma;
++	int temp_little_cold_fastchg_current_ma_high;
++	int temp_little_cold_fastchg_current_ma_low;
++	int pd_temp_little_cold_fastchg_current_ma_high;
++	int pd_temp_little_cold_fastchg_current_ma_low;
++	int qc_temp_little_cold_fastchg_current_ma_high;
++	int qc_temp_little_cold_fastchg_current_ma_low;
++	int cool_bat_decidegc; /*5C*/
++	int temp_cool_vfloat_mv;
++	int temp_cool_fastchg_current_ma_high;
++	int temp_cool_fastchg_current_ma_low;
++	int pd_temp_cool_fastchg_current_ma_high;
++	int pd_temp_cool_fastchg_current_ma_low;
++	int qc_temp_cool_fastchg_current_ma_high;
++	int qc_temp_cool_fastchg_current_ma_low;
++	int little_cool_bat_decidegc; /*12C*/
++	int temp_little_cool_vfloat_mv;
++	int temp_little_cool_fastchg_current_ma;
++	int temp_little_cool_fastchg_current_ma_high;
++	int temp_little_cool_fastchg_current_ma_low;
++	int pd_temp_little_cool_fastchg_current_ma;
++	int pd_temp_little_cool_fastchg_current_ma_high;
++	int pd_temp_little_cool_fastchg_current_ma_low;
++	int qc_temp_little_cool_fastchg_current_ma;
++	int qc_temp_little_cool_fastchg_current_ma_high;
++	int qc_temp_little_cool_fastchg_current_ma_low;
++	int normal_bat_decidegc; /*16C*/
++	int temp_normal_fastchg_current_ma;
++	int temp_normal_fastchg_current_ma_high;
++	int temp_normal_fastchg_current_ma_low;
++	int pd_temp_normal_fastchg_current_ma;
++	int pd_temp_normal_fastchg_current_ma_high;
++	int pd_temp_normal_fastchg_current_ma_low;
++	int qc_temp_normal_fastchg_current_ma;
++
++	int normal_phase1_bat_decidegc; /* 16C ~ 22C */
++	int temp_normal_phase1_vfloat_mv;
++	int temp_normal_phase1_fastchg_current_ma;
++	int normal_phase2_bat_decidegc; /* 22C ~ 34C */
++	int temp_normal_phase2_vfloat_mv;
++	int temp_normal_phase2_fastchg_current_ma_high;
++	int temp_normal_phase2_fastchg_current_ma_low;
++	int normal_phase3_bat_decidegc; /* 34 ~ 37C */
++	int temp_normal_phase3_vfloat_mv;
++	int temp_normal_phase3_fastchg_current_ma_high;
++	int temp_normal_phase3_fastchg_current_ma_low;
++	int normal_phase4_bat_decidegc; /* 37C ~ 40C */
++	int temp_normal_phase4_vfloat_mv;
++	int temp_normal_phase4_fastchg_current_ma_high;
++	int temp_normal_phase4_fastchg_current_ma_low;
++	int normal_phase5_bat_decidegc; /* 40C ~ 42C */
++	int temp_normal_phase5_vfloat_mv;
++	int temp_normal_phase5_fastchg_current_ma;
++	int normal_phase6_bat_decidegc; /*42C_45C*/
++	int temp_normal_phase6_vfloat_mv;
++	int temp_normal_phase6_fastchg_current_ma;
++
++	int temp_normal_vfloat_mv;
++	int warm_bat_decidegc; /*45C*/
++	int temp_warm_vfloat_mv;
++	int temp_warm_fastchg_current_ma;
++	int temp_warm_fastchg_current_ma_led_on;
++	int pd_temp_warm_fastchg_current_ma;
++	int qc_temp_warm_fastchg_current_ma;
++	int hot_bat_decidegc; /*53C*/
++	int non_standard_vfloat_mv;
++	int non_standard_fastchg_current_ma;
++	int max_chg_time_sec;
++	int charger_hv_thr;
++	int charger_recv_thr;
++	int charger_lv_thr;
++	int vbatt_full_thr;
++	int vbatt_hv_thr;
++	int vfloat_step_mv;
++	int vfloat_sw_set;
++	int vfloat_over_counts;
++	int non_standard_vfloat_sw_limit; /*sw full*/
++	int cold_vfloat_sw_limit;
++	int little_cold_vfloat_sw_limit;
++	int cool_vfloat_sw_limit;
++	int little_cool_vfloat_sw_limit;
++	int normal_vfloat_sw_limit;
++	int warm_vfloat_sw_limit;
++	int led_high_bat_decidegc; /*>=37C*/
++	int led_high_bat_decidegc_antishake;
++	int input_current_led_ma_high;
++	int led_warm_bat_decidegc; /*35C*/
++	int led_warm_bat_decidegc_antishake;
++	int input_current_led_ma_warm;
++	int input_current_led_ma_normal; /*<35c*/
++	int short_c_bat_vfloat_mv;
++	int short_c_bat_fastchg_current_ma;
++	int short_c_bat_vfloat_sw_limit;
++	bool sw_vfloat_over_protect_enable; /*vfloat over check*/
++	int non_standard_vfloat_over_sw_limit;
++	int cold_vfloat_over_sw_limit;
++	int little_cold_vfloat_over_sw_limit;
++	int cool_vfloat_over_sw_limit;
++	int little_cool_vfloat_over_sw_limit;
++	int normal_vfloat_over_sw_limit;
++	int warm_vfloat_over_sw_limit;
++	int normal_vterm_hw_inc;
++	int non_normal_vterm_hw_inc;
++	int vbatt_pdqc_to_5v_thr;
++	int vbatt_pdqc_to_9v_thr;
++	int tbatt_pdqc_to_5v_thr;
++	int tbatt_pdqc_to_9v_thr;
++	int ff1_normal_fastchg_ma;
++	int ff1_warm_fastchg_ma;
++	int ff1_exit_step_ma; /*<=35C,700ma*/
++	int ff1_warm_exit_step_ma;
++	int sub_ff1_exit_step_ma; /*<=35C,700ma*/
++	int sub_ff1_warm_exit_step_ma;
++	int ffc2_temp_low_decidegc; /*<16C*/
++	int ffc2_temp_high_decidegc; /*>=40C*/
++	int ffc2_warm_fastchg_ma; /*35~40C,750ma	*/
++	int ffc2_temp_warm_decidegc; /*35C*/
++	int ffc2_normal_fastchg_ma; /*<=35C,700ma*/
++	int ffc2_exit_step_ma; /*<=35C,700ma*/
++	int ffc2_warm_exit_step_ma;
++	int sub_ffc2_exit_step_ma; /*<=35C*/
++	int sub_ffc2_warm_exit_step_ma;
++	int ffc1_normal_vfloat_sw_limit; /* 4.45V */
++	int ffc1_warm_vfloat_sw_limit;
++	int ffc2_normal_vfloat_sw_limit;
++	int ffc2_warm_vfloat_sw_limit;
++	int ffc_temp_normal_vfloat_mv; /* 4.5v */
++	int ffc2_temp_warm_vfloat_mv;
++	int ffc_temp_warm_vfloat_mv;
++	int ffc1_temp_normal_vfloat_mv; /* 4.5v */
++	int ffc2_temp_normal_vfloat_mv; /* 4.5v */
++	int ffc_normal_vfloat_over_sw_limit; /* 4.5v */
++	int ffc_warm_vfloat_over_sw_limit;
++	int ffc1_normal_vfloat_over_sw_limit;		/* 4.5V */
++	int ffc2_normal_vfloat_over_sw_limit;		/* 4.5V */
++	int default_ffc1_normal_vfloat_sw_limit;
++	int default_ffc1_warm_vfloat_sw_limit;
++	int default_ffc2_normal_vfloat_sw_limit;
++	int default_ffc2_warm_vfloat_sw_limit;
++	int default_iterm_ma; /*16~45 default value*/
++	int default_sub_iterm_ma; /*16~45 default value*/
++	int default_temp_normal_fastchg_current_ma;
++	int default_normal_vfloat_sw_limit;
++	int default_temp_normal_vfloat_mv;
++	int default_normal_vfloat_over_sw_limit;
++	int default_temp_little_cool_fastchg_current_ma; /* 12 ~ 16 */
++	int default_little_cool_vfloat_sw_limit;
++	int default_temp_little_cool_vfloat_mv;
++	int default_little_cool_vfloat_over_sw_limit;
++	int default_temp_little_cool_fastchg_current_ma_high;
++	int default_temp_little_cool_fastchg_current_ma_low;
++	int default_temp_little_cold_fastchg_current_ma_high; /* 0 ~ 5 */
++	int default_temp_little_cold_fastchg_current_ma_low;
++	int default_temp_cold_fastchg_current_ma_high;
++	int default_temp_cold_fastchg_current_ma_low;
++	int default_temp_cool_fastchg_current_ma_high; /* 5 ~ 12 */
++	int default_temp_cool_fastchg_current_ma_low;
++	int default_temp_warm_fastchg_current_ma; /* 44 ~ 53 */
++	int default_input_current_charger_ma;
++};
++
++struct oplus_chg_chip {
++	struct delayed_work check_pd_svooc_work;
++
++	bool check_pd_svooc_complete;
++	int pd_curr_max;
++	int pd_svooc;
++	int pd_chging;
++	int pd_volt;
++	int pps_to_pd_chging;
++
++	bool usbtemp_wq_init_finished;
++	bool wireless_support;
++	bool wpc_no_chargerpump;
++	bool charger_exist;
++	bool pre_charger_exist;
++	int charger_type;
++	int charger_subtype;
++	int real_charger_type;
++	int charger_volt;
++	int charger_volt_pre;
++	int charger_current_pre;
++	int sw_full_count;
++	bool sw_full;
++	bool hw_full_by_sw;
++	bool hw_full;
++	bool rechg_soc_en;
++	bool uisoc_down_in_full;
++	bool rechg_now;
++	int rechg_soc;
++	int sw_sub_batt_full_count;
++	bool sw_sub_batt_full;
++	bool hw_sub_batt_full_by_sw;
++	bool hw_sub_batt_full;
++
++	int batt_volt;
++	int vbatt_num;
++	int batt_volt_max;
++	int batt_volt_min;
++
++	bool authenticate;
++	bool hmac;
++
++	bool otg_online;
++	bool otg_switch;
++	bool ui_otg_switch;
++	int mmi_chg;
++
++	bool is_abnormal_adapter;
++
++	int voocphy_support;
++	bool adsp_notify_ap_suspend;
++
++	bool pd_disable;
++	bool support_wd0;
++
++	struct oplus_chg_limits limits;
++};
++
++struct vooc_chip {
++	int pcb_version;
++	bool allow_reading;
++	bool fastchg_started;
++	bool fastchg_ing;
++	bool fastchg_allow;
++	bool fastchg_to_normal;
++	bool fastchg_to_warm;
++	bool fastchg_to_warm_full;
++	bool fastchg_low_temp_full;
++	bool btb_temp_over;
++	bool fastchg_dummy_started;
++	bool need_to_up;
++	bool have_updated;
++	bool mcu_update_ing;
++	bool mcu_update_ing_fix;
++	bool mcu_boot_by_gpio;
++	const unsigned char *firmware_data;
++	unsigned int fw_data_count;
++	int fw_mcu_version;
++	int fw_data_version;
++	int adapter_update_real;
++	int adapter_update_report;
++	int dpdm_switch_mode;
++	bool support_vooc_by_normal_charger_path;
++	bool reset_adapter;
++};
++
++struct voocphy_manager {
++	bool voocphy_dual_cp_support;
++	bool voocphy_bidirect_cp_support;
++	bool external_gauge_support;
++	bool version_judge_support;
++	bool impedance_calculation_newmethod;
++	bool record_fastchg_end_soc;
++
++	int batt_temp_plugin; //batt_temp at plugin
++	int batt_soc_plugin; //batt_soc at plugin
++	bool adapter_rand_start; //adapter checksum need start;
++	bool adapter_check_ok;
++	bool fastchg_allow;
++	bool start_vaild_frame;
++	bool ask_bat_model_finished;
++	bool reply_bat_model_end;
++	bool ask_vol_again;
++	bool ignore_first_frame;
++	bool ask_vooc3_detect;
++	bool force_2a;
++	bool force_2a_flag;
++	bool force_3a;
++	bool force_3a_flag;
++	bool btb_temp_over;
++	bool btb_err_first;
++	bool vbatt_ovp_status;
++	bool usb_bad_connect;
++	bool fastchg_ing;
++	bool fastchg_dummy_start;
++	bool fastchg_start;
++	bool fastchg_to_normal;
++	bool fastchg_to_warm;
++	bool adspvoocphy_fastchg_start;
++	bool fastchg_to_warm_full;
++	int fast_chg_type;
++	int last_fast_chg_type;
++	bool fastchg_err_commu;
++	bool fastchg_reactive;
++	bool fastchg_real_allow;
++	bool fastchg_commu_stop;
++	bool fastchg_check_stop;
++	bool fastchg_monitor_stop;
++	bool fastchg_commu_ing;
++	bool vooc_move_head;
++	bool copycat_vooc_adapter;
++	bool user_exit_fastchg;
++	unsigned char fastchg_stage;
++	bool fastchg_need_reset;
++	bool fastchg_recovering;
++	unsigned int fastchg_recover_cnt;
++
++	int vooc_vbus_status;
++	int vbus_vbatt;
++	int adapter_type;
++	unsigned int fastchg_notify_status;
+ };
+ 
+ struct battery_chg_dev {
++	struct device *dev;
++
+ 	struct qcom_battmgr *battmgr;
+ 
+ 	enum oplus_battmgr_variant variant;
+ 
++	struct oplus_chg_chip *chip;
++	struct voocphy_manager *vooc_chip;
+ 	struct oplus_opcode oplus;
+ 	struct oplus_battmgr_usb usb;
++	struct oplus_custom_gpio_pinctrl oplus_custom_gpio;
++
++	struct oplus_chg_mod *usb_ocm;
+ 
+ 	u32 thermal_fcc_ua;
+ 	u32 restrict_fcc_ua;
+@@ -365,10 +810,12 @@ struct battery_chg_dev {
+ 	struct delayed_work adsp_crash_recover_work;
+ 	struct delayed_work crash_track_work;
+ 	struct delayed_work voocphy_enable_check_work;
++	struct delayed_work adsp_voocphy_enable_check_work;
+ 	struct delayed_work otg_vbus_enable_work;
+ 	struct delayed_work otg_status_check_work;
+ 	struct delayed_work vbus_adc_enable_work;
+ 	struct delayed_work plugin_irq_work;
++	struct delayed_work usb_type_work;
+ 	struct delayed_work recheck_input_current_work;
+ 	struct delayed_work unsuspend_usb_work;
+ 	struct delayed_work oem_lcm_en_check_work;
+@@ -385,6 +832,8 @@ struct battery_chg_dev {
+ 	struct delayed_work ufcs_reset_work;
+ 	struct delayed_work update_common_charge_flag_work;
+ 	struct delayed_work check_abnormal_usbin_status_work;
++	struct delayed_work adsp_voocphy_err_work;
++	struct delayed_work chg_status_send_work;
+ 	int abnormal_usbin_count;
+ 	struct delayed_work reverse_chg_svid_check_work;
+ 	struct delayed_work source_pdo_check_work;
+@@ -457,7 +906,6 @@ struct battery_chg_dev {
+ 	bool cid_status;
+ 	bool force_svooc;
+ 
+-	struct delayed_work adsp_voocphy_err_work;
+ 	struct delayed_work pd_type_check_work;
+ 	bool status_wake_lock_on;
+ 	bool pd_type_checked;
+@@ -469,105 +917,6 @@ struct battery_chg_dev {
+ 
+ };
+ 
+-struct oplus_chip {
+-	bool check_pd_svooc_complete;
+-	int pd_curr_max;
+-	int pd_svooc;
+-	int pd_chging;
+-	int pd_volt;
+-	int pps_to_pd_chging;
+-
+-	int charger_type;
+-
+-	bool is_abnormal_adapter;
+-
+-	int voocphy_support;
+-};
+-
+-struct vooc_chip {
+-	int pcb_version;
+-	bool allow_reading;
+-	bool fastchg_started;
+-	bool fastchg_ing;
+-	bool fastchg_allow;
+-	bool fastchg_to_normal;
+-	bool fastchg_to_warm;
+-	bool fastchg_to_warm_full;
+-	bool fastchg_low_temp_full;
+-	bool btb_temp_over;
+-	bool fastchg_dummy_started;
+-	bool need_to_up;
+-	bool have_updated;
+-	bool mcu_update_ing;
+-	bool mcu_update_ing_fix;
+-	bool mcu_boot_by_gpio;
+-	const unsigned char *firmware_data;
+-	unsigned int fw_data_count;
+-	int fw_mcu_version;
+-	int fw_data_version;
+-	int adapter_update_real;
+-	int adapter_update_report;
+-	int dpdm_switch_mode;
+-	bool support_vooc_by_normal_charger_path;
+-};
+-
+-struct voocphy_manager {
+-	bool voocphy_dual_cp_support;
+-	bool voocphy_bidirect_cp_support;
+-	bool external_gauge_support;
+-	bool version_judge_support;
+-	bool impedance_calculation_newmethod;
+-	bool record_fastchg_end_soc;
+-
+-	int batt_temp_plugin; //batt_temp at plugin
+-	int batt_soc_plugin; //batt_soc at plugin
+-	bool adapter_rand_start; //adapter checksum need start;
+-	bool adapter_check_ok;
+-	bool fastchg_allow;
+-	bool start_vaild_frame;
+-	bool ask_bat_model_finished;
+-	bool reply_bat_model_end;
+-	bool ask_vol_again;
+-	bool ignore_first_frame;
+-	bool ask_vooc3_detect;
+-	bool force_2a;
+-	bool force_2a_flag;
+-	bool force_3a;
+-	bool force_3a_flag;
+-	bool btb_temp_over;
+-	bool btb_err_first;
+-	bool vbatt_ovp_status;
+-	bool usb_bad_connect;
+-	bool fastchg_ing;
+-	bool fastchg_dummy_start;
+-	bool fastchg_start;
+-	bool fastchg_to_normal;
+-	bool fastchg_to_warm;
+-	bool adspvoocphy_fastchg_start;
+-	bool fastchg_to_warm_full;
+-	int fast_chg_type;
+-	int last_fast_chg_type;
+-	bool fastchg_err_commu;
+-	bool fastchg_reactive;
+-	bool fastchg_real_allow;
+-	bool fastchg_commu_stop;
+-	bool fastchg_check_stop;
+-	bool fastchg_monitor_stop;
+-	bool fastchg_commu_ing;
+-	bool vooc_move_head;
+-	bool copycat_vooc_adapter;
+-	bool user_exit_fastchg;
+-	unsigned char fastchg_stage;
+-	bool fastchg_need_reset;
+-	bool fastchg_recovering;
+-	unsigned int fastchg_recover_cnt;
+-
+-	int vooc_vbus_status;
+-	int vbus_vbatt;
+-	int adapter_type;
+-	unsigned int fastchg_notify_status;
+-};
+-
+ 
+ enum oplus_ap_message_id {
+ 	AP_MESSAGE_ACK,
+@@ -630,10 +979,29 @@ typedef enum {
+ 	UNKNOWN_GAUGE_TYPE,
+ } SCC_GAUGE_TYPE;
+ 
++enum oplus_power_supply_type {
++	POWER_SUPPLY_TYPE_USB_HVDCP = 13,		/* High Voltage DCP */
++	POWER_SUPPLY_TYPE_USB_HVDCP_3,		/* Efficient High Voltage DCP */
++	POWER_SUPPLY_TYPE_USB_HVDCP_3P5,	/* Efficient High Voltage DCP */
++	POWER_SUPPLY_TYPE_USB_FLOAT,		/* Floating charger */
++	POWER_SUPPLY_TYPE_USB_PD_SDP,		/* USB With PD Port*/
++};
++
+ enum oplus_power_supply_usb_type {
+ 	POWER_SUPPLY_USB_TYPE_PD_SDP = 17,		/* USB With PD Port*/
+ };
+ 
++typedef enum {
++	CHARGER_SUBTYPE_DEFAULT = 0,
++	CHARGER_SUBTYPE_FASTCHG_VOOC,
++	CHARGER_SUBTYPE_FASTCHG_SVOOC,
++	CHARGER_SUBTYPE_PD,
++	CHARGER_SUBTYPE_QC,
++	CHARGER_SUBTYPE_PPS,
++	CHARGER_SUBTYPE_UFCS,
++	CHARGER_SUBTYPE_PE20
++} OPLUS_CHARGER_SUBTYPE;
++
+ /* property ids */
+ enum battery_property_id {
+ 	BATT_STATUS,
+@@ -849,5 +1217,36 @@ enum {
+ 	PORTABLE_20W_3 = 0x36,
+ };
+ 
++enum {
++	QTI_POWER_SUPPLY_USB_TYPE_HVDCP = 0x80,
++	QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3,
++	QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3P5,
++};
++
++enum OTG_SCHEME {
++	OTG_SCHEME_CID,
++	OTG_SCHEME_CCDETECT_GPIO,
++	OTG_SCHEME_SWITCH,
++	OTG_SCHEME_UNDEFINE,
++};
++
++enum OTG_BOOST_SOURCE {
++	OTG_BOOST_SOURCE_PMIC,
++	OTG_BOOST_SOURCE_EXTERNAL,
++};
++
++enum OEM_MISC_CTL_CMD {
++	OEM_MISC_CTL_CMD_LCM_EN = 0,
++	OEM_MISC_CTL_CMD_LCM_25K = 2,
++	OEM_MISC_CTL_CMD_NCM_AUTO_MODE = 4,
++	OEM_MISC_CTL_CMD_VPH_TRACK_HIGH = 6,
++};
++
++enum {
++	PD_INACTIVE = 0,
++	PD_ACTIVE,
++	PD_PPS_ACTIVE,
++};
++
+ 
+ #endif /* _OPLUS_CHARGER_H_ */
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 111111111111..222222222222 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -94,14 +94,6 @@
+ #define CHARGE_CTRL_END_THR_MAX		100
+ #define CHARGE_CTRL_DELTA_SOC		5
+ 
+-struct qcom_battmgr_enable_request {
+-	struct pmic_glink_hdr hdr;
+-	__le32 battery_id;
+-	__le32 power_state;
+-	__le32 low_capacity;
+-	__le32 high_capacity;
+-};
+-
+ struct qcom_battmgr_property_request {
+ 	struct pmic_glink_hdr hdr;
+ 	__le32 battery;
+diff --git a/drivers/power/supply/qcom_battmgr.h b/drivers/power/supply/qcom_battmgr.h
+index 111111111111..222222222222 100644
+--- a/drivers/power/supply/qcom_battmgr.h
++++ b/drivers/power/supply/qcom_battmgr.h
+@@ -21,6 +21,14 @@ enum qcom_battmgr_unit {
+ 	QCOM_BATTMGR_UNIT_mAh = 1
+ };
+ 
++struct qcom_battmgr_enable_request {
++	struct pmic_glink_hdr hdr;
++	__le32 battery_id;
++	__le32 power_state;
++	__le32 low_capacity;
++	__le32 high_capacity;
++};
++
+ struct qcom_battmgr_message {
+ 	struct pmic_glink_hdr hdr;
+ 	union {
+-- 
+Armbian
+
