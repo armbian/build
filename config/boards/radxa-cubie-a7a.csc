@@ -5,11 +5,11 @@ BOARD_VENDOR="radxa"
 BOARDFAMILY="sun60iw2"
 BOARD_MAINTAINER=""
 INTRODUCED="2026"
-KERNEL_TARGET="vendor,edge"
-KERNEL_TEST_TARGET="vendor,edge"
+KERNEL_TARGET="current,vendor"
+KERNEL_TEST_TARGET="current"
 IMAGE_PARTITION_TABLE="msdos"
 
-BOOTCONFIG_EDGE="radxa_cubie_a7a_defconfig"
+BOOTCONFIG="radxa_cubie_a7a_defconfig"
 BOOT_FDT_FILE="allwinner/sun60i-a733-cubie-a7a.dtb"
 
 # Open-source GPU: the in-tree drm/imagination driver (AW_DRM_POWERVR) uses

@@ -1,0 +1,117 @@
+From e653893677288fc7c2d1bdae36f6ad6f6a45aa07 Mon Sep 17 00:00:00 2001
+From: Jernej Skrabec <jernej.skrabec@gmail.com>
+Date: Wed, 2 Sep 2026 19:35:06 +0200
+Subject: [PATCH 040/211] pinctrl: sunxi: a733: fix the GPIO withstand voltage
+ encoding
+
+The A733 GPIO_POW_MOD_SEL register uses a two bit field per bank:
+0b10 (or 0b00) selects the 3.3V input thresholds, 0b11 selects 1.8V and
+0b01 enables automatic detection. The driver treated it like the one bit
+per bank register of the older SoCs, so the bank fields ended up with
+values that belong to other banks: on the Cubie A7A the 3.3V PB bank was
+switched to 1.8V thresholds while the 1.8V PC bank stayed at 3.3V.
+
+Add a bias voltage variant for the two bit layout and use it for the A733
+main PIO and for the A733 R-PIO, which shares the A523 R-PIO driver.
+
+Signed-off-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+---
+ drivers/pinctrl/sunxi/pinctrl-sun55i-a523-r.c | 24 +++++++++++++++----
+ drivers/pinctrl/sunxi/pinctrl-sun60i-a733.c   |  2 +-
+ drivers/pinctrl/sunxi/pinctrl-sunxi.c         | 11 +++++++++
+ drivers/pinctrl/sunxi/pinctrl-sunxi.h         |  5 ++++
+ 4 files changed, 37 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/pinctrl/sunxi/pinctrl-sun55i-a523-r.c b/drivers/pinctrl/sunxi/pinctrl-sun55i-a523-r.c
+index cffc1e53eef1..200c289809ea 100644
+--- a/drivers/pinctrl/sunxi/pinctrl-sun55i-a523-r.c
++++ b/drivers/pinctrl/sunxi/pinctrl-sun55i-a523-r.c
+@@ -30,17 +30,33 @@ static struct sunxi_pinctrl_desc a523_r_pinctrl_data = {
+ 	.pin_base = PL_BASE,
+ };
+ 
++static struct sunxi_pinctrl_desc a733_r_pinctrl_data = {
++	.irq_banks = ARRAY_SIZE(a523_r_irq_bank_map),
++	.irq_bank_map = a523_r_irq_bank_map,
++	.io_bias_cfg_variant = BIAS_VOLTAGE_PIO_POW_MODE_SEL_2BIT,
++	.pin_base = PL_BASE,
++};
++
+ static int a523_r_pinctrl_probe(struct platform_device *pdev)
+ {
++	struct sunxi_pinctrl_desc *desc;
++
++	desc = (struct sunxi_pinctrl_desc *)of_device_get_match_data(&pdev->dev);
++
+ 	return sunxi_pinctrl_dt_table_init(pdev, a523_r_nr_bank_pins,
+-					   a523_r_irq_bank_muxes,
+-					   &a523_r_pinctrl_data,
++					   a523_r_irq_bank_muxes, desc,
+ 					   SUNXI_PINCTRL_NCAT2_REG_LAYOUT);
+ }
+ 
+ static const struct of_device_id a523_r_pinctrl_match[] = {
+-	{ .compatible = "allwinner,sun55i-a523-r-pinctrl", },
+-	{ .compatible = "allwinner,sun60i-a733-r-pinctrl", },
++	{
++		.compatible = "allwinner,sun55i-a523-r-pinctrl",
++		.data = &a523_r_pinctrl_data,
++	},
++	{
++		.compatible = "allwinner,sun60i-a733-r-pinctrl",
++		.data = &a733_r_pinctrl_data,
++	},
+ 	{}
+ };
+ 
+diff --git a/drivers/pinctrl/sunxi/pinctrl-sun60i-a733.c b/drivers/pinctrl/sunxi/pinctrl-sun60i-a733.c
+index 1eafbf2ab3c9..4fb5b1090a01 100644
+--- a/drivers/pinctrl/sunxi/pinctrl-sun60i-a733.c
++++ b/drivers/pinctrl/sunxi/pinctrl-sun60i-a733.c
+@@ -24,7 +24,7 @@ static const u8 a733_irq_bank_muxes[SUNXI_PINCTRL_MAX_BANKS] =
+ static struct sunxi_pinctrl_desc a733_pinctrl_data = {
+ 	.irq_banks = 10,
+ 	.irq_read_needs_mux = true,
+-	.io_bias_cfg_variant = BIAS_VOLTAGE_PIO_POW_MODE_SEL,
++	.io_bias_cfg_variant = BIAS_VOLTAGE_PIO_POW_MODE_SEL_2BIT,
+ };
+ 
+ static int a733_pinctrl_probe(struct platform_device *pdev)
+diff --git a/drivers/pinctrl/sunxi/pinctrl-sunxi.c b/drivers/pinctrl/sunxi/pinctrl-sunxi.c
+index b0e4d5f20fb0..643bcbe779e7 100644
+--- a/drivers/pinctrl/sunxi/pinctrl-sunxi.c
++++ b/drivers/pinctrl/sunxi/pinctrl-sunxi.c
+@@ -795,6 +795,17 @@ static int sunxi_pinctrl_set_io_bias_cfg(struct sunxi_pinctrl *pctl,
+ 		       pctl->membase + pctl->pow_mod_sel_offset);
+ 		raw_spin_unlock_irqrestore(&pctl->lock, flags);
+ 		return 0;
++	case BIAS_VOLTAGE_PIO_POW_MODE_SEL_2BIT:
++		/* 0b10 selects 3.3V, 0b11 selects 1.8V, 0b01 auto-detection */
++		val = uV <= 1800000 ? 3 : 2;
++
++		raw_spin_lock_irqsave(&pctl->lock, flags);
++		reg = readl(pctl->membase + pctl->pow_mod_sel_offset);
++		reg &= ~(3 << (2 * bank));
++		writel(reg | val << (2 * bank),
++		       pctl->membase + pctl->pow_mod_sel_offset);
++		raw_spin_unlock_irqrestore(&pctl->lock, flags);
++		return 0;
+ 	default:
+ 		return -EINVAL;
+ 	}
+diff --git a/drivers/pinctrl/sunxi/pinctrl-sunxi.h b/drivers/pinctrl/sunxi/pinctrl-sunxi.h
+index 8a1da7bc6bd7..0b767e3cda23 100644
+--- a/drivers/pinctrl/sunxi/pinctrl-sunxi.h
++++ b/drivers/pinctrl/sunxi/pinctrl-sunxi.h
+@@ -133,6 +133,11 @@ enum sunxi_desc_bias_voltage {
+ 	 */
+ 	BIAS_VOLTAGE_PIO_POW_MODE_CTL,
+ 	BIAS_VOLTAGE_PIO_POW_MODE_CTL_INV,
++	/*
++	 * Bias voltage is set through PIO_POW_MOD_SEL_REG, with a
++	 * two bit field per bank, as seen on the A733 SoC.
++	 */
++	BIAS_VOLTAGE_PIO_POW_MODE_SEL_2BIT,
+ };
+ 
+ struct sunxi_desc_function {
