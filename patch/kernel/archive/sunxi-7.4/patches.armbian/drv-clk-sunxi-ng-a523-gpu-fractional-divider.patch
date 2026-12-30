@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shivam Maurya <54358380+shvmm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:30:00 +0530
+Subject: clk: sunxi-ng: a523: fix the fractional GPU divider
+
+The GPU runs at parent * (16 - M) / 16. A 150 MHz request
+previously ran at 487.5 MHz on the Radxa Cubie A5E.
+Keep the clock inside the requested limit during parent changes.
+
+Assisted-by: OpenAI Codex
+---
+diff --git a/drivers/clk/sunxi-ng/ccu-sun55i-a523.c b/drivers/clk/sunxi-ng/ccu-sun55i-a523.c
+index 91a00d0..be58c0f 100644
+--- a/drivers/clk/sunxi-ng/ccu-sun55i-a523.c
++++ b/drivers/clk/sunxi-ng/ccu-sun55i-a523.c
+@@ -455,6 +455,114 @@ static const struct clk_hw *gpu_parents[] = {
+ };
+ static const u8 gpu_parents_table[] = { 0, 2, 3, 4, 5 };
+ 
++/* GPU_CLK[3:0] removes M out of every 16 parent cycles. */
++static unsigned long gpu_rate(unsigned long parent, u32 m)
++{
++	return mul_u64_u32_div(parent, 16 - m, 16);
++}
++
++static unsigned long gpu_recalc_rate(struct clk_hw *hw, unsigned long parent)
++{
++	struct ccu_common *cc = &hw_to_ccu_div(hw)->common;
++
++	return gpu_rate(parent, readl(cc->base + cc->reg) & GENMASK(3, 0));
++}
++
++static int gpu_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
++{
++	unsigned long best = 0;
++	unsigned int i, m;
++
++	for (i = 0; i < clk_hw_get_num_parents(hw); i++) {
++		struct clk_hw *p = clk_hw_get_parent_by_index(hw, i);
++		unsigned long parent = clk_hw_get_rate(p);
++
++		for (m = 0; m < 16; m++) {
++			unsigned long rate = gpu_rate(parent, m);
++
++			if (rate > req->rate || rate > req->max_rate ||
++			    rate < req->min_rate || rate <= best)
++				continue;
++
++			best = rate;
++			req->best_parent_hw = p;
++			req->best_parent_rate = parent;
++			break;
++		}
++	}
++	if (!best)
++		return -EINVAL;
++
++	req->rate = best;
++	return 0;
++}
++
++static int gpu_set_rate_and_parent(struct clk_hw *hw, unsigned long rate,
++				   unsigned long parent, u8 index)
++{
++	struct ccu_common *cc = &hw_to_ccu_div(hw)->common;
++	unsigned long flags;
++	u32 val, m;
++
++	for (m = 0; m < 16; m++)
++		if (gpu_rate(parent, m) == rate)
++			break;
++	if (m == 16 || index >= ARRAY_SIZE(gpu_parents_table))
++		return -EINVAL;
++
++	/* Change both fields together to avoid a transient overspeed. */
++	spin_lock_irqsave(cc->lock, flags);
++	val = readl(cc->base + cc->reg);
++	val &= ~(GENMASK(26, 24) | GENMASK(3, 0));
++	val |= (gpu_parents_table[index] << 24) | m;
++	writel(val, cc->base + cc->reg);
++	spin_unlock_irqrestore(cc->lock, flags);
++
++	return 0;
++}
++
++static int gpu_set_rate(struct clk_hw *hw, unsigned long rate, unsigned long parent)
++{
++	return gpu_set_rate_and_parent(hw, rate, parent, ccu_div_ops.get_parent(hw));
++}
++
++static int gpu_enable(struct clk_hw *hw)
++{
++	return ccu_div_ops.enable(hw);
++}
++
++static void gpu_disable(struct clk_hw *hw)
++{
++	ccu_div_ops.disable(hw);
++}
++
++static int gpu_is_enabled(struct clk_hw *hw)
++{
++	return ccu_div_ops.is_enabled(hw);
++}
++
++static u8 gpu_get_parent(struct clk_hw *hw)
++{
++	return ccu_div_ops.get_parent(hw);
++}
++
++static int gpu_set_parent(struct clk_hw *hw, u8 index)
++{
++	return ccu_div_ops.set_parent(hw, index);
++}
++
++static const struct clk_ops gpu_ops = {
++	.enable = gpu_enable,
++	.disable = gpu_disable,
++	.is_enabled = gpu_is_enabled,
++	.get_parent = gpu_get_parent,
++	.set_parent = gpu_set_parent,
++	.determine_rate = gpu_determine_rate,
++	.recalc_rate = gpu_recalc_rate,
++	.set_rate = gpu_set_rate,
++	.set_rate_and_parent = gpu_set_rate_and_parent,
++};
++
+ static struct ccu_div gpu_clk = {
+ 	.enable		= BIT(31),
+ 	.div		= _SUNXI_CCU_DIV(0, 4),
+@@ -462,7 +570,7 @@ static struct ccu_div gpu_clk = {
+ 	.common		= {
+ 		.reg		= 0x670,
+ 		.hw.init	= CLK_HW_INIT_PARENTS_HW("gpu", gpu_parents,
+-							 &ccu_div_ops, 0),
++							 &gpu_ops, 0),
+ 	},
+ };
+ 
