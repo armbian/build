@@ -81,7 +81,7 @@ function artifact_uboot_prepare_version() {
 	declare -a extension_hooks_to_hash=(
 		"post_uboot_custom_postprocess" "fetch_sources_tools" "fetch_custom_uboot" "build_custom_uboot"
 		"pre_config_uboot_target" "post_config_uboot_target" "pre_package_uboot_image"
-		"check_uboot_produced_binary_file"
+		"check_uboot_produced_binary_file" "uboot_boot_order"
 	)
 	declare -a extension_hooks_hashed=("$(dump_extension_method_sources_functions "${extension_hooks_to_hash[@]}")")
 	declare hash_hooks="undetermined"
@@ -119,6 +119,8 @@ function artifact_uboot_prepare_version() {
 	# UBOOT_HASH_EXTRA when the blob changes to force a repackage. Appended ONLY when
 	# set, so boards that don't use it keep their exact previous version (no churn).
 	[[ -n "${UBOOT_HASH_EXTRA:-}" ]] && vars_to_hash+=("${UBOOT_HASH_EXTRA}")
+	# The user's boot order for u-boot.
+	[[ -n "${UBOOT_BOOT_ORDER:-}" ]] && vars_to_hash+=("${UBOOT_BOOT_ORDER}")
 	# Disk roles the board's u-boot loads /boot from, shipped in platform_install.sh for armbian-install.
 	[[ -n "${BOOTLOADER_BOOTS_FROM:-}" ]] && vars_to_hash+=("${BOOTLOADER_BOOTS_FROM}")
 	# SPI images for armbian-install: default, and for a SATA install target.

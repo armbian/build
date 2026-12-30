@@ -216,6 +216,10 @@ function compile_uboot_target() {
 		"KCFLAGS=-fdiagnostics-color=always" \
 		pipetty make "${CTHREADS}" "olddefconfig" "${cross_compile}"
 
+	declare uboot_boot_order=""
+	determine_uboot_boot_order
+	write_uboot_boot_order_to_env_file
+
 	if [[ "${UBOOT_CONFIGURE:-"no"}" == "yes" ]]; then
 		display_alert "Saving pre-config u-boot defconfig" "UBOOT_CONFIGURE=yes; experimental" "warn"
 		run_host_command_logged make savedefconfig
@@ -281,6 +285,7 @@ function compile_uboot_target() {
 	display_alert "${uboot_prefix}built u-boot target" "${version} in $((SECONDS - ts)) seconds" "info"
 
 	report_uboot_spl_size_usage
+	check_uboot_boot_order_in_binary
 
 	# Save a defconfig, as that will be included as reference in the .deb package
 	# Do not fail here; some very (very!) old u-boots like 2011 do not have 'savedefconfig'
@@ -330,6 +335,51 @@ function compile_uboot_target() {
 
 	display_alert "${uboot_prefix}Done with u-boot target" "${version} ${target_make}"
 	return 0
+}
+
+# Sets uboot_boot_order, declared by the caller. Empty means: keep the order U-Boot has.
+function determine_uboot_boot_order() {
+	uboot_boot_order="${UBOOT_BOOT_ORDER:-}"
+	if [[ -z "${uboot_boot_order}" ]]; then
+		call_extension_method "uboot_boot_order" <<- 'UBOOT_BOOT_ORDER'
+			*set the order in which U-Boot looks for a system to boot*
+			Set `uboot_boot_order` to a space-separated list of U-Boot `boot_targets`, e.g. "mmc usb scsi pxe dhcp".
+			Called once per u-boot target; `target_patchdir` tells the targets of one board apart.
+			Not called when the user sets `UBOOT_BOOT_ORDER`.
+		UBOOT_BOOT_ORDER
+	fi
+
+	declare -a boot_targets=()
+	read -r -a boot_targets <<< "${uboot_boot_order}"
+	uboot_boot_order="${boot_targets[*]}"
+}
+
+# U-Boot builds its default environment from this file; the last assignment in it wins.
+function write_uboot_boot_order_to_env_file() {
+	[[ -n "${uboot_boot_order}" ]] || return 0
+	declare vendor board env_name env_file
+	vendor="$(sed -n 's/^CONFIG_SYS_VENDOR="\(.*\)"$/\1/p' .config)"
+	board="$(sed -n 's/^CONFIG_SYS_BOARD="\(.*\)"$/\1/p' .config)"
+	env_name="$(sed -n 's/^CONFIG_ENV_SOURCE_FILE="\(.*\)"$/\1/p' .config)"
+	[[ -n "${board}" ]] || exit_with_error "Can't set the u-boot boot order: no CONFIG_SYS_BOARD" "${BOOTCONFIG}"
+	env_file="board/${vendor:+"${vendor}/"}${board}/${env_name:-"${board}"}.env"
+
+	display_alert "${uboot_prefix}Setting u-boot boot order" "'${uboot_boot_order}' in ${env_file}" "info"
+	mkdir -p "${env_file%/*}"
+	printf '\nboot_targets=%s\n' "${uboot_boot_order}" >> "${env_file}"
+}
+
+# Some u-boot headers set boot_targets too, and override the env file.
+function check_uboot_boot_order_in_binary() {
+	[[ -n "${uboot_boot_order}" ]] || return 0
+	declare built_order
+	declare -a boot_targets=()
+	built_order="$(strings -n 4 u-boot | sed -n 's/^boot_targets=//p' | tail -n 1)"
+	read -r -a boot_targets <<< "${built_order}"
+	if [[ "${boot_targets[*]}" != "${uboot_boot_order}" ]]; then
+		exit_with_error "u-boot did not take the boot order '${uboot_boot_order}'" "it has '${built_order}'"
+	fi
+	display_alert "${uboot_prefix}Checked u-boot boot order" "${uboot_boot_order}" "info"
 }
 
 # Report SPL/TPL size against CONFIG_*_MAX_SIZE and CONFIG_*_SIZE_LIMIT. Warn when close.
