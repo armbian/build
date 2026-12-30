@@ -347,6 +347,8 @@ function do_main_configuration() {
 	[[ -z $EXTRA_BSP_NAME ]] && EXTRA_BSP_NAME=""
 	[[ -z $EXTRA_ROOTFS_MIB_SIZE ]] && EXTRA_ROOTFS_MIB_SIZE=0
 	[[ -z $CONSOLE_AUTOLOGIN ]] && CONSOLE_AUTOLOGIN="yes"
+	[[ -z $IMAGE_ONLINE_LOOKUPS ]] && IMAGE_ONLINE_LOOKUPS="yes" # "no": in the image, Armbian's scripts ask no external server on their own. The build itself: see OFFLINE_WORK
+	[[ "${IMAGE_ONLINE_LOOKUPS}" =~ ^(yes|no)$ ]] || exit_with_error "IMAGE_ONLINE_LOOKUPS must be yes or no" "${IMAGE_ONLINE_LOOKUPS}"
 
 	# single ext4 partition is the default and preferred configuration
 	#BOOTFS_TYPE=''
