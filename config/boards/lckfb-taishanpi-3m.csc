@@ -2,7 +2,7 @@
 BOARD_NAME="TaishanPi 3M"
 BOARD_VENDOR="jlclab"
 BOARDFAMILY="rk35xx"
-BOARD_MAINTAINER="gahingwoo"
+BOARD_MAINTAINER="JasonYANG170 gahingwoo"
 INTRODUCED="2026"
 BOOTCONFIG="lckfb-tspi-3m-rk3576_defconfig"
 KERNEL_TARGET="vendor,edge"
