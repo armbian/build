@@ -50,7 +50,16 @@ Recovery includes tools to inspect partitions and create or check FAT and ext4 f
 ## Update the installed loader
 
 `./compile.sh uboot BOARD=oneplus-kebab BRANCH=edge` builds the U-Boot deb.
-A complete image build also installs the `armbian-kebab-recovery` snapshot next to the loader.
+The complete image build installs `armbian-kebab-recovery-edge` and saves the deb in `output/debs`.
+The suffix identifies the kernel branch used to build recovery.
+Each branch provides the virtual package `armbian-kebab-recovery` and installs `/usr/lib/armbian-kebab-recovery/recovery.efi`.
+Install only one recovery branch at a time.
+
+Use APT to switch branches or replace the old `armbian-kebab-recovery` package.
+Pass the path to the desired branch deb to `sudo apt install`.
+If the old package depends on U-Boot, upgrade U-Boot in the same APT transaction.
+You can then switch U-Boot branches independently.
+
 On a running OnePlus 8T UEFI system, preview the target partition.
 
 ```sh

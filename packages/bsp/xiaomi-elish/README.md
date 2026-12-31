@@ -110,8 +110,16 @@ Partitioning and formatting remain manual.
 Recovery includes `parted`, `sfdisk`, `blkid`, `lsblk`, FAT/ext4 formatting and filesystem checks.
 Use `lsblk -o NAME,SIZE,TYPE,PARTLABEL` to identify the existing UFS layout first.
 
-The image build creates and installs an `armbian-elish-recovery` deb in `output/debs`.
-This package stores the recovery UKI beside the native U-Boot image.
+The complete image build installs `armbian-elish-recovery-edge` and saves the deb in `output/debs`.
+The suffix identifies the kernel branch used to build recovery.
+Each branch provides the virtual package `armbian-elish-recovery` and installs `/usr/lib/armbian-elish-recovery/recovery.efi`.
+Install only one recovery branch at a time.
+
+Use APT to switch branches or replace the old `armbian-elish-recovery` package.
+Pass the path to the desired branch deb to `sudo apt install`.
+If the old package depends on U-Boot, upgrade U-Boot in the same APT transaction.
+You can then switch U-Boot branches independently.
+
 Run `elish-install-uboot` without a path to bundle the installed loader and recovery payload.
 This mode requires an installed recovery payload.
 For older packages, the installer also checks the loader directory for `recovery.efi` or `recovery.itb`.
