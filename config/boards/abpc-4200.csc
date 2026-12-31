@@ -5,7 +5,7 @@ BOARDFAMILY="rockchip64"
 BOARD_MAINTAINER=""
 INTRODUCED="2022"
 BOOTCONFIG="abpc-4200-rk3399_defconfig"
-KERNEL_TARGET="current"
+KERNEL_TARGET="current,edge"
 KERNEL_TEST_TARGET="current"
 BOOT_FDT_FILE="rockchip/rk3399-abpc-4200.dtb"
 # The vendor loader on the eMMC starts an SD card only with this layout.
