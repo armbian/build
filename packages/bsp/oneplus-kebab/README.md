@@ -1,9 +1,9 @@
 # OnePlus 8T UEFI images
 
-Build the Debian Trixie image for the `edge` branch.
+Build the Debian Trixie image for the `current` branch.
 
 ```sh
-./compile.sh build BOARD=oneplus-kebab BRANCH=edge RELEASE=trixie BUILD_MINIMAL=yes BUILD_DESKTOP=no
+./compile.sh build BOARD=oneplus-kebab BRANCH=current RELEASE=trixie BUILD_MINIMAL=yes BUILD_DESKTOP=no
 ```
 
 The complete build publishes three images in `output/images`.
@@ -49,8 +49,8 @@ Recovery includes tools to inspect partitions and create or check FAT and ext4 f
 
 ## Update the installed loader
 
-`./compile.sh uboot BOARD=oneplus-kebab BRANCH=edge` builds the U-Boot deb.
-The complete image build installs `armbian-kebab-recovery-edge` and saves the deb in `output/debs`.
+`./compile.sh uboot BOARD=oneplus-kebab BRANCH=current` builds the U-Boot deb.
+The complete image build installs `armbian-kebab-recovery-current` and saves the deb in `output/debs`.
 The suffix identifies the kernel branch used to build recovery.
 Each branch provides the virtual package `armbian-kebab-recovery` and installs `/usr/lib/armbian-kebab-recovery/recovery.efi`.
 Install only one recovery branch at a time.
