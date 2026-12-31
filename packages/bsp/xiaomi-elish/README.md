@@ -60,7 +60,7 @@ The unified image uses the CSOT default DTB. ABL detection selects the actual pa
 Unknown panel identity falls back to CSOT. Verify both panels on hardware.
 
 The deb appears in `output/debs`; it includes the image, configuration, build metadata and installer.
-The installed image is `/usr/lib/linux-u-boot-edge-xiaomi-elish/u-boot-xiaomi-elish.img`.
+The installer reads `DIR` from `/usr/lib/u-boot/platform_install.sh` to locate `u-boot-xiaomi-elish.img`.
 The image build exports U-Boot with a recovery UKI beside the EFI and rootfs images in `output/images`.
 All three exports use the same version prefix and Armbian's compression and checksum settings.
 Decompress `<version>.u-boot.img` before using it.
@@ -114,7 +114,7 @@ The image build creates and installs an `armbian-elish-recovery` deb in `output/
 This package stores the recovery UKI beside the native U-Boot image.
 Run `elish-install-uboot` without a path to bundle the installed loader and recovery payload.
 This mode requires an installed recovery payload.
-The installer also accepts the FIT payload from older recovery packages.
+For older packages, the installer also checks the loader directory for `recovery.efi` or `recovery.itb`.
 The standalone `uboot` build creates the loader only; recovery also needs the image's kernel and userspace.
 Kernel upgrades leave the boot partition and recovery snapshot unchanged.
 Rebuild the complete image to refresh the snapshot, then explicitly install the new firmware.
