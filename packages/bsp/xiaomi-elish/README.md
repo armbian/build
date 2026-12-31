@@ -1,6 +1,6 @@
 # Elish UEFI images
 
-Use `BOARD=xiaomi-elish BRANCH=edge` for the Elish image.
+Use `BOARD=xiaomi-elish BRANCH=current` for the Elish image.
 The board configuration installs Elish dependencies, firmware hooks and services.
 The firmware hook includes firmware only.
 The initramfs module list includes `msm` and the `novatek-nvt-spi` touch driver.
@@ -46,11 +46,11 @@ For example, a 285 MiB ESP accepts the default 257 MiB image or `UEFISIZE=285`.
 A 256 MiB FAT32 image has too few clusters at this sector size. Do not truncate existing FAT images.
 Flashing a smaller filesystem leaves unused space at the partition's end. The device's GPT remains unchanged.
 
-The image build also builds and installs `linux-u-boot-xiaomi-elish-edge`.
+The image build also builds and installs `linux-u-boot-xiaomi-elish-current`.
 Build only the U-Boot package with:
 
 ```sh
-./compile.sh uboot BOARD=xiaomi-elish BRANCH=edge
+./compile.sh uboot BOARD=xiaomi-elish BRANCH=current
 ```
 
 Sources use the U-Boot `v2026.10` tag.
@@ -110,7 +110,7 @@ Partitioning and formatting remain manual.
 Recovery includes `parted`, `sfdisk`, `blkid`, `lsblk`, FAT/ext4 formatting and filesystem checks.
 Use `lsblk -o NAME,SIZE,TYPE,PARTLABEL` to identify the existing UFS layout first.
 
-The complete image build installs `armbian-elish-recovery-edge` and saves the deb in `output/debs`.
+The complete image build installs `armbian-elish-recovery-current` and saves the deb in `output/debs`.
 The suffix identifies the kernel branch used to build recovery.
 Each branch provides the virtual package `armbian-elish-recovery` and installs `/usr/lib/armbian-elish-recovery/recovery.efi`.
 Install only one recovery branch at a time.
