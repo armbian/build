@@ -58,6 +58,8 @@ sudo kebab-install-uboot --dry-run
 ```
 
 Run `sudo kebab-install-uboot` to write and verify the current Android boot slot.
-Run without an image path to bundle the installed loader and recovery payload; this mode requires an installed recovery payload.
+Without an image path, the installer reads `DIR` from `/usr/lib/u-boot/platform_install.sh`.
+It bundles `u-boot-oneplus-kebab.img` with the installed recovery snapshot.
+For older packages, it also checks the loader directory for `recovery.efi`.
 Pass an explicit OnePlus 8T image path to install a bare loader or an existing recovery bundle.
 Before writing, it checks the Android v2 header, payload checksum, section lengths and Kebab device tree. GRUB passes the current slot as `slot_suffix`, which the installer and `qbootctl` use.
