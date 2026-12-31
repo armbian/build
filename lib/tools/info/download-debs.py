@@ -39,7 +39,10 @@ def download_using_armbian(exec_cmd: list[str], params: dict, counter: int, tota
 				"WRITE_EXTENSIONS_METADATA": "no",  # Not interested in ext meta here
 				"ALLOW_ROOT": "yes",  # We're gonna be calling it as root, so allow it
 				"PRE_PREPARED_HOST": "yes",  # We're gonna be calling it as root, so allow it
-				"SKIP_LOG_ARCHIVE": "yes"  # Don't waste time and conflicts trying to archive logs at this point
+				"SKIP_LOG_ARCHIVE": "yes",  # Don't waste time and conflicts trying to archive logs at this point
+				# ORAS reads the registry login from $HOME/.docker/config.json. Without HOME it pulls
+				# anonymously, and private ghcr.io packages fail with "unauthorized".
+				**({"HOME": os.environ["HOME"]} if os.environ.get("HOME") else {})
 			},
 			stderr=subprocess.PIPE
 		)
