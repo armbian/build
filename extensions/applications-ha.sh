@@ -20,6 +20,10 @@ function extension_prepare_config__home_assistant() {
 
         EXTRA_IMAGE_SUFFIXES+=("-homeassistant") # global array
 
+	# The first login waits for Home Assistant, whose containers do not fit into the
+	# small image. With the copy to another drive, the resize comes after that wait.
+	declare -g INSTALL_CLONE_SUPPORTED="no"
+
 }
 
 function pre_customize_image__500_add_ha_to_image() {
