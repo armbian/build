@@ -63,6 +63,8 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3566-sata2.dtbo \
 	rockchip-rk3566-i2c2-m1.dtbo \
 	rockchip-rk3566-opp-2ghz.dtbo \
+	rockchip-rk3566-bigtreetech-cb2-cam-imx219.dtbo \
+	rockchip-rk3566-bigtreetech-cb2-cam-ov5647.dtbo \
 	rockchip-rk3566-eltay-rm66-pdm.dtbo \
 	rockchip-rk3566-eltay-rm66-pocketterm35-touch-5d.dtbo \
 	rockchip-rk3566-eltay-rm66-usb-gadget.dtbo \
