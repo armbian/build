@@ -14,12 +14,6 @@ function extension_finish_config__build_nvidia_kernel_module() {
 	fi
 	declare -g MODULES_BLACKLIST="nouveau"
 	declare -g INSTALL_HEADERS="yes"
-	# pciutils (provides /usr/bin/lspci used by the runtime
-	# armbian-nvidia-autodetect helper) is already in
-	# config/cli/common/main/packages.additional and ships in every
-	# non-minimal image. This extension early-returns on
-	# BUILD_MINIMAL=yes, so we never reach this point without it.
-	# No explicit install required here.
 	# NVIDIA_DRIVER_VERSION is intentionally NOT defaulted here. The
 	# post_install hook below asks apt (inside the chroot, after apt
 	# sources are wired up) which nvidia-dkms-<N> is actually
@@ -40,7 +34,7 @@ function post_repo_customize_image__build_nvidia_kernel_module() {
 	# baked in. Result: no spurious "nvidia: probe failed" lines on hosts
 	# without an NVIDIA GPU during the first boot. The boot-time
 	# armbian-nvidia-autodetect helper removes this file (and modprobes
-	# nvidia_drm) when lspci does see [10de:].
+	# nvidia_drm) when a PCI device of vendor 10de is present.
 	mkdir -p "${SDCARD}/etc/modprobe.d"
 	cat <<- EOF > "${SDCARD}/etc/modprobe.d/armbian-nvidia-disabled.conf"
 		# Installed by build/extensions/nvidia.sh.
@@ -242,8 +236,8 @@ function install_armbian_nvidia_autodetect_helper() {
 
 		case "${1:-start}" in
 			start)
-				command -v lspci > /dev/null 2>&1 || exit 0
-				if lspci -nn 2> /dev/null | grep -qi '\[10de:'; then
+				# sysfs, not lspci: minimal images have no pciutils.
+				if grep -qsi '^0x10de$' /sys/bus/pci/devices/*/vendor; then
 					# The image ships the blacklist. Remove it and load the driver now.
 					# The initramfs keeps the blacklist until its next rebuild.
 					if [ -f "$BLACKLIST" ]; then
