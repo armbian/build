@@ -75,6 +75,11 @@ If you are unsure about the documentation then invoke `$ grep -r -A5 -B5 "BUILD_
     - Values:
         - yes: No armbian-config, and no armbian-config repository (the package ships it). Not with `BUILD_DESKTOP=yes`: the desktop install needs armbian-config
         - no: Install armbian-config, with its repository (default)
+    - An image with `yes` has no Armbian management features:
+        - no kernel switch (`armbian-kernel-switch`, or the kernel choice of the first login)
+        - no installer: `armbian-install` is a part of armbian-config. Not with the `image-output-iso` extension, for the same reason
+        - no tuning profile: SBC images lose the delayed flash writes. The build warns, unless `TUNING_PROFILE=none`
+        - no armbian-config menu, and so nothing that is set there, like the updates policy
 - **POWER_MANAGEMENT_FEATURES** (boolean): Controls whether system sleep functionality (suspend, hibernate, hybrid sleep) is allowed on the built image.
     - Values:
          - yes: Enable power-management sleep features (allow systemd sleep modes)
