@@ -9,6 +9,10 @@ function extension_prepare_config__omv() {
 			exit_with_error "OpenMediaVault (OMV) is not supported on ${DISTRIBUTION} ${RELEASE}"
 			;;
 	esac
+	# armbian-config installs OMV, see below.
+	if [[ "${SKIP_ARMBIAN_CONFIG:-no}" == "yes" ]]; then
+		exit_with_error "SKIP_ARMBIAN_CONFIG=yes does not work with applications-omv" "armbian-config installs OMV; leave SKIP_ARMBIAN_CONFIG unset or 'no'"
+	fi
 	EXTRA_IMAGE_SUFFIXES+=("-omv") # global array
 }
 
