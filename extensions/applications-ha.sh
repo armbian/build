@@ -156,7 +156,8 @@ function pre_customize_image__500_add_ha_to_image() {
 
 	cat <<- PROVISIONING > "${SDCARD}/root/provisioning.sh"
 	#!/bin/bash
-	trap 'rm -- "\$0"' EXIT
+	# armbian-firstlogin sources this file: no exit trap here, and \$0 is not this file.
+	rm -f /root/provisioning.sh
 	sleep 5
 	for s in {1..50};do
 		for i in {0..100..10}; do
