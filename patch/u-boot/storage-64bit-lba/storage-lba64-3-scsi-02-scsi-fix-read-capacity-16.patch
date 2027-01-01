@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Igor Velkov <iav@iav.lv>
+Date: Wed, 23 Dec 2026 04:25:17 +0000
+Subject: [PATCH] scsi: fix READ CAPACITY(16)
+
+The command is sent with a zero allocation length, so a device returns no
+data. The block length is then read as 8 bytes, but it is a 4-byte field
+at offset 8. "scsi scan" hangs on a 17 TiB UFS disk in QEMU.
+
+AHCI disks are not affected, because the SCSI emulation in ahci.c ignores
+the allocation length and returns an 8-byte block length. Fix both sides.
+
+Tested in QEMU with a 17 TiB UFS disk and a 3 TiB AHCI disk.
+
+Fixes: b4c5bbce49a0 ("ahci: Support 64-bit LBA option when reading capacity")
+Fixes: 19d1d41e844e ("ahci: Make the AHCI code find the capacity of disks > 128 GB properly")
+Signed-off-by: Igor Velkov <iav@iav.lv>
+Link: https://lore.kernel.org/u-boot/20261223-scsi-above-2tib-v1-2-9d4eb81deb03@iav.lv/
+---
+ drivers/ata/ahci.c  |  8 +++++---
+ drivers/scsi/scsi.c | 13 +++++--------
+ 2 files changed, 10 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/ata/ahci.c b/drivers/ata/ahci.c
+index 8c9a6fa1f4b..2e9969f4929 100644
+--- a/drivers/ata/ahci.c
++++ b/drivers/ata/ahci.c
+@@ -780,7 +780,7 @@ static int ata_scsiop_read_capacity16(struct ahci_uc_priv *uc_priv,
+ 				      struct scsi_cmd *pccb)
+ {
+ 	u64 cap;
+-	u64 block_size;
++	u32 block_size;
+ 
+ 	if (!uc_priv->ataid[pccb->target]) {
+ 		printf("scsi_ahci: SCSI READ CAPACITY16 command failure. "
+@@ -789,13 +789,15 @@ static int ata_scsiop_read_capacity16(struct ahci_uc_priv *uc_priv,
+ 		return -EPERM;
+ 	}
+ 
++	memset(pccb->pdata, 0, 16);
++
+ 	/* READ CAPACITY returns the address of the last block */
+ 	cap = ata_id_n_sectors(uc_priv->ataid[pccb->target]) - 1;
+ 	cap = cpu_to_be64(cap);
+ 	memcpy(pccb->pdata, &cap, sizeof(cap));
+ 
+-	block_size = cpu_to_be64((u64)512);
+-	memcpy(&pccb->pdata[8], &block_size, 8);
++	block_size = cpu_to_be32((u32)512);
++	memcpy(&pccb->pdata[8], &block_size, 4);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/scsi/scsi.c b/drivers/scsi/scsi.c
+index 464f1b89496..2c60dbdc4b7 100644
+--- a/drivers/scsi/scsi.c
++++ b/drivers/scsi/scsi.c
+@@ -404,6 +404,7 @@ static int scsi_read_capacity(struct udevice *dev, struct scsi_cmd *pccb,
+ 	memset(pccb->cmd, '\0', sizeof(pccb->cmd));
+ 	pccb->cmd[0] = SCSI_RD_CAPAC16;
+ 	pccb->cmd[1] = 0x10;
++	pccb->cmd[13] = 16;	/* allocation length */
+ 	pccb->cmdlen = 16;
+ 	pccb->msgout[0] = SCSI_IDENTIFY; /* NOT USED */
+ 
+@@ -422,14 +423,10 @@ static int scsi_read_capacity(struct udevice *dev, struct scsi_cmd *pccb,
+ 		    ((uint64_t)pccb->pdata[7]);
+ 	*capacity += 1;
+ 
+-	*blksz = ((uint64_t)pccb->pdata[8]  << 56) |
+-		 ((uint64_t)pccb->pdata[9]  << 48) |
+-		 ((uint64_t)pccb->pdata[10] << 40) |
+-		 ((uint64_t)pccb->pdata[11] << 32) |
+-		 ((uint64_t)pccb->pdata[12] << 24) |
+-		 ((uint64_t)pccb->pdata[13] << 16) |
+-		 ((uint64_t)pccb->pdata[14] << 8)  |
+-		 ((uint64_t)pccb->pdata[15]);
++	*blksz = ((unsigned long)pccb->pdata[8]  << 24) |
++		 ((unsigned long)pccb->pdata[9]  << 16) |
++		 ((unsigned long)pccb->pdata[10] << 8)  |
++		 ((unsigned long)pccb->pdata[11]);
+ 
+ 	return 0;
+ }

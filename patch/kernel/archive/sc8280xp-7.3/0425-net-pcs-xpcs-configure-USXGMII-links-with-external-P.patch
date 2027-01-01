@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Junhao Xie <bigfoot@radxa.com>
+Date: Wed, 10 Jun 2026 18:01:31 +0800
+Subject: [PATCH] net: pcs: xpcs: configure USXGMII links with external PHYs
+
+Selecting USXGMII leaves the vendor enable and baud fields unconfigured.
+The SerDes can achieve block lock while the PCS still discards traffic.
+Phylink also filters out the copper link modes of an attached PHY.
+
+Select the 10GBASE-R PCS, enable USXGMII at its 10G baud rate and apply the
+configuration with a vendor reset. Advertise the copper modes carried by
+USXGMII and allow an external PHY to resolve the link over MDIO.
+
+[sophon: Correct the KR control register offset, propagate read errors and
+allow an MDIO-managed external PHY.]
+
+Signed-off-by: Junhao Xie <bigfoot@radxa.com>
+Signed-off-by: Xilin Wu <sophon@radxa.com>
+(cherry picked from commit 141a1af5d723ca80b3c918a73efabed621db71ed)
+---
+ drivers/net/pcs/pcs-xpcs.c | 55 ++++++++++++++++++++++++++++++++++++++
+ drivers/net/pcs/pcs-xpcs.h |  5 ++++
+ 2 files changed, 60 insertions(+)
+
+diff --git a/drivers/net/pcs/pcs-xpcs.c b/drivers/net/pcs/pcs-xpcs.c
+index 5a29933759ad..5d51c791c58f 100644
+--- a/drivers/net/pcs/pcs-xpcs.c
++++ b/drivers/net/pcs/pcs-xpcs.c
+@@ -27,6 +27,12 @@ static const int xpcs_usxgmii_features[] = {
+ 	ETHTOOL_LINK_MODE_10000baseKX4_Full_BIT,
+ 	ETHTOOL_LINK_MODE_10000baseKR_Full_BIT,
+ 	ETHTOOL_LINK_MODE_2500baseX_Full_BIT,
++	ETHTOOL_LINK_MODE_10baseT_Full_BIT,
++	ETHTOOL_LINK_MODE_100baseT_Full_BIT,
++	ETHTOOL_LINK_MODE_1000baseT_Full_BIT,
++	ETHTOOL_LINK_MODE_2500baseT_Full_BIT,
++	ETHTOOL_LINK_MODE_5000baseT_Full_BIT,
++	ETHTOOL_LINK_MODE_10000baseT_Full_BIT,
+ 	__ETHTOOL_LINK_MODE_MASK_NBITS,
+ };
+ 
+@@ -673,6 +679,10 @@ static unsigned int xpcs_inband_caps(struct phylink_pcs *pcs,
+ 	struct dw_xpcs *xpcs = phylink_pcs_to_xpcs(pcs);
+ 	const struct dw_xpcs_compat *compat;
+ 
++	/* An external PHY can resolve the copper link over MDIO. */
++	if (interface == PHY_INTERFACE_MODE_USXGMII)
++		return LINK_INBAND_DISABLE | LINK_INBAND_ENABLE;
++
+ 	compat = xpcs_find_compat(xpcs, interface);
+ 	if (!compat)
+ 		return 0;
+@@ -951,6 +961,45 @@ static int xpcs_config_2500basex(struct dw_xpcs *xpcs)
+ 			   BMCR_SPEED1000);
+ }
+ 
++static int xpcs_config_usxgmii(struct dw_xpcs *xpcs)
++{
++	int ret, val;
++
++	/* Select the 10GBASE-R PCS type used as the base for USXGMII */
++	ret = xpcs_modify(xpcs, MDIO_MMD_PCS, MDIO_CTRL2,
++			  MDIO_PCS_CTRL2_TYPE, MDIO_PCS_CTRL2_10GBR);
++	if (ret < 0)
++		return ret;
++
++	/* Enable USXGMII and select the 10G USXGMII baud mode. The DW XPCS
++	 * does not do this on its own for USXGMII, and without it the SerDes
++	 * block-locks but no USXGMII frames are decoded (RX stays dead).
++	 */
++	ret = xpcs_modify_vpcs(xpcs, DW_VR_XS_PCS_DIG_CTRL1,
++			       DW_USXGMII_EN, DW_USXGMII_EN);
++	if (ret < 0)
++		return ret;
++
++	ret = xpcs_modify_vpcs(xpcs, DW_VR_XS_PCS_KR_CTRL,
++			       DW_USXG_MODE, DW_USXG_MODE_10G);
++	if (ret < 0)
++		return ret;
++
++	/* Apply the configuration with a vendor soft reset and wait for it
++	 * to self-clear.
++	 */
++	ret = xpcs_modify_vpcs(xpcs, DW_VR_XS_PCS_DIG_CTRL1,
++			       DW_VR_RST, DW_VR_RST);
++	if (ret < 0)
++		return ret;
++
++	ret = read_poll_timeout(xpcs_read_vpcs, val,
++				val < 0 || !(val & DW_VR_RST),
++				1000, 50000, false,
++				xpcs, DW_VR_XS_PCS_DIG_CTRL1);
++	return val < 0 ? val : ret;
++}
++
+ static int xpcs_do_config(struct dw_xpcs *xpcs, phy_interface_t interface,
+ 			  const unsigned long *advertising,
+ 			  unsigned int neg_mode)
+@@ -962,6 +1011,12 @@ static int xpcs_do_config(struct dw_xpcs *xpcs, phy_interface_t interface,
+ 	if (!compat)
+ 		return -ENODEV;
+ 
++	if (interface == PHY_INTERFACE_MODE_USXGMII) {
++		ret = xpcs_config_usxgmii(xpcs);
++		if (ret < 0)
++			return ret;
++	}
++
+ 	if (xpcs->info.pma == WX_TXGBE_XPCS_PMA_10G_ID) {
+ 		/* Wangxun devices need backplane CL37 AN enabled for
+ 		 * SGMII and 1000base-X
+diff --git a/drivers/net/pcs/pcs-xpcs.h b/drivers/net/pcs/pcs-xpcs.h
+index 929fa238445e..d9612d1b18f5 100644
+--- a/drivers/net/pcs/pcs-xpcs.h
++++ b/drivers/net/pcs/pcs-xpcs.h
+@@ -24,6 +24,11 @@
+ #define DW_PSEQ_ST			GENMASK(4, 2)
+ #define DW_PSEQ_ST_GOOD			FIELD_PREP(GENMASK(4, 2), 0x4)
+ 
++/* VR_XS_PCS_KR_CTRL - selects the USXGMII baud/mode (10G/5G/2.5G) */
++#define DW_VR_XS_PCS_KR_CTRL		0x0007
++#define DW_USXG_MODE			GENMASK(12, 10)
++#define DW_USXG_MODE_10G		0x0
++
+ /* SR_MII */
+ #define DW_USXGMII_FULL			BIT(8)
+ #define DW_USXGMII_SS_MASK		(BIT(13) | BIT(6) | BIT(5))

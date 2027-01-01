@@ -1,0 +1,991 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonas Karlman <jonas@kwiboo.se>
+Date: Fri, 2 Feb 2024 00:12:18 +0000
+Subject: [PATCH 1/7] rockchip: Keep boot mode register across the download
+ mode reset
+
+To enter BootROM download (MaskROM) mode, U-Boot writes
+BOOT_BROM_DOWNLOAD to BOOT_MODE_REG and resets; the first boot stage
+(e.g. a Rockchip DDR init blob) checks for this value very early and
+returns to the BootROM, which then enters download mode.
+
+On RK3568 and RK3588 the flag does not survive that reset, and the board
+just boots again. In both cases BL31 changes how the CRU global reset
+behaves, through a register called SOC_CON1, but the registers and the
+effects are different:
+
+- RK3588: PMU1GRF_SOC_CON1 is the reset output width. Both mainline TF-A
+  (system_reset_init(), as of v2.16.0) and the vendor BL31 set it to
+  0xffff. The global reset then ends up like a power-on reset: the OS_REG
+  contents are lost and CRU_GLBRST_ST reads 0. Presumably the pulse goes
+  out on the tsadc_shut pin and comes back as NPOR, which is what TF-A
+  describes, and avoids, in its RK3576 code.
+
+- RK3568: bit 2 of PMU_GRF_SOC_CON1 is "reset hold". The vendor BL31 sets
+  it, mainline TF-A does not. The global reset is still a warm one, but
+  BOOT_MODE_REG (PMU_GRF_OS_REG0) is lost.
+
+Tested at the U-Boot prompt, with the CRU global reset.
+
+RK3588 (Mekotronics R58X-Pro, TF-A v2.13.0), with a marker in the OS_REG
+next to BOOT_MODE_REG:
+
+  reset           reset width   marker     CRU_GLBRST_ST
+  first global    0xffff        lost       0x0
+  second global   0xffff        lost       0x0
+  first global    0x1           survived   0x1
+  first global    0x0           survived   0x1
+
+RK3568 (Mixtile Edge 2, vendor BL31 v1.44), with BOOT_MODE_REG itself:
+
+  value written        reset hold   result
+  BOOT_BROM_DOWNLOAD   set          normal boot
+  BOOT_BROM_DOWNLOAD   cleared      MaskROM mode
+  BOOT_UMS             set          normal boot
+  BOOT_UMS             cleared      U-Boot starts ums
+
+Add a weak rockchip_dnl_flag_retain_on_reset() hook, called right before
+the download mode reset, and implement it for RK3568 (clear reset hold)
+and RK3588 (clear the reset width). Other resets are not changed: BL31
+sets both on purpose, and sets them again on the next boot.
+
+RK3576 does not need it: its boards reset through PSCI, and TF-A takes
+care of the flag there (rockchip_soc_soft_reset_check_rstout()). It also
+survives with the vendor BL31 v1.24 (Seeed reComputer RK3576).
+
+While at it, fold set_back_to_bootrom_dnl_flag() into its only caller.
+
+Signed-off-by: Jonas Karlman <jonas@kwiboo.se>
+Link: https://lore.kernel.org/r/20240202001221.531207-1-jonas@kwiboo.se
+[rpardini: split the SOC_CON1 part out of the RFC, move it to a per-SoC
+ hook with named registers, describe and test what SOC_CON1 does]
+---
+ arch/arm/include/asm/arch-rockchip/boot_mode.h |  1 +
+ arch/arm/mach-rockchip/boot_mode.c             |  6 +++---
+ arch/arm/mach-rockchip/rk3568/rk3568.c         |  9 +++++++++
+ arch/arm/mach-rockchip/rk3588/rk3588.c         | 11 +++++++++++
+ 4 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/include/asm/arch-rockchip/boot_mode.h b/arch/arm/include/asm/arch-rockchip/boot_mode.h
+index 6b2a610cf4c..dded16ebbd6 100644
+--- a/arch/arm/include/asm/arch-rockchip/boot_mode.h
++++ b/arch/arm/include/asm/arch-rockchip/boot_mode.h
+@@ -20,6 +20,7 @@
+ 
+ #ifndef __ASSEMBLY__
+ int setup_boot_mode(void);
++void rockchip_dnl_flag_retain_on_reset(void);
+ #endif
+ 
+ #endif
+diff --git a/arch/arm/mach-rockchip/boot_mode.c b/arch/arm/mach-rockchip/boot_mode.c
+index 55e9456668a..93008efe3b1 100644
+--- a/arch/arm/mach-rockchip/boot_mode.c
++++ b/arch/arm/mach-rockchip/boot_mode.c
+@@ -22,9 +22,8 @@ int setup_boot_mode(void)
+ 
+ #else
+ 
+-void set_back_to_bootrom_dnl_flag(void)
++__weak void rockchip_dnl_flag_retain_on_reset(void)
+ {
+-	writel(BOOT_BROM_DOWNLOAD, CONFIG_ROCKCHIP_BOOT_MODE_REG);
+ }
+ 
+ /*
+@@ -78,7 +77,8 @@ void rockchip_dnl_mode_check(void)
+ {
+ 	if (rockchip_dnl_key_pressed()) {
+ 		printf("download key pressed, entering download mode...");
+-		set_back_to_bootrom_dnl_flag();
++		writel(BOOT_BROM_DOWNLOAD, CONFIG_ROCKCHIP_BOOT_MODE_REG);
++		rockchip_dnl_flag_retain_on_reset();
+ 		do_reset(NULL, 0, 0, NULL);
+ 	}
+ }
+diff --git a/arch/arm/mach-rockchip/rk3568/rk3568.c b/arch/arm/mach-rockchip/rk3568/rk3568.c
+index 9628efba07e..bc4b2d81a51 100644
+--- a/arch/arm/mach-rockchip/rk3568/rk3568.c
++++ b/arch/arm/mach-rockchip/rk3568/rk3568.c
+@@ -8,12 +8,15 @@
+ #include <dm.h>
+ #include <misc.h>
+ #include <asm/armv8/mmu.h>
++#include <asm/arch-rockchip/boot_mode.h>
+ #include <asm/arch-rockchip/bootrom.h>
+ #include <asm/arch-rockchip/grf_rk3568.h>
+ #include <asm/arch-rockchip/hardware.h>
+ #include <dt-bindings/clock/rk3568-cru.h>
+ 
+ #define PMUGRF_BASE			0xfdc20000
++#define PMU_GRF_SOC_CON1		0x0104
++#define PMU_GRF_RESET_HOLD		BIT(2)
+ #define GRF_BASE			0xfdc60000
+ #define GRF_GPIO1B_DS_2			0x218
+ #define GRF_GPIO1B_DS_3			0x21c
+@@ -117,6 +120,12 @@ void board_debug_uart_init(void)
+ 		     GPIO0D0_UART2_RXM0 << GPIO0D0_SHIFT);
+ }
+ 
++/* Set by the vendor BL31 */
++void rockchip_dnl_flag_retain_on_reset(void)
++{
++	rk_clrreg(PMUGRF_BASE + PMU_GRF_SOC_CON1, PMU_GRF_RESET_HOLD);
++}
++
+ int arch_cpu_init(void)
+ {
+ 	if (!IS_ENABLED(CONFIG_SPL_BUILD))
+diff --git a/arch/arm/mach-rockchip/rk3588/rk3588.c b/arch/arm/mach-rockchip/rk3588/rk3588.c
+index 0b0e1dc82d1..3b7ea541905 100644
+--- a/arch/arm/mach-rockchip/rk3588/rk3588.c
++++ b/arch/arm/mach-rockchip/rk3588/rk3588.c
+@@ -11,11 +11,16 @@
+ #include <misc.h>
+ #include <spl.h>
+ #include <asm/armv8/mmu.h>
++#include <asm/arch-rockchip/boot_mode.h>
+ #include <asm/arch-rockchip/bootrom.h>
+ #include <asm/arch-rockchip/grf_rk3588.h>
+ #include <asm/arch-rockchip/hardware.h>
+ #include <asm/arch-rockchip/ioc_rk3588.h>
+ 
++#define PMU1GRF_BASE			0xfd58a000
++#define PMU1GRF_SOC_CON1		0x0004
++#define PMU1GRF_RESET_WIDTH		0xffffU
++
+ #define USB_GRF_BASE			0xfd5ac000
+ #define USB3OTG0_CON1			0x001c
+ #define USB3OTG1_CON1			0x0034
+@@ -177,6 +182,12 @@ void rockchip_stimer_init(void)
+ }
+ #endif
+ 
++/* Set by TF-A */
++void rockchip_dnl_flag_retain_on_reset(void)
++{
++	rk_clrreg(PMU1GRF_BASE + PMU1GRF_SOC_CON1, PMU1GRF_RESET_WIDTH);
++}
++
+ int arch_cpu_init(void)
+ {
+ 	static struct rk3588_sysgrf * const sys_grf = (void *)SYS_GRF_BASE;
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonas Karlman <jonas@kwiboo.se>
+Date: Fri, 2 Feb 2024 00:12:18 +0000
+Subject: [PATCH 2/7] rockchip: Reset to BootROM download mode on hang
+
+Add support to reset to BootROM download mode on hang in U-Boot SPL and
+proper. ROCKCHIP_HANG_TO_BROM can be used to enable this feature.
+
+Example when SPL cannot load FIT:
+
+  U-Boot SPL 2024.04-rc1 (Feb 01 2024 - 23:01:12 +0000)
+  Trying to boot from MMC1
+  mmc_load_image_raw_sector: mmc block read error
+  Trying to boot from MMC2
+  Card did not respond to voltage select! : -110
+  spl: mmc init failed with error: -95
+  Trying to boot from MMC1
+  mmc_load_image_raw_sector: mmc block read error
+  SPL: failed to boot from all boot devices
+  ### ERROR ### Please RESET the board ###
+  entering download mode ...
+  resetting ...
+
+Procedure to start BootROM download mode:
+- U-Boot SPL or proper write 0xEF08A53C to BOOT_MODE_REG and then reset
+- BootROM loads and run boot code (TPL) from e.g. SPI > eMMC > SD-card
+- TPL check for 0xEF08A53C in BOOT_MODE_REG very early, i.e. Rockchip
+  TPL blobs check for this value directly at start
+- TPL return to BootROM with a return value != 0
+- BootROM enter download mode
+
+This is not expected to work in SPL on RK3576. There the BootROM reads the
+flag from PMU1_GRF OS_REG0 instead of BOOT_MODE_REG (PMU0_GRF OS_REG16),
+and it is TF-A that copies it on a PSCI reset, but SPL runs before TF-A.
+Say so in the Kconfig help. This is from reading TF-A's code, not tested.
+
+Signed-off-by: Jonas Karlman <jonas@kwiboo.se>
+Link: https://lore.kernel.org/r/20240202001221.531207-1-jonas@kwiboo.se
+[rpardini: rebased, SOC_CON1 part split out, default n and no generic
+ defconfig changes, add Kconfig help, note about RK3576 SPL]
+---
+ arch/arm/mach-rockchip/Kconfig     | 25 +++++++++++++++++++++++++
+ arch/arm/mach-rockchip/Makefile    |  7 +++----
+ arch/arm/mach-rockchip/boot_mode.c | 25 ++++++++++++++++++++-----
+ 3 files changed, 48 insertions(+), 9 deletions(-)
+
+diff --git a/arch/arm/mach-rockchip/Kconfig b/arch/arm/mach-rockchip/Kconfig
+index 4a53712b4a5..387961fe774 100644
+--- a/arch/arm/mach-rockchip/Kconfig
++++ b/arch/arm/mach-rockchip/Kconfig
+@@ -1022,6 +1022,31 @@ config TPL_ROCKCHIP_EARLYRETURN_TO_BROM
+ 	  This enables support code in the BOOT0 hook for the TPL stage
+ 	  to allow multiple entries.
+ 
++config ROCKCHIP_HANG_TO_BROM
++	bool "Reset to BootROM download mode on hang"
++	select SHOW_BOOT_PROGRESS
++	help
++	  Write BOOT_BROM_DOWNLOAD to the boot mode register and reset when
++	  U-Boot proper reports BOOTSTAGE_ID_NEED_RESET, e.g. on hang(). The
++	  first boot stage then returns to the BootROM, which enters download
++	  (MaskROM) mode, so the board can be recovered over USB.
++
++	  This gives low-level access to the board over USB after any
++	  failure, so only enable it where that is acceptable.
++
++config SPL_ROCKCHIP_HANG_TO_BROM
++	bool "Reset to BootROM download mode on hang in SPL"
++	default y if ROCKCHIP_HANG_TO_BROM
++	select SPL_SHOW_BOOT_PROGRESS
++	help
++	  Same as ROCKCHIP_HANG_TO_BROM, for U-Boot SPL: reset to BootROM
++	  download (MaskROM) mode when SPL hangs, e.g. when it cannot load
++	  the next stage from any boot device.
++
++	  Not expected to work on RK3576: its BootROM reads the flag from
++	  another register, and TF-A, which copies it there on reset, is not
++	  running yet.
++
+ config SPL_MMC
+ 	default y if !SPL_ROCKCHIP_BACK_TO_BROM
+ 
+diff --git a/arch/arm/mach-rockchip/Makefile b/arch/arm/mach-rockchip/Makefile
+index 2ce50d31dfd..31d46f46a1c 100644
+--- a/arch/arm/mach-rockchip/Makefile
++++ b/arch/arm/mach-rockchip/Makefile
+@@ -15,16 +15,15 @@ obj-tpl-$(CONFIG_TPL_ROCKCHIP_COMMON_BOARD) += tpl.o spl_common.o
+ obj-spl-$(CONFIG_ROCKCHIP_RK3036) += rk3036-board-spl.o spl_common.o
+ 
+ ifeq ($(CONFIG_XPL_BUILD)$(CONFIG_TPL_BUILD),)
++obj-$(CONFIG_ROCKCHIP_COMMON_BOARD) += board.o
++endif
+ 
++ifeq ($(CONFIG_TPL_BUILD),)
+ # Always include boot_mode.o, as we bypass it (i.e. turn it off)
+ # inside of boot_mode.c when CONFIG_ROCKCHIP_BOOT_MODE_REG is 0.  This way,
+ # we can have the preprocessor correctly recognise both 0x0 and 0
+ # meaning "turn it off".
+ obj-y += boot_mode.o
+-obj-$(CONFIG_ROCKCHIP_COMMON_BOARD) += board.o
+-endif
+-
+-ifeq ($(CONFIG_TPL_BUILD),)
+ obj-$(CONFIG_DISPLAY_CPUINFO) += cpu-info.o
+ endif
+ 
+diff --git a/arch/arm/mach-rockchip/boot_mode.c b/arch/arm/mach-rockchip/boot_mode.c
+index 93008efe3b1..2de84d0059f 100644
+--- a/arch/arm/mach-rockchip/boot_mode.c
++++ b/arch/arm/mach-rockchip/boot_mode.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <adc.h>
++#include <bootstage.h>
+ #include <command.h>
+ #include <env.h>
+ #include <log.h>
+@@ -26,6 +27,14 @@ __weak void rockchip_dnl_flag_retain_on_reset(void)
+ {
+ }
+ 
++static void rockchip_reset_to_dnl_mode(void)
++{
++	puts("entering download mode ...\n");
++	writel(BOOT_BROM_DOWNLOAD, CONFIG_ROCKCHIP_BOOT_MODE_REG);
++	rockchip_dnl_flag_retain_on_reset();
++	do_reset(NULL, 0, 0, NULL);
++}
++
+ /*
+  * detect download key status by adc, most rockchip
+  * based boards use adc sample the download key status,
+@@ -73,13 +82,19 @@ __weak int rockchip_dnl_key_pressed(void)
+ #endif
+ }
+ 
+-void rockchip_dnl_mode_check(void)
++#if CONFIG_IS_ENABLED(ROCKCHIP_HANG_TO_BROM)
++void show_boot_progress(int val)
++{
++	if (val == -BOOTSTAGE_ID_NEED_RESET)
++		rockchip_reset_to_dnl_mode();
++}
++#endif
++
++static void rockchip_dnl_mode_check(void)
+ {
+ 	if (rockchip_dnl_key_pressed()) {
+-		printf("download key pressed, entering download mode...");
+-		writel(BOOT_BROM_DOWNLOAD, CONFIG_ROCKCHIP_BOOT_MODE_REG);
+-		rockchip_dnl_flag_retain_on_reset();
+-		do_reset(NULL, 0, 0, NULL);
++		puts("download key pressed, ");
++		rockchip_reset_to_dnl_mode();
+ 	}
+ }
+ 
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ricardo Pardini <ricardo@pardini.net>
+Date: Mon, 14 Dec 2026 22:53:42 +0100
+Subject: [PATCH 3/7] rockchip: boot_mode: Add download key actions
+
+The download key always resets to BootROM download (MaskROM) mode.
+That needs a USB host with rkdeveloptool or RKDevTool and a loader,
+while a board that already runs U-Boot can just as well export its
+eMMC over USB itself.
+
+Add a Kconfig choice for what the download key does: reset to BootROM
+download mode (default, as before), run "ums 0 <args>" or run
+"rockusb 0 <args>", with the arguments in
+ROCKCHIP_RECOVERY_ACTION_ARGS (default "mmc 0"). The ums and rockusb
+actions run right away from setup_boot_mode(), without a reset, and
+boot continues when they are interrupted with Ctrl-C.
+
+setup_boot_mode() runs before cli_init(), so run them through the simple
+command parser: Hush is not set up yet, and the modern one would use a
+NULL pointer.
+
+The BOOT_UMS boot mode is left as is.
+---
+ arch/arm/mach-rockchip/Kconfig     | 37 ++++++++++++++++++++++
+ arch/arm/mach-rockchip/boot_mode.c | 51 +++++++++++++++++++++++++++++-
+ 2 files changed, 87 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/mach-rockchip/Kconfig b/arch/arm/mach-rockchip/Kconfig
+index 387961fe774..fdfbd5f9369 100644
+--- a/arch/arm/mach-rockchip/Kconfig
++++ b/arch/arm/mach-rockchip/Kconfig
+@@ -938,6 +938,43 @@ config ROCKCHIP_BOOT_MODE_REG
+ 	  The Soc will enter to different boot mode(defined in asm/arch-rockchip/boot_mode.h)
+ 	  according to the value from this register.
+ 
++choice
++	prompt "Action when the download key is pressed at boot"
++	default ROCKCHIP_RECOVERY_ACTION_BOOTROM
++	help
++	  What U-Boot proper does when it finds the download (recovery) key
++	  pressed at boot.
++
++config ROCKCHIP_RECOVERY_ACTION_BOOTROM
++	bool "Reset to BootROM download (MaskROM) mode"
++	help
++	  Write BOOT_BROM_DOWNLOAD to the boot mode register and reset, so
++	  the BootROM enters download (MaskROM) mode.
++
++config ROCKCHIP_RECOVERY_ACTION_UMS
++	bool "Export a block device as USB mass storage (ums)"
++	depends on CMD_USB_MASS_STORAGE
++	help
++	  Run "ums 0 <ROCKCHIP_RECOVERY_ACTION_ARGS>". Boot continues when
++	  ums is interrupted with Ctrl-C.
++
++config ROCKCHIP_RECOVERY_ACTION_ROCKUSB
++	bool "Export a block device over Rockchip USB (rockusb)"
++	depends on CMD_ROCKUSB
++	help
++	  Run "rockusb 0 <ROCKCHIP_RECOVERY_ACTION_ARGS>", for use with
++	  rkdeveloptool. Boot continues when rockusb is interrupted with
++	  Ctrl-C.
++
++endchoice
++
++config ROCKCHIP_RECOVERY_ACTION_ARGS
++	string "Device for the ums and rockusb recovery actions"
++	default "mmc 0"
++	help
++	  The "<devtype> <dev>" arguments passed to ums or rockusb by the
++	  ums and rockusb recovery actions, e.g. "mmc 0".
++
+ config ROCKCHIP_RK8XX_DISABLE_BOOT_ON_POWERON
+ 	bool "Disable device boot on power plug-in"
+ 	depends on PMIC_RK8XX
+diff --git a/arch/arm/mach-rockchip/boot_mode.c b/arch/arm/mach-rockchip/boot_mode.c
+index 2de84d0059f..ebefa4114e9 100644
+--- a/arch/arm/mach-rockchip/boot_mode.c
++++ b/arch/arm/mach-rockchip/boot_mode.c
+@@ -5,6 +5,7 @@
+ 
+ #include <adc.h>
+ #include <bootstage.h>
++#include <cli.h>
+ #include <command.h>
+ #include <env.h>
+ #include <log.h>
+@@ -82,6 +83,54 @@ __weak int rockchip_dnl_key_pressed(void)
+ #endif
+ }
+ 
++enum rockchip_recovery_action {
++	RECOVERY_ACTION_BOOTROM,
++	RECOVERY_ACTION_UMS,
++	RECOVERY_ACTION_ROCKUSB,
++};
++
++static enum rockchip_recovery_action rockchip_recovery_action(const char **args)
++{
++	*args = CONFIG_ROCKCHIP_RECOVERY_ACTION_ARGS;
++
++	if (IS_ENABLED(CONFIG_ROCKCHIP_RECOVERY_ACTION_UMS))
++		return RECOVERY_ACTION_UMS;
++	if (IS_ENABLED(CONFIG_ROCKCHIP_RECOVERY_ACTION_ROCKUSB))
++		return RECOVERY_ACTION_ROCKUSB;
++
++	return RECOVERY_ACTION_BOOTROM;
++}
++
++static void rockchip_recovery_run(const char *cmd, const char *args)
++{
++	char buf[64];
++
++	snprintf(buf, sizeof(buf), "%s 0 %s", cmd, args);
++	printf("running \"%s\" ...\n", buf);
++	/* Hush is not set up yet */
++	cli_simple_run_command(buf, 0);
++}
++
++static void rockchip_recovery(void)
++{
++	enum rockchip_recovery_action action;
++	const char *args;
++
++	action = rockchip_recovery_action(&args);
++
++	switch (action) {
++	case RECOVERY_ACTION_UMS:
++		rockchip_recovery_run("ums", args);
++		break;
++	case RECOVERY_ACTION_ROCKUSB:
++		rockchip_recovery_run("rockusb", args);
++		break;
++	default:
++		rockchip_reset_to_dnl_mode();
++		break;
++	}
++}
++
+ #if CONFIG_IS_ENABLED(ROCKCHIP_HANG_TO_BROM)
+ void show_boot_progress(int val)
+ {
+@@ -94,7 +143,7 @@ static void rockchip_dnl_mode_check(void)
+ {
+ 	if (rockchip_dnl_key_pressed()) {
+ 		puts("download key pressed, ");
+-		rockchip_reset_to_dnl_mode();
++		rockchip_recovery();
+ 	}
+ }
+ 
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ricardo Pardini <ricardo@pardini.net>
+Date: Mon, 14 Dec 2026 22:54:26 +0100
+Subject: [PATCH 4/7] rockchip: boot_mode: Add opt-in SARADC download key
+
+rockchip_dnl_key_pressed() reads channel 1 of an ADC device whose name
+starts with "saradc" and treats a raw value of 0-30 as pressed.
+
+Two things keep this from working on newer SoCs:
+
+- The SARADC node is named "adc@..." in newer device trees, so no
+  device is found and the key is silently ignored.
+- KEY_DOWN_MAX_VAL was written for a 10-bit SARADC (about 3% of full
+  scale). The SARADC is 10-bit on e.g. RK3399, RK3568, RK3528 and
+  RK3562, but 12-bit on RK3576 and RK3588 and 13-bit on RV1126B and
+  RK3538, so a pressed key reads well above 30 there. With the key
+  pressed:
+
+    Mekotronics R58X-Pro (RK3588, 12-bit): 42 (4088 released)
+    Mekotronics R35 (RK3539, 13-bit):      91 (8190 released)
+
+Simply matching any Rockchip SARADC would start sampling channel 1 on
+boards where it was never read before, and channel 1 is not a key on
+every board. So keep the existing behavior as the default, and add an
+opt-in instead:
+
+- ROCKCHIP_RECOVERY_ADC: find the SARADC by driver, read
+  ROCKCHIP_RECOVERY_ADC_CHANNEL (default 1).
+- ROCKCHIP_RECOVERY_ADC_MAX_MV: pressed if the channel reads at most
+  this many mV; the default 0 scales KEY_DOWN_MAX_VAL to the resolution
+  of the SARADC instead (0-30 for 10-bit, 0-120 for 12-bit, 0-240 for
+  13-bit).
+
+With ROCKCHIP_RECOVERY_ADC, the reading and the pressed range are
+printed on every boot, so a key that is not detected is easy to debug:
+
+  download key: adc@fec10000 channel 1 = 4088 (pressed if 0-120)
+---
+ arch/arm/mach-rockchip/Kconfig     | 28 ++++++++++++++
+ arch/arm/mach-rockchip/boot_mode.c | 61 +++++++++++++++++++++++++++++-
+ 2 files changed, 88 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/mach-rockchip/Kconfig b/arch/arm/mach-rockchip/Kconfig
+index fdfbd5f9369..df8b10dceaa 100644
+--- a/arch/arm/mach-rockchip/Kconfig
++++ b/arch/arm/mach-rockchip/Kconfig
+@@ -975,6 +975,34 @@ config ROCKCHIP_RECOVERY_ACTION_ARGS
+ 	  The "<devtype> <dev>" arguments passed to ums or rockusb by the
+ 	  ums and rockusb recovery actions, e.g. "mmc 0".
+ 
++config ROCKCHIP_RECOVERY_ADC
++	bool "Read the download key from a configurable SARADC channel"
++	depends on ADC && SARADC_ROCKCHIP
++	help
++	  Read the download key from the Rockchip SARADC channel set in
++	  ROCKCHIP_RECOVERY_ADC_CHANNEL, with a threshold that works for
++	  any SARADC resolution (10, 12 or 13 bits).
++
++	  When disabled, the download key is read as before: only from an
++	  ADC device named "saradc*", channel 1, pressed if the raw value
++	  is 0-30.
++
++config ROCKCHIP_RECOVERY_ADC_CHANNEL
++	int "SARADC channel of the download key"
++	depends on ROCKCHIP_RECOVERY_ADC
++	default 1
++
++config ROCKCHIP_RECOVERY_ADC_MAX_MV
++	int "Highest SARADC voltage (mV) for a pressed download key"
++	depends on ROCKCHIP_RECOVERY_ADC
++	default 0
++	help
++	  The download key is pressed when the channel reads at most this
++	  many mV. This needs the SARADC reference voltage (vref-supply or
++	  vdd-microvolts in the device tree). 0 uses 30/1024 of the full
++	  scale instead (raw 0-30 on a 10-bit SARADC, 0-120 on 12-bit,
++	  0-240 on 13-bit), which needs no reference voltage.
++
+ config ROCKCHIP_RK8XX_DISABLE_BOOT_ON_POWERON
+ 	bool "Disable device boot on power plug-in"
+ 	depends on PMIC_RK8XX
+diff --git a/arch/arm/mach-rockchip/boot_mode.c b/arch/arm/mach-rockchip/boot_mode.c
+index ebefa4114e9..679f0191adb 100644
+--- a/arch/arm/mach-rockchip/boot_mode.c
++++ b/arch/arm/mach-rockchip/boot_mode.c
+@@ -46,9 +46,68 @@ static void rockchip_reset_to_dnl_mode(void)
+ #define KEY_DOWN_MIN_VAL	0
+ #define KEY_DOWN_MAX_VAL	30
+ 
++#if CONFIG_IS_ENABLED(ROCKCHIP_RECOVERY_ADC)
++static int rockchip_dnl_key_adc_pressed(void)
++{
++	const int channel = CONFIG_ROCKCHIP_RECOVERY_ADC_CHANNEL;
++	const int max_mv = CONFIG_ROCKCHIP_RECOVERY_ADC_MAX_MV;
++	unsigned int val, mask, max;
++	struct udevice *dev;
++	struct uclass *uc;
++	int ret, uv;
++
++	ret = uclass_get(UCLASS_ADC, &uc);
++	if (ret)
++		return false;
++
++	ret = -ENODEV;
++	uclass_foreach_dev(dev, uc) {
++		if (!strcmp(dev->driver->name, "rockchip_saradc")) {
++			ret = adc_channel_single_shot(dev->name, channel, &val);
++			break;
++		}
++	}
++
++	if (ret == -ENODEV) {
++		pr_warn("%s: no saradc device found\n", __func__);
++		return false;
++	} else if (ret) {
++		pr_err("%s: %s channel %d read failed: %d\n", __func__,
++		       dev->name, channel, ret);
++		return false;
++	}
++
++	if (max_mv > 0) {
++		ret = adc_raw_to_uV(dev, val, &uv);
++		if (ret) {
++			pr_err("%s: %s: no reference voltage: %d\n", __func__,
++			       dev->name, ret);
++			return false;
++		}
++
++		printf("download key: %s channel %d = %d mV (pressed if <= %d mV)\n",
++		       dev->name, channel, uv / 1000, max_mv);
++
++		return uv <= max_mv * 1000;
++	}
++
++	/* KEY_DOWN_MAX_VAL is for 10 bits */
++	max = KEY_DOWN_MAX_VAL;
++	if (!adc_data_mask(dev, &mask) && mask > 0x3ff)
++		max = KEY_DOWN_MAX_VAL * (mask + 1) / 1024;
++
++	printf("download key: %s channel %d = %u (pressed if %u-%u)\n",
++	       dev->name, channel, val, KEY_DOWN_MIN_VAL, max);
++
++	return val <= max;
++}
++#endif
++
+ __weak int rockchip_dnl_key_pressed(void)
+ {
+-#if CONFIG_IS_ENABLED(ADC)
++#if CONFIG_IS_ENABLED(ROCKCHIP_RECOVERY_ADC)
++	return rockchip_dnl_key_adc_pressed();
++#elif CONFIG_IS_ENABLED(ADC)
+ 	unsigned int val;
+ 	struct udevice *dev;
+ 	struct uclass *uc;
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ricardo Pardini <ricardo@pardini.net>
+Date: Mon, 14 Dec 2026 22:54:54 +0100
+Subject: [PATCH 5/7] rockchip: boot_mode: Support a recovery button in
+ /options/u-boot
+
+Which ADC channel (or GPIO) the download key is on, and what a pressed
+key reads, is board specific. The device tree already describes such
+keys as buttons, e.g. an adc-keys node with a press-threshold-microvolt,
+so let a board point at one instead.
+
+Read the download key from the button referenced by the recovery-button
+property of /options/u-boot, using the button uclass, before the ADC
+paths. A board -u-boot.dtsi can reference a button from the upstream
+DTS by path, so no label is needed:
+
+  / {
+  	options {
+  		u-boot {
+  			recovery-button = <&{/adc-keys/button-recovery}>;
+  		};
+  	};
+  };
+
+The optional recovery-action ("bootrom", "ums" or "rockusb") and
+recovery-action-args properties override the Kconfig action and its
+arguments.
+
+Boards without a recovery-button keep the current behavior.
+
+Suggested-by: Jonas Karlman <jonas@kwiboo.se>
+Suggested-by: Tianling Shen <cnsztl@gmail.com>
+Link: https://lore.kernel.org/r/20260610030154.173455-1-cnsztl@gmail.com
+---
+ arch/arm/mach-rockchip/Kconfig     | 11 ++++--
+ arch/arm/mach-rockchip/boot_mode.c | 55 ++++++++++++++++++++++++++++++
+ 2 files changed, 63 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/mach-rockchip/Kconfig b/arch/arm/mach-rockchip/Kconfig
+index df8b10dceaa..6d9b0bea37b 100644
+--- a/arch/arm/mach-rockchip/Kconfig
++++ b/arch/arm/mach-rockchip/Kconfig
+@@ -945,6 +945,10 @@ choice
+ 	  What U-Boot proper does when it finds the download (recovery) key
+ 	  pressed at boot.
+ 
++	  The recovery-action ("bootrom", "ums" or "rockusb") and
++	  recovery-action-args properties of /options/u-boot in the device
++	  tree override this and ROCKCHIP_RECOVERY_ACTION_ARGS.
++
+ config ROCKCHIP_RECOVERY_ACTION_BOOTROM
+ 	bool "Reset to BootROM download (MaskROM) mode"
+ 	help
+@@ -983,9 +987,10 @@ config ROCKCHIP_RECOVERY_ADC
+ 	  ROCKCHIP_RECOVERY_ADC_CHANNEL, with a threshold that works for
+ 	  any SARADC resolution (10, 12 or 13 bits).
+ 
+-	  When disabled, the download key is read as before: only from an
+-	  ADC device named "saradc*", channel 1, pressed if the raw value
+-	  is 0-30.
++	  A recovery-button in /options/u-boot in the device tree takes
++	  precedence. When neither is set, the download key is read as
++	  before: only from an ADC device named "saradc*", channel 1,
++	  pressed if the raw value is 0-30.
+ 
+ config ROCKCHIP_RECOVERY_ADC_CHANNEL
+ 	int "SARADC channel of the download key"
+diff --git a/arch/arm/mach-rockchip/boot_mode.c b/arch/arm/mach-rockchip/boot_mode.c
+index 679f0191adb..c5cae4d8087 100644
+--- a/arch/arm/mach-rockchip/boot_mode.c
++++ b/arch/arm/mach-rockchip/boot_mode.c
+@@ -5,6 +5,7 @@
+ 
+ #include <adc.h>
+ #include <bootstage.h>
++#include <button.h>
+ #include <cli.h>
+ #include <command.h>
+ #include <env.h>
+@@ -12,6 +13,7 @@
+ #include <asm/io.h>
+ #include <asm/arch-rockchip/boot_mode.h>
+ #include <dm/device.h>
++#include <dm/ofnode.h>
+ #include <dm/uclass.h>
+ #include <linux/printk.h>
+ 
+@@ -103,8 +105,40 @@ static int rockchip_dnl_key_adc_pressed(void)
+ }
+ #endif
+ 
++/* Return: 1 if pressed, 0 if not, -ENOENT if not set */
++static int rockchip_dnl_key_button_pressed(void)
++{
++	struct udevice *dev;
++	enum button_state_t state;
++	ofnode node;
++	int ret;
++
++	if (!CONFIG_IS_ENABLED(BUTTON) ||
++	    ofnode_options_get_by_phandle("recovery-button", &node))
++		return -ENOENT;
++
++	ret = uclass_get_device_by_ofnode(UCLASS_BUTTON, node, &dev);
++	if (ret) {
++		pr_err("%s: recovery-button %s is not a button: %d\n",
++		       __func__, ofnode_get_name(node), ret);
++		return 0;
++	}
++
++	state = button_get_state(dev);
++	printf("download key: %s %s\n", dev->name,
++	       state == BUTTON_ON ? "pressed" : "released");
++
++	return state == BUTTON_ON;
++}
++
+ __weak int rockchip_dnl_key_pressed(void)
+ {
++	int pressed;
++
++	pressed = rockchip_dnl_key_button_pressed();
++	if (pressed >= 0)
++		return pressed;
++
+ #if CONFIG_IS_ENABLED(ROCKCHIP_RECOVERY_ADC)
+ 	return rockchip_dnl_key_adc_pressed();
+ #elif CONFIG_IS_ENABLED(ADC)
+@@ -148,10 +182,31 @@ enum rockchip_recovery_action {
+ 	RECOVERY_ACTION_ROCKUSB,
+ };
+ 
++/* DT overrides Kconfig */
+ static enum rockchip_recovery_action rockchip_recovery_action(const char **args)
+ {
++	const char *action, *dt_args;
++
+ 	*args = CONFIG_ROCKCHIP_RECOVERY_ACTION_ARGS;
+ 
++	dt_args = ofnode_options_read_str("recovery-action-args");
++	if (dt_args)
++		*args = dt_args;
++
++	action = ofnode_options_read_str("recovery-action");
++	if (action) {
++		if (!strcmp(action, "bootrom"))
++			return RECOVERY_ACTION_BOOTROM;
++		if (!strcmp(action, "ums") &&
++		    IS_ENABLED(CONFIG_CMD_USB_MASS_STORAGE))
++			return RECOVERY_ACTION_UMS;
++		if (!strcmp(action, "rockusb") && IS_ENABLED(CONFIG_CMD_ROCKUSB))
++			return RECOVERY_ACTION_ROCKUSB;
++
++		pr_warn("%s: recovery-action \"%s\" not supported\n",
++			__func__, action);
++	}
++
+ 	if (IS_ENABLED(CONFIG_ROCKCHIP_RECOVERY_ACTION_UMS))
+ 		return RECOVERY_ACTION_UMS;
+ 	if (IS_ENABLED(CONFIG_ROCKCHIP_RECOVERY_ACTION_ROCKUSB))
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ricardo Pardini <ricardo@pardini.net>
+Date: Tue, 29 Dec 2026 14:26:31 +0100
+Subject: [PATCH 6/7] rockchip: Add rbrom command to reset to MaskROM mode
+
+Boards without a usable download key, or without physical access to it,
+have no easy way into BootROM download (MaskROM) mode from the U-Boot
+prompt: it takes a mw to a SoC-specific BOOT_MODE_REG, on RK3568 and
+RK3588 another one to keep the flag across the reset, and then a reset.
+
+Add an rbrom command that does all of it, through the same function as the
+download key. The name is the one used by the vendor U-Boot. It is a
+platform command with its own Kconfig option, like Tegra's enterrcm.
+
+Enable it by default on all SoCs with a BOOT_MODE_REG. It does not allow
+anything that mw and reset at the prompt do not already allow.
+
+A similar command was proposed in 2022 [1], in cmd/boot.c, for Rockchip and
+Allwinner. The review suggested either platform-specific commands in their
+own files, as done here, or a generic "reset <mode>" based on
+UCLASS_REBOOT_MODE; the latter can still be added on top.
+
+[1] https://lore.kernel.org/r/cover.1656875482.git.msuchanek@suse.de
+---
+ arch/arm/include/asm/arch-rockchip/boot_mode.h |  1 +
+ arch/arm/mach-rockchip/Kconfig                 |  9 +++++++++
+ arch/arm/mach-rockchip/Makefile                |  1 +
+ arch/arm/mach-rockchip/boot_mode.c             |  2 +-
+ arch/arm/mach-rockchip/cmd_rbrom.c             | 18 ++++++++++++++++++
+ 5 files changed, 30 insertions(+), 1 deletion(-)
+ create mode 100644 arch/arm/mach-rockchip/cmd_rbrom.c
+
+diff --git a/arch/arm/include/asm/arch-rockchip/boot_mode.h b/arch/arm/include/asm/arch-rockchip/boot_mode.h
+index dded16ebbd6..04cee697b97 100644
+--- a/arch/arm/include/asm/arch-rockchip/boot_mode.h
++++ b/arch/arm/include/asm/arch-rockchip/boot_mode.h
+@@ -21,6 +21,7 @@
+ #ifndef __ASSEMBLY__
+ int setup_boot_mode(void);
+ void rockchip_dnl_flag_retain_on_reset(void);
++void rockchip_reset_to_dnl_mode(void);
+ #endif
+ 
+ #endif
+diff --git a/arch/arm/mach-rockchip/Kconfig b/arch/arm/mach-rockchip/Kconfig
+index 6d9b0bea37b..7b1373f2ada 100644
+--- a/arch/arm/mach-rockchip/Kconfig
++++ b/arch/arm/mach-rockchip/Kconfig
+@@ -1117,6 +1117,15 @@ config SPL_ROCKCHIP_HANG_TO_BROM
+ 	  another register, and TF-A, which copies it there on reset, is not
+ 	  running yet.
+ 
++config CMD_RBROM
++	bool "rbrom command"
++	depends on CMDLINE && ROCKCHIP_BOOT_MODE_REG != 0
++	default y
++	help
++	  Add the rbrom command, which resets the board to BootROM download
++	  (MaskROM) mode, for recovery over USB. Same name as in the vendor
++	  U-Boot.
++
+ config SPL_MMC
+ 	default y if !SPL_ROCKCHIP_BACK_TO_BROM
+ 
+diff --git a/arch/arm/mach-rockchip/Makefile b/arch/arm/mach-rockchip/Makefile
+index 31d46f46a1c..3b51ac32333 100644
+--- a/arch/arm/mach-rockchip/Makefile
++++ b/arch/arm/mach-rockchip/Makefile
+@@ -16,6 +16,7 @@ obj-spl-$(CONFIG_ROCKCHIP_RK3036) += rk3036-board-spl.o spl_common.o
+ 
+ ifeq ($(CONFIG_XPL_BUILD)$(CONFIG_TPL_BUILD),)
+ obj-$(CONFIG_ROCKCHIP_COMMON_BOARD) += board.o
++obj-$(CONFIG_CMD_RBROM) += cmd_rbrom.o
+ endif
+ 
+ ifeq ($(CONFIG_TPL_BUILD),)
+diff --git a/arch/arm/mach-rockchip/boot_mode.c b/arch/arm/mach-rockchip/boot_mode.c
+index c5cae4d8087..5898f7d92a1 100644
+--- a/arch/arm/mach-rockchip/boot_mode.c
++++ b/arch/arm/mach-rockchip/boot_mode.c
+@@ -30,7 +30,7 @@ __weak void rockchip_dnl_flag_retain_on_reset(void)
+ {
+ }
+ 
+-static void rockchip_reset_to_dnl_mode(void)
++void rockchip_reset_to_dnl_mode(void)
+ {
+ 	puts("entering download mode ...\n");
+ 	writel(BOOT_BROM_DOWNLOAD, CONFIG_ROCKCHIP_BOOT_MODE_REG);
+diff --git a/arch/arm/mach-rockchip/cmd_rbrom.c b/arch/arm/mach-rockchip/cmd_rbrom.c
+new file mode 100644
+index 00000000000..9a280d663b3
+--- /dev/null
++++ b/arch/arm/mach-rockchip/cmd_rbrom.c
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: GPL-2.0+
++
++#include <command.h>
++#include <asm/arch-rockchip/boot_mode.h>
++
++static int do_rbrom(struct cmd_tbl *cmdtp, int flag, int argc,
++		    char *const argv[])
++{
++	rockchip_reset_to_dnl_mode();
++
++	return CMD_RET_FAILURE;
++}
++
++U_BOOT_CMD(
++	rbrom, 1, 0, do_rbrom,
++	"reset to BootROM download (MaskROM) mode",
++	""
++);
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ricardo Pardini <ricardo@pardini.net>
+Date: Tue, 29 Dec 2026 14:26:32 +0100
+Subject: [PATCH 7/7] rockchip: rockusb: Support resetting to MaskROM mode
+
+The rockusb reset command carries a subcode, e.g. 3 in "rkdeveloptool
+rd 3", which asks for a reset to BootROM download (MaskROM) mode. The
+gadget passes it to rkusb_set_reboot_flag() before the reset, but there is
+only a weak version of that function, which prints it, so the board always
+does a normal reset.
+
+Implement rkusb_set_reboot_flag() for the MaskROM subcode, with the same
+function as the download key and the rbrom command. Everything else is
+still a normal reset. The vendor U-Boot handles subcode 3 the same way.
+
+While at it, make f_rockusb.h include what it uses.
+---
+ arch/arm/include/asm/arch-rockchip/f_rockusb.h | 5 +++++
+ arch/arm/mach-rockchip/boot_mode.c             | 9 +++++++++
+ 2 files changed, 14 insertions(+)
+
+diff --git a/arch/arm/include/asm/arch-rockchip/f_rockusb.h b/arch/arm/include/asm/arch-rockchip/f_rockusb.h
+index 9abb3b16c42..72de227cbca 100644
+--- a/arch/arm/include/asm/arch-rockchip/f_rockusb.h
++++ b/arch/arm/include/asm/arch-rockchip/f_rockusb.h
+@@ -8,6 +8,7 @@
+ #ifndef _F_ROCKUSB_H_
+ #define _F_ROCKUSB_H_
+ #include <blk.h>
++#include <linux/usb/composite.h>
+ 
+ #define ROCKUSB_VERSION		"0.1"
+ 
+@@ -29,6 +30,9 @@
+ #define RKUSB_BUF_SIZE		EP_BUFFER_SIZE * 2
+ #define RKBLOCK_BUF_SIZE		4096
+ 
++/* K_FW_RESET subcode */
++#define RKUSB_RESET_MASKROM		3
++
+ #define RKUSB_STATUS_IDLE			0
+ #define RKUSB_STATUS_CMD			1
+ #define RKUSB_STATUS_RXDATA			2
+@@ -132,4 +136,5 @@ struct f_rockusb {
+ 
+ /* init rockusb device, tell rockusb which device you want to read/write*/
+ void rockusb_dev_init(char *dev_type, int dev_index);
++void rkusb_set_reboot_flag(int flag);
+ #endif /* _F_ROCKUSB_H_ */
+diff --git a/arch/arm/mach-rockchip/boot_mode.c b/arch/arm/mach-rockchip/boot_mode.c
+index 5898f7d92a1..bf700af41e0 100644
+--- a/arch/arm/mach-rockchip/boot_mode.c
++++ b/arch/arm/mach-rockchip/boot_mode.c
+@@ -12,6 +12,7 @@
+ #include <log.h>
+ #include <asm/io.h>
+ #include <asm/arch-rockchip/boot_mode.h>
++#include <asm/arch-rockchip/f_rockusb.h>
+ #include <dm/device.h>
+ #include <dm/ofnode.h>
+ #include <dm/uclass.h>
+@@ -38,6 +39,14 @@ void rockchip_reset_to_dnl_mode(void)
+ 	do_reset(NULL, 0, 0, NULL);
+ }
+ 
++#if CONFIG_IS_ENABLED(USB_FUNCTION_ROCKUSB)
++void rkusb_set_reboot_flag(int flag)
++{
++	if (flag == RKUSB_RESET_MASKROM)
++		rockchip_reset_to_dnl_mode();
++}
++#endif
++
+ /*
+  * detect download key status by adc, most rockchip
+  * based boards use adc sample the download key status,

@@ -8,6 +8,8 @@
 # Compile-cache backend: ccache (https://ccache.dev/).
 # Enable with ENABLE_EXTENSIONS=ccache; only one compile-cache backend may be enabled.
 
+register_compile_cache_backend "ccache"
+
 # SHOW_CCACHE state shared by the pre and post hooks.
 declare -g __ext_ccache_dir_actual=""
 declare -g __ext_ccache_dir_size_before=""
@@ -19,8 +21,6 @@ function add_host_dependencies__ccache() {
 }
 
 function compile_prepare_vars__ccache() {
-	COMPILE_CACHE_BACKENDS+=("ccache")
-
 	# Core prefixes ${CCACHE} to the compiler for kernel, u-boot, ATF and Crust.
 	export CCACHE="ccache"
 

@@ -1,0 +1,623 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "D.R.racer" <drracer@seznam.cz>
+Date: Tue, 22 Dec 2026 06:58:31 +0100
+Subject: [PATCH] media: cedrus: h264 enc: export the MB information of the
+ A10/A20
+
+On P-frames the A10/A20 VE writes one 64-bit record per macroblock into
+the MV buffer: the MB mode and the motion vectors (integer part and a
+quarter-pel remainder per 8x8 quadrant). Motion detection can use them
+instead of comparing the pictures on the CPU.
+
+Export them through a read-only U32 array control that, like
+V4L2_CID_MPEG_VIDEO_AVERAGE_QP, applies to the last dequeued CAPTURE
+buffer: a header (magic and version, valid flag, buffer sequence, MB
+grid) and then the records in raster order. A boolean control enables
+the copy. When it is off, nothing is copied.
+
+The next job overwrites the MV buffer, and jobs complete before the
+client dequeues the buffers. So job_finish copies the records into an
+image that belongs to the CAPTURE buffer, and buf_finish publishes the
+image when the buffer is dequeued. buf_prepare allocates the image for
+the current OUTPUT format, also while the copy is off, so that the copy
+can be enabled while buffers are queued. job_finish checks its capacity,
+because the format can change after QBUF. Without memory for the image,
+the buffer only gets no MB information. When the records are not valid
+(I-frames, failed jobs), buf_finish clears them.
+
+The array follows the OUTPUT format and is cleared at every stream
+start, so that a header of a previous session, whose sequence numbers
+restarted at 0, cannot match a buffer of the new one. The clear is done
+in place, so that it cannot fail for lack of memory.
+
+On the A10/A20 the MV buffer is cached (non-coherent): from uncached
+memory, the copy in the interrupt handler took up to 0.63 ms at
+1920x1088. job_finish syncs the records for the CPU before the copy, and
+for the VE after it. The buffer has at least two pages: with the
+default CMA pool, dma_alloc_noncoherent() takes a single page from the
+page allocator, and that page can be outside the DRAM window of the VE.
+If the pool has no room, a larger buffer can still land outside the
+window; the window check then fails the stream start, as before. The controls exist only on the A10/A20 variant. The layout is
+documented in uapi/cedrus-enc.h. The control range is not reserved in
+v4l2-controls.h. It starts at V4L2_CID_USER_BASE + 0x2000, well above
+the reserved ranges (Linux 7.4 reserves + 0x1240 for DCMIPP).
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/staging/media/sunxi/cedrus/cedrus.h   |   6 +
+ .../staging/media/sunxi/cedrus/cedrus_enc.h   |   8 +
+ .../media/sunxi/cedrus/cedrus_enc_h264.c      | 320 +++++++++++++++++-
+ .../media/sunxi/cedrus/uapi/cedrus-enc.h      |  73 ++++
+ 4 files changed, 393 insertions(+), 14 deletions(-)
+ create mode 100644 drivers/staging/media/sunxi/cedrus/uapi/cedrus-enc.h
+
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.h b/drivers/staging/media/sunxi/cedrus/cedrus.h
+index 552e691..b30f559 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
+@@ -118,6 +118,12 @@ struct cedrus_buffer {
+ 			dma_addr_t	mv_col_buf_dma;
+ 			ssize_t		mv_col_buf_size;
+ 		} h265;
++		/* Encoder CAPTURE buffers, A10/A20: V4L2_CID_CEDRUS_ENC_MB_INFO. */
++		struct {
++			u32		*mb_info;
++			unsigned int	mb_info_elems;
++			bool		mb_info_filled;
++		} enc;
+ 	} codec;
+ };
+ 
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc.h b/drivers/staging/media/sunxi/cedrus/cedrus_enc.h
+index ae27dde..9efe2d1 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_enc.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc.h
+@@ -100,6 +100,11 @@ struct cedrus_enc_h264_context {
+ 	void				*mv_buf;
+ 	dma_addr_t			mv_buf_dma;
+ 	unsigned int			mv_buf_size;
++	/*
++	 * A10/A20: cached (non-coherent), for the copy of the records into
++	 * V4L2_CID_CEDRUS_ENC_MB_INFO.
++	 */
++	bool				mv_buf_noncoherent;
+ 
+ 	void				*deblk;
+ 	dma_addr_t			deblk_dma;
+@@ -166,6 +171,9 @@ struct cedrus_enc_ctx {
+ 	struct vb2_v4l2_buffer		*dst_buf;
+ 	unsigned int			sequence_out;
+ 	unsigned int			sequence_cap;
++	/* A10/A20 only, NULL on other variants. */
++	struct v4l2_ctrl		*mb_info_enable;
++	struct v4l2_ctrl		*mb_info;
+ 	/* CAPTURE sizeimage set by the client, 0 for the default */
+ 	u32				coded_size_request;
+ 	/*
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+index b5545c2..b02a8dd 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+@@ -16,6 +16,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/reset.h>
+ #include <linux/sizes.h>
++#include <linux/slab.h>
+ #include <linux/types.h>
+ #include <linux/version.h>
+ #include <linux/videodev2.h>
+@@ -32,6 +33,7 @@
+ #include "cedrus_enc.h"
+ #include "cedrus_hw.h"
+ #include "cedrus_regs.h"
++#include "uapi/cedrus-enc.h"
+ 
+ static inline void cedrus_enc_coded_dma(struct cedrus_ctx *ctx,
+ 					dma_addr_t *addr, unsigned int *size)
+@@ -531,6 +533,39 @@ static void cedrus_enc_h264_free(struct device *dev, unsigned int size,
+ 	*buf = NULL;
+ }
+ 
++/*
++ * A cached buffer that the VE writes and the CPU reads: owned by the VE,
++ * except between dma_sync_single_for_cpu() and dma_sync_single_for_device()
++ * in cedrus_enc_h264_mb_info_fill(). Bidirectional only for the first sync.
++ */
++static void *cedrus_enc_h264_alloc_noncoherent(struct cedrus_dev *dev,
++					       size_t size, dma_addr_t *dma)
++{
++	void *buf;
++
++	buf = dma_alloc_noncoherent(dev->dev, size, dma, DMA_BIDIRECTIONAL,
++				    GFP_KERNEL);
++	if (!buf)
++		return NULL;
++
++	if (!cedrus_dma_in_window(dev, *dma, size)) {
++		dev_err_ratelimited(dev->dev,
++				    "buffer at %pad is outside the DRAM window of the VE\n",
++				    dma);
++		dma_free_noncoherent(dev->dev, size, buf, *dma,
++				     DMA_BIDIRECTIONAL);
++		return NULL;
++	}
++
++	/*
++	 * The allocator zeroed it through the cache: write the zeros back, so
++	 * that records the VE does not write read as 0, not as old memory.
++	 */
++	dma_sync_single_for_device(dev->dev, *dma, size, DMA_BIDIRECTIONAL);
++
++	return buf;
++}
++
+ static int cedrus_enc_h264_buffer_setup(struct cedrus_ctx *cedrus_ctx,
+ 					struct cedrus_enc_h264_buffer *h264_buffer)
+ {
+@@ -620,8 +655,17 @@ static void cedrus_enc_h264_cleanup(struct cedrus_ctx *cedrus_ctx)
+ 			     h264_ctx->aux_b9c_dma);
+ 	cedrus_enc_h264_free(dev, h264_ctx->deblk_size, &h264_ctx->deblk,
+ 			     h264_ctx->deblk_dma);
+-	cedrus_enc_h264_free(dev, h264_ctx->mv_buf_size, &h264_ctx->mv_buf,
+-			     h264_ctx->mv_buf_dma);
++	if (h264_ctx->mv_buf_noncoherent) {
++		if (h264_ctx->mv_buf)
++			dma_free_noncoherent(dev, h264_ctx->mv_buf_size,
++					     h264_ctx->mv_buf,
++					     h264_ctx->mv_buf_dma,
++					     DMA_BIDIRECTIONAL);
++		h264_ctx->mv_buf = NULL;
++	} else {
++		cedrus_enc_h264_free(dev, h264_ctx->mv_buf_size,
++				     &h264_ctx->mv_buf, h264_ctx->mv_buf_dma);
++	}
+ 	cedrus_enc_h264_free(dev, h264_ctx->mb_info_size, &h264_ctx->mb_info,
+ 			     h264_ctx->mb_info_dma);
+ }
+@@ -654,10 +698,33 @@ static int cedrus_enc_h264_setup(struct cedrus_ctx *cedrus_ctx)
+ 
+ 	/* Motion Vector & Deblocking Auxiliary Buffers (required on H616/H618) */
+ 	h264_ctx->mv_buf_size = ALIGN(h264_ctx->width_mbs * h264_ctx->height_mbs * 32, SZ_4K);
+-	h264_ctx->mv_buf = cedrus_dma_alloc(cedrus_ctx->dev,
+-					    h264_ctx->mv_buf_size,
+-					    &h264_ctx->mv_buf_dma, GFP_KERNEL,
+-					    DMA_ATTR_NO_KERNEL_MAPPING);
++	/*
++	 * A10/A20: the CPU copies the MV records (V4L2_CID_CEDRUS_ENC_MB_INFO)
++	 * in the interrupt handler. From uncached memory that takes up to
++	 * 0.6 ms at 1920x1088, so the buffer is cached.
++	 */
++	h264_ctx->mv_buf_noncoherent = cedrus_ctx->dev->enc_a20;
++	/*
++	 * With the default CMA pool, dma_alloc_noncoherent() takes a single
++	 * page from the page allocator, so that page can be outside the DRAM
++	 * window of the VE (up to 128 MBs, e.g. 176x144). Larger buffers come
++	 * from the pool first. The coherent buffers are not affected: on arm32
++	 * dma_alloc_attrs() takes every size from the pool.
++	 */
++	if (h264_ctx->mv_buf_noncoherent) {
++		h264_ctx->mv_buf_size = max_t(unsigned int,
++					      h264_ctx->mv_buf_size,
++					      2 * PAGE_SIZE);
++		h264_ctx->mv_buf = cedrus_enc_h264_alloc_noncoherent(cedrus_ctx->dev,
++								     h264_ctx->mv_buf_size,
++								     &h264_ctx->mv_buf_dma);
++	} else {
++		h264_ctx->mv_buf = cedrus_dma_alloc(cedrus_ctx->dev,
++						    h264_ctx->mv_buf_size,
++						    &h264_ctx->mv_buf_dma,
++						    GFP_KERNEL,
++						    DMA_ATTR_NO_KERNEL_MAPPING);
++	}
+ 	if (!h264_ctx->mv_buf) {
+ 		ret = -ENOMEM;
+ 		goto error_dma;
+@@ -1476,6 +1543,50 @@ static void cedrus_enc_h264_job_trigger(struct cedrus_ctx *ctx)
+ 		     VE_ENC_AVC_STARTTRIG_TYPE_ENC_START);
+ }
+ 
++/*
++ * A10/A20, from job_finish (IRQ), before the next job overwrites the MV
++ * buffer: copy the MV records into the MB information image of the coded
++ * buffer. The VE writes them for P-frames only, in rows of ALIGN(mb_w, 4)
++ * MBs. buf_finish publishes the image when the buffer is dequeued, and
++ * clears the records if they are not valid.
++ */
++static void cedrus_enc_h264_mb_info_fill(struct cedrus_ctx *ctx, int state)
++{
++	struct cedrus_enc_h264_context *h264_ctx = &ctx->enc->h264;
++	struct cedrus_buffer *buf = vb2_v4l2_to_cedrus_buffer(ctx->enc->dst_buf);
++	unsigned int mb_w = h264_ctx->width_mbs;
++	unsigned int mb_h = h264_ctx->height_mbs;
++	unsigned int stride = ALIGN(mb_w, 4) * 8;
++	u32 *image = buf->codec.enc.mb_info;
++	unsigned int row;
++	bool valid;
++
++	if (!image || !READ_ONCE(ctx->enc->mb_info_enable->cur.val) ||
++	    buf->codec.enc.mb_info_elems < CEDRUS_ENC_MB_INFO_ELEMS(mb_w, mb_h))
++		return;
++
++	valid = state == VB2_BUF_STATE_DONE &&
++		ctx->enc->job.frame_type == CEDRUS_ENC_H264_FRAME_TYPE_P;
++
++	image[0] = CEDRUS_ENC_MB_INFO_MAGIC | CEDRUS_ENC_MB_INFO_VERSION |
++		   (valid ? CEDRUS_ENC_MB_INFO_FLAG_VALID : 0);
++	/* image[1], the buffer sequence, is set in buf_finish. */
++	image[2] = mb_w | mb_h << 16;
++	image[3] = 0;
++
++	if (valid) {
++		dma_sync_single_for_cpu(ctx->dev->dev, h264_ctx->mv_buf_dma,
++					mb_h * stride, DMA_FROM_DEVICE);
++		for (row = 0; row < mb_h; row++)
++			memcpy(&image[CEDRUS_ENC_MB_INFO_HDR_ELEMS + row * mb_w * 2],
++			       h264_ctx->mv_buf + row * stride, mb_w * 8);
++		dma_sync_single_for_device(ctx->dev->dev, h264_ctx->mv_buf_dma,
++					   mb_h * stride, DMA_FROM_DEVICE);
++	}
++
++	buf->codec.enc.mb_info_filled = true;
++}
++
+ static void cedrus_enc_h264_job_finish(struct cedrus_ctx *ctx, int state)
+ {
+ 	struct cedrus_dev *dev = ctx->dev;
+@@ -1484,6 +1595,9 @@ static void cedrus_enc_h264_job_finish(struct cedrus_ctx *ctx, int state)
+ 	struct cedrus_enc_h264_job *job = &ctx->enc->job;
+ 	u32 length;
+ 
++	if (ctx->enc->mb_info)
++		cedrus_enc_h264_mb_info_fill(ctx, state);
++
+ 	if (state != VB2_BUF_STATE_DONE) {
+ 		vb2_set_plane_payload(vb2_buffer, 0, 0);
+ 		return;
+@@ -1743,6 +1857,34 @@ static const struct v4l2_ctrl_config cedrus_enc_h264_ctrl_configs[] = {
+ 	},
+ };
+ 
++/*
++ * A10/A20 only. No ops: the driver sets MB_INFO itself, and the codec
++ * validate/prepare must not see these controls.
++ */
++static const struct v4l2_ctrl_config cedrus_enc_mb_info_ctrl_configs[] = {
++	{
++		.id		= V4L2_CID_CEDRUS_ENC_MB_INFO_ENABLE,
++		.name		= "MB Information Enable",
++		.type		= V4L2_CTRL_TYPE_BOOLEAN,
++		.min		= 0,
++		.max		= 1,
++		.step		= 1,
++		.def		= 0,
++	},
++	{
++		.id		= V4L2_CID_CEDRUS_ENC_MB_INFO,
++		.name		= "MB Information",
++		.type		= V4L2_CTRL_TYPE_U32,
++		.flags		= V4L2_CTRL_FLAG_READ_ONLY,
++		.min		= 0,
++		.max		= U32_MAX,
++		.step		= 1,
++		.def		= 0,
++		/* Resized to the MB grid of the OUTPUT format. */
++		.dims		= { CEDRUS_ENC_MB_INFO_ELEMS(1, 1) },
++	},
++};
++
+ static const struct v4l2_frmsize_stepwise cedrus_enc_h264_frmsize = {
+ 	.min_width	= 16,
+ 	.max_width	= 4096,
+@@ -2173,6 +2315,77 @@ static int cedrus_enc_try_fmt_cap(struct file *file, void *priv,
+ 	return 0;
+ }
+ 
++/* MB information (A10/A20) */
++
++static unsigned int cedrus_enc_mb_info_elems(struct cedrus_ctx *ctx)
++{
++	return CEDRUS_ENC_MB_INFO_ELEMS(DIV_ROUND_UP(ctx->src_fmt.width, 16),
++					DIV_ROUND_UP(ctx->src_fmt.height, 16));
++}
++
++/*
++ * Size the MB information array to the MB grid of the OUTPUT format, and
++ * clear it if @clear: at stream start, so that a header of a previous
++ * session, whose sequence numbers restarted at 0, cannot match a buffer of
++ * the new one. The array is cleared in place, so that the clear does not
++ * need memory, and without a control event: it has no valid data before the
++ * first dequeued buffer. If the resize fails, the array keeps its old size
++ * and is cleared also.
++ */
++static void cedrus_enc_mb_info_resize(struct cedrus_ctx *ctx, bool clear)
++{
++	struct v4l2_ctrl *ctrl = ctx->enc->mb_info;
++	u32 dims[V4L2_CTRL_MAX_DIMS] = { cedrus_enc_mb_info_elems(ctx) };
++
++	if (!ctrl)
++		return;
++
++	v4l2_ctrl_lock(ctrl);
++	if (ctrl->elems != dims[0]) {
++		/* A new array is all zeros. */
++		if (!__v4l2_ctrl_modify_dimensions(ctrl, dims))
++			clear = false;
++		else
++			dev_warn(ctx->dev->dev,
++				 "failed to resize the MB information control\n");
++	}
++	if (clear) {
++		ctrl->type_ops->init(ctrl, 0, ctrl->p_cur);
++		ctrl->type_ops->init(ctrl, 0, ctrl->p_new);
++	}
++	v4l2_ctrl_unlock(ctrl);
++}
++
++/*
++ * Called from buf_prepare for CAPTURE buffers: the image follows the OUTPUT
++ * format. It is allocated also while MB information is disabled, because the
++ * control can be enabled while the buffer is queued. job_finish checks the
++ * capacity, because the format can change after QBUF.
++ */
++static void cedrus_enc_mb_info_prepare(struct cedrus_ctx *ctx,
++				       struct cedrus_buffer *buf)
++{
++	unsigned int elems = cedrus_enc_mb_info_elems(ctx);
++	u32 *image;
++
++	buf->codec.enc.mb_info_filled = false;
++
++	if (!ctx->enc->mb_info || buf->codec.enc.mb_info_elems >= elems)
++		return;
++
++	/* Without the image, the buffer only gets no MB information. */
++	image = kvzalloc(array_size(elems, sizeof(*image)), GFP_KERNEL);
++	if (!image) {
++		dev_warn_ratelimited(ctx->dev->dev,
++				     "no memory for the MB information\n");
++		return;
++	}
++
++	kvfree(buf->codec.enc.mb_info);
++	buf->codec.enc.mb_info = image;
++	buf->codec.enc.mb_info_elems = elems;
++}
++
+ static int cedrus_enc_s_fmt_out(struct file *file, void *priv,
+ 				struct v4l2_format *f)
+ {
+@@ -2195,6 +2408,8 @@ static int cedrus_enc_s_fmt_out(struct file *file, void *priv,
+ 		ctx->dst_fmt.sizeimage = ctx->enc->coded_size_request;
+ 	cedrus_enc_prepare_dst_fmt(ctx, &ctx->dst_fmt);
+ 
++	cedrus_enc_mb_info_resize(ctx, false);
++
+ 	return 0;
+ }
+ 
+@@ -2553,14 +2768,71 @@ static int cedrus_enc_buf_prepare(struct vb2_buffer *vb)
+ 	 * Capture buffers are progressive; setting the field here also
+ 	 * covers the empty LAST buffers completed by the m2m helpers.
+ 	 */
+-	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
++	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type)) {
+ 		vb2_set_plane_payload(vb, 0, pix->sizeimage);
+-	else
+-		to_vb2_v4l2_buffer(vb)->field = V4L2_FIELD_NONE;
++		return 0;
++	}
++
++	to_vb2_v4l2_buffer(vb)->field = V4L2_FIELD_NONE;
++
++	cedrus_enc_mb_info_prepare(ctx, vb2_to_cedrus_buffer(vb));
+ 
+ 	return 0;
+ }
+ 
++/*
++ * At VIDIOC_DQBUF: publish the MB information of the dequeued CAPTURE
++ * buffer. It applies to the last dequeued buffer, like
++ * V4L2_CID_MPEG_VIDEO_AVERAGE_QP.
++ */
++static void cedrus_enc_buf_finish(struct vb2_buffer *vb)
++{
++	struct cedrus_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++	struct cedrus_buffer *buf = vb2_to_cedrus_buffer(vb);
++	struct v4l2_ctrl *ctrl = ctx->enc->mb_info;
++	u32 *image = buf->codec.enc.mb_info;
++	unsigned int mb_w, mb_h;
++
++	if (!ctrl || V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ||
++	    !buf->codec.enc.mb_info_filled)
++		return;
++
++	buf->codec.enc.mb_info_filled = false;
++
++	/*
++	 * Nobody reads it after STREAMOFF or at close. A job that the VE
++	 * reported as failed publishes its header without the valid flag.
++	 */
++	if (!vb2_is_streaming(vb->vb2_queue) ||
++	    (vb->state != VB2_BUF_STATE_DONE && vb->state != VB2_BUF_STATE_ERROR))
++		return;
++
++	image[1] = to_vb2_v4l2_buffer(vb)->sequence;
++	mb_w = image[2] & 0xffff;
++	mb_h = image[2] >> 16;
++	if (!(image[0] & CEDRUS_ENC_MB_INFO_FLAG_VALID))
++		memset(&image[CEDRUS_ENC_MB_INFO_HDR_ELEMS], 0,
++		       array_size(2 * mb_w * mb_h, sizeof(*image)));
++
++	/* The core copies ctrl->elems elements: the image must match. */
++	v4l2_ctrl_lock(ctrl);
++	if (ctrl->elems == CEDRUS_ENC_MB_INFO_ELEMS(mb_w, mb_h))
++		__v4l2_ctrl_s_ctrl_compound(ctrl, V4L2_CTRL_TYPE_U32, image);
++	v4l2_ctrl_unlock(ctrl);
++}
++
++static void cedrus_enc_buf_cleanup(struct vb2_buffer *vb)
++{
++	struct cedrus_buffer *buf = vb2_to_cedrus_buffer(vb);
++
++	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
++		return;
++
++	kvfree(buf->codec.enc.mb_info);
++	buf->codec.enc.mb_info = NULL;
++	buf->codec.enc.mb_info_elems = 0;
++}
++
+ static void cedrus_enc_buf_queue(struct vb2_buffer *vb)
+ {
+ 	struct cedrus_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+@@ -2610,6 +2882,9 @@ static int cedrus_enc_start_streaming(struct vb2_queue *vq, unsigned int count)
+ 	else
+ 		ctx->enc->sequence_cap = 0;
+ 
++	/* The sequence numbers restart: drop the MB information of before. */
++	cedrus_enc_mb_info_resize(ctx, true);
++
+ 	if (!V4L2_TYPE_IS_OUTPUT(vq->type)) {
+ 		/*
+ 		 * A CAPTURE restart resets the encoder (stateful encoder
+@@ -2717,6 +2992,8 @@ static const struct vb2_ops cedrus_enc_qops = {
+ 	.buf_prepare		= cedrus_enc_buf_prepare,
+ 	.buf_out_validate	= cedrus_enc_buf_out_validate,
+ 	.buf_queue		= cedrus_enc_buf_queue,
++	.buf_finish		= cedrus_enc_buf_finish,
++	.buf_cleanup		= cedrus_enc_buf_cleanup,
+ 	.start_streaming	= cedrus_enc_start_streaming,
+ 	.stop_streaming		= cedrus_enc_stop_streaming,
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
+@@ -2793,10 +3070,14 @@ static void cedrus_enc_h264_ctrl_config_a20(struct v4l2_ctrl_config *cfg)
+ static int cedrus_enc_init_ctrls(struct cedrus_ctx *ctx)
+ {
+ 	struct v4l2_ctrl_handler *hdl = &ctx->hdl;
+-	unsigned int count = ARRAY_SIZE(cedrus_enc_h264_ctrl_configs);
++	unsigned int codec_count = ARRAY_SIZE(cedrus_enc_h264_ctrl_configs);
++	unsigned int count = codec_count;
+ 	unsigned int i;
+ 	int ret;
+ 
++	if (ctx->dev->enc_a20)
++		count += ARRAY_SIZE(cedrus_enc_mb_info_ctrl_configs);
++
+ 	ctx->enc->ctrls = kcalloc(count, sizeof(*ctx->enc->ctrls), GFP_KERNEL);
+ 	if (!ctx->enc->ctrls)
+ 		return -ENOMEM;
+@@ -2810,11 +3091,17 @@ static int cedrus_enc_init_ctrls(struct cedrus_ctx *ctx)
+ 	}
+ 
+ 	for (i = 0; i < count; i++) {
+-		struct v4l2_ctrl_config cfg = cedrus_enc_h264_ctrl_configs[i];
++		struct v4l2_ctrl_config cfg;
++
++		if (i < codec_count) {
++			cfg = cedrus_enc_h264_ctrl_configs[i];
++			cfg.ops = &cedrus_enc_ctrl_ops;
++			if (ctx->dev->enc_a20)
++				cedrus_enc_h264_ctrl_config_a20(&cfg);
++		} else {
++			cfg = cedrus_enc_mb_info_ctrl_configs[i - codec_count];
++		}
+ 
+-		cfg.ops = &cedrus_enc_ctrl_ops;
+-		if (ctx->dev->enc_a20)
+-			cedrus_enc_h264_ctrl_config_a20(&cfg);
+ 		ctx->enc->ctrls[i] = v4l2_ctrl_new_custom(hdl, &cfg, ctx);
+ 		if (hdl->error) {
+ 			ret = hdl->error;
+@@ -2833,6 +3120,11 @@ static int cedrus_enc_init_ctrls(struct cedrus_ctx *ctx)
+ 		return ret;
+ 	}
+ 
++	ctx->enc->mb_info_enable =
++		cedrus_enc_ctrl_find(ctx, V4L2_CID_CEDRUS_ENC_MB_INFO_ENABLE);
++	ctx->enc->mb_info = cedrus_enc_ctrl_find(ctx, V4L2_CID_CEDRUS_ENC_MB_INFO);
++	cedrus_enc_mb_info_resize(ctx, false);
++
+ 	ctx->fh.ctrl_handler = hdl;
+ 	return 0;
+ }
+diff --git a/drivers/staging/media/sunxi/cedrus/uapi/cedrus-enc.h b/drivers/staging/media/sunxi/cedrus/uapi/cedrus-enc.h
+new file mode 100644
+index 0000000..283c072
+--- /dev/null
++++ b/drivers/staging/media/sunxi/cedrus/uapi/cedrus-enc.h
+@@ -0,0 +1,73 @@
++/* SPDX-License-Identifier: ((GPL-2.0+ WITH Linux-syscall-note) OR MIT) */
++/*
++ * Cedrus Video Engine Driver: encoder controls
++ *
++ * Per-macroblock information of the last dequeued coded (CAPTURE) buffer,
++ * as written by the A10/A20 VE for P-frames: the MB mode and the motion
++ * vectors.
++ */
++
++#ifndef _UAPI_CEDRUS_ENC_H_
++#define _UAPI_CEDRUS_ENC_H_
++
++#include <linux/types.h>
++#include <linux/v4l2-controls.h>
++
++/*
++ * Not reserved in v4l2-controls.h. Well above the driver ranges reserved
++ * there, which grow upwards from V4L2_CID_USER_BASE + 0x1000, so that
++ * the IDs do not change when new ranges are reserved there.
++ */
++#define V4L2_CID_USER_CEDRUS_BASE		(V4L2_CID_USER_BASE + 0x2000)
++
++/*
++ * Copy the MB information of every encoded frame (boolean, default 0). The
++ * driver reads it when a job completes: that is when it copies the data.
++ */
++#define V4L2_CID_CEDRUS_ENC_MB_INFO_ENABLE	(V4L2_CID_USER_CEDRUS_BASE + 0)
++
++/*
++ * MB information of the last dequeued CAPTURE buffer (read-only U32 array).
++ * Read it after each VIDIOC_DQBUF on the CAPTURE queue: the next dequeue
++ * replaces it. The array has CEDRUS_ENC_MB_INFO_ELEMS(mb_w, mb_h) elements
++ * for the current OUTPUT format; the dimensions change with the format.
++ *
++ * Compare [1] with the sequence of the dequeued buffer. A buffer without MB
++ * information leaves the previous data in place: MB information disabled
++ * when its job completed, no memory for the image, a job that did not
++ * start or timed out, or a buffer returned at STREAMOFF. A job that the VE
++ * reported as failed gives a header without CEDRUS_ENC_MB_INFO_FLAG_VALID.
++ * At stream start the array is all zeros.
++ *
++ * [0]  CEDRUS_ENC_MB_INFO_MAGIC | CEDRUS_ENC_MB_INFO_VERSION | flags
++ * [1]  sequence of the CAPTURE buffer the data belongs to
++ * [2]  mb_w | mb_h << 16
++ * [3]  reserved, 0
++ * [4]  records: mb_h rows of mb_w MBs, each MB a little-endian 64-bit
++ *      record stored as two U32 (low word first), raster order.
++ *      Valid only if CEDRUS_ENC_MB_INFO_FLAG_VALID is set (P-frames that
++ *      the VE encoded without error); all zeros otherwise.
++ *
++ * Record bits:
++ *   57..55  MB mode: 0 P16x16, 1 P16x8, 2 P8x16, 3 P8x8, 4 I4x4, 5 I16x16,
++ *           7 P_Skip (the vectors hold the predicted skip vector)
++ *   54..47  signed integer-pel MV x
++ *   46..40  signed integer-pel MV y
++ *   39..0   four signed 5-bit quarter-pel remainder pairs (x, y), one per
++ *           8x8 quadrant in raster order, from bit 39 down:
++ *           mv_qpel[q] = 4 * integer + remainder[q]
++ *   63..58  0
++ */
++#define V4L2_CID_CEDRUS_ENC_MB_INFO		(V4L2_CID_USER_CEDRUS_BASE + 1)
++
++#define CEDRUS_ENC_MB_INFO_MAGIC		(0xceU << 24)
++#define CEDRUS_ENC_MB_INFO_MAGIC_MASK		(0xffU << 24)
++#define CEDRUS_ENC_MB_INFO_VERSION		(1U << 16)
++#define CEDRUS_ENC_MB_INFO_VERSION_MASK		(0xffU << 16)
++#define CEDRUS_ENC_MB_INFO_FLAG_VALID		(1U << 0)
++
++#define CEDRUS_ENC_MB_INFO_HDR_ELEMS		4
++#define CEDRUS_ENC_MB_INFO_ELEMS(mb_w, mb_h) \
++	(CEDRUS_ENC_MB_INFO_HDR_ELEMS + 2 * (mb_w) * (mb_h))
++
++#endif
+-- 
+2.55.0
+

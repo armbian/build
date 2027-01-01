@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Igor Pecovnik <igor@armbian.com>
+Date: Mon, 28 Dec 2026 16:31:00 +0000
+Subject: [PATCH] wifi: mt76: mt7925: use banked BAR access on the RTD1395
+
+The MT7925 has a 2 MiB BAR 0.
+The RTD1395 PCIe window is 120 KiB, so the probe fails with -EINVAL.
+
+Use the banked access of the RTD1395 host when BAR 0 has no address.
+Route all register and queue accesses through two helpers.
+Other hosts keep the direct mapping.
+
+Tested on the Banana Pi BPI-M4: scan, association, 450 Mbit/s.
+
+Assisted-by: Claude Fable 5.2
+Signed-off-by: Igor Pecovnik <igor@armbian.com>
+---
+ drivers/net/wireless/mediatek/mt76/dma.c      |  4 +--
+ drivers/net/wireless/mediatek/mt76/dma.h      |  8 +++--
+ drivers/net/wireless/mediatek/mt76/mmio.c     | 32 +++++++++++++++----
+ drivers/net/wireless/mediatek/mt76/mt76.h     |  4 +++
+ .../net/wireless/mediatek/mt76/mt7925/pci.c   | 25 ++++++++++++---
+ 5 files changed, 58 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt76/dma.c b/drivers/net/wireless/mediatek/mt76/dma.c
+index a67880a..fbf1541 100644
+--- a/drivers/net/wireless/mediatek/mt76/dma.c
++++ b/drivers/net/wireless/mediatek/mt76/dma.c
+@@ -208,8 +208,8 @@ mt76_dma_sync_idx(struct mt76_dev *dev, struct mt76_queue *q)
+ 		Q_WRITE(q, ring_size, q->ndesc);
+ 
+ 	if (mt76_queue_is_npu_tx(q)) {
+-		writel(q->ndesc, &q->regs->ring_size);
+-		writel(q->desc_dma, &q->regs->desc_base);
++		mt76_mmio_writel(dev, Q_REG(q, ring_size), q->ndesc);
++		mt76_mmio_writel(dev, Q_REG(q, desc_base), q->desc_dma);
+ 	}
+ 
+ 	Q_WRITE(q, desc_base, q->desc_dma);
+diff --git a/drivers/net/wireless/mediatek/mt76/dma.h b/drivers/net/wireless/mediatek/mt76/dma.h
+index 7694764..0a60836 100644
+--- a/drivers/net/wireless/mediatek/mt76/dma.h
++++ b/drivers/net/wireless/mediatek/mt76/dma.h
+@@ -103,18 +103,22 @@ mt76_dma_handle_write(struct mt76_queue *q, u32 offset, u32 val)
+ 	return false;
+ }
+ 
++/* Offset of a queue register from the start of the device registers */
++#define Q_REG(_q, _field)						\
++	((u32)((void __iomem *)&(_q)->regs->_field - (_q)->dev->mmio.regs))
++
+ #define Q_READ(_q, _field) ({						\
+ 	u32 _offset = offsetof(struct mt76_queue_regs, _field);		\
+ 	u32 _val;							\
+ 	if (!mt76_dma_handle_read(_q, _offset, &_val))			\
+-		_val = readl(&(_q)->regs->_field);			\
++		_val = mt76_mmio_readl((_q)->dev, Q_REG(_q, _field));			\
+ 	_val;								\
+ })
+ 
+ #define Q_WRITE(_q, _field, _val)	do {				\
+ 	u32 _offset = offsetof(struct mt76_queue_regs, _field);		\
+ 	if (!mt76_dma_handle_write(_q, _offset, _val))			\
+-		writel(_val, &(_q)->regs->_field);			\
++		mt76_mmio_writel((_q)->dev, Q_REG(_q, _field), _val);			\
+ } while (0)
+ 
+ struct mt76_desc {
+diff --git a/drivers/net/wireless/mediatek/mt76/mmio.c b/drivers/net/wireless/mediatek/mt76/mmio.c
+index 73d4760..c1db51c 100644
+--- a/drivers/net/wireless/mediatek/mt76/mmio.c
++++ b/drivers/net/wireless/mediatek/mt76/mmio.c
+@@ -7,11 +7,29 @@
+ #include "dma.h"
+ #include "trace.h"
+ 
++u32 mt76_mmio_readl(struct mt76_dev *dev, u32 offset)
++{
++	if (dev->mmio.bank)
++		return rtd139x_pcie_bank_readl(dev->mmio.bank, offset);
++
++	return readl(dev->mmio.regs + offset);
++}
++EXPORT_SYMBOL_GPL(mt76_mmio_readl);
++
++void mt76_mmio_writel(struct mt76_dev *dev, u32 offset, u32 val)
++{
++	if (dev->mmio.bank)
++		rtd139x_pcie_bank_writel(dev->mmio.bank, offset, val);
++	else
++		writel(val, dev->mmio.regs + offset);
++}
++EXPORT_SYMBOL_GPL(mt76_mmio_writel);
++
+ static u32 mt76_mmio_rr(struct mt76_dev *dev, u32 offset)
+ {
+ 	u32 val;
+ 
+-	val = readl(dev->mmio.regs + offset);
++	val = mt76_mmio_readl(dev, offset);
+ 	trace_reg_rr(dev, offset, val);
+ 
+ 	return val;
+@@ -20,7 +38,7 @@ static u32 mt76_mmio_rr(struct mt76_dev *dev, u32 offset)
+ static void mt76_mmio_wr(struct mt76_dev *dev, u32 offset, u32 val)
+ {
+ 	trace_reg_wr(dev, offset, val);
+-	writel(val, dev->mmio.regs + offset);
++	mt76_mmio_writel(dev, offset, val);
+ }
+ 
+ static u32 mt76_mmio_rmw(struct mt76_dev *dev, u32 offset, u32 mask, u32 val)
+@@ -36,14 +54,14 @@ static void mt76_mmio_write_copy(struct mt76_dev *dev, u32 offset,
+ 	int i;
+ 
+ 	for (i = 0; i + 4 <= len; i += 4)
+-		writel(get_unaligned_le32(data + i),
+-		       dev->mmio.regs + offset + i);
++		mt76_mmio_writel(dev, offset + i,
++				 get_unaligned_le32(data + i));
+ 
+ 	if (i < len) {
+ 		u8 tmp[4] = {};
+ 
+ 		memcpy(tmp, data + i, len - i);
+-		writel(get_unaligned_le32(tmp), dev->mmio.regs + offset + i);
++		mt76_mmio_writel(dev, offset + i, get_unaligned_le32(tmp));
+ 	}
+ }
+ 
+@@ -53,13 +71,13 @@ static void mt76_mmio_read_copy(struct mt76_dev *dev, u32 offset,
+ 	int i;
+ 
+ 	for (i = 0; i + 4 <= len; i += 4)
+-		put_unaligned_le32(readl(dev->mmio.regs + offset + i),
++		put_unaligned_le32(mt76_mmio_readl(dev, offset + i),
+ 				   data + i);
+ 
+ 	if (i < len) {
+ 		u8 tmp[4];
+ 
+-		put_unaligned_le32(readl(dev->mmio.regs + offset + i), tmp);
++		put_unaligned_le32(mt76_mmio_readl(dev, offset + i), tmp);
+ 		memcpy(data + i, tmp, len - i);
+ 	}
+ }
+diff --git a/drivers/net/wireless/mediatek/mt76/mt76.h b/drivers/net/wireless/mediatek/mt76/mt76.h
+index c5776e2..78ca83d 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt76.h
++++ b/drivers/net/wireless/mediatek/mt76/mt76.h
+@@ -8,6 +8,7 @@
+ 
+ #include <linux/kernel.h>
+ #include <linux/io.h>
++#include <linux/pci-rtd139x.h>
+ #include <linux/spinlock.h>
+ #include <linux/skbuff.h>
+ #include <linux/leds.h>
+@@ -716,6 +717,7 @@ struct mt76_sdio {
+ 
+ struct mt76_mmio {
+ 	void __iomem *regs;
++	struct rtd139x_pcie *bank;	/* regs is NULL: banked access */
+ 	spinlock_t irq_lock;
+ 	u32 irqmask;
+ 
+@@ -1234,6 +1236,8 @@ bool ____mt76_poll_msec(struct mt76_dev *dev, u32 offset, u32 mask, u32 val,
+ #define mt76_poll_msec_tick(dev, ...) ____mt76_poll_msec(&((dev)->mt76), __VA_ARGS__)
+ 
+ void mt76_mmio_init(struct mt76_dev *dev, void __iomem *regs);
++u32 mt76_mmio_readl(struct mt76_dev *dev, u32 offset);
++void mt76_mmio_writel(struct mt76_dev *dev, u32 offset, u32 val);
+ void mt76_pci_disable_aspm(struct pci_dev *pdev);
+ bool mt76_pci_aspm_supported(struct pci_dev *pdev);
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7925/pci.c b/drivers/net/wireless/mediatek/mt76/mt7925/pci.c
+index 12c1f78..b301b91 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7925/pci.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7925/pci.c
+@@ -526,6 +526,11 @@ static const struct mt792x_irq_map mt7928_irq_map = {
+ 	},
+ };
+ 
++static void mt7925_pci_bank_disable(void *data)
++{
++	rtd139x_pcie_bank_disable(data);
++}
++
+ static int mt7925_pci_probe(struct pci_dev *pdev,
+ 			    const struct pci_device_id *id)
+ {
+@@ -556,6 +561,7 @@ static int mt7925_pci_probe(struct pci_dev *pdev,
+ 		.fw_own = mt792xe_mcu_fw_pmctrl,
+ 	};
+ 	bool is_mt7927_hw, is_mt7928_hw;
++	struct rtd139x_pcie *bank;
+ 	struct mt76_bus_ops *bus_ops;
+ 	struct ieee80211_ops *ops;
+ 	struct mt792x_dev *dev;
+@@ -568,9 +574,19 @@ static int mt7925_pci_probe(struct pci_dev *pdev,
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = pcim_iomap_regions(pdev, BIT(0), pci_name(pdev));
+-	if (ret)
+-		return ret;
++	/* A host with a small window gives banked access to BAR 0 */
++	bank = rtd139x_pcie_bank_enable(pdev, 0);
++	if (IS_ERR(bank)) {
++		bank = NULL;
++		ret = pcim_iomap_regions(pdev, BIT(0), pci_name(pdev));
++		if (ret)
++			return ret;
++	} else {
++		ret = devm_add_action_or_reset(&pdev->dev,
++					       mt7925_pci_bank_disable, bank);
++		if (ret)
++			return ret;
++	}
+ 
+ 	pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+ 	if (!(cmd & PCI_COMMAND_MEMORY)) {
+@@ -629,7 +645,8 @@ static int mt7925_pci_probe(struct pci_dev *pdev,
+ 		dev->irq_map = &mt7925_irq_map;
+ 	}
+ 
+-	mt76_mmio_init(&dev->mt76, pcim_iomap_table(pdev)[0]);
++	mt76_mmio_init(&dev->mt76, bank ? NULL : pcim_iomap_table(pdev)[0]);
++	dev->mt76.mmio.bank = bank;
+ 	tasklet_init(&mdev->irq_tasklet, mt792x_irq_tasklet, (unsigned long)dev);
+ 
+ 	dev->phy.dev = dev;
+-- 
+2.53.0
+

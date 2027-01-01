@@ -7,9 +7,7 @@ INTRODUCED="2019"
 KERNEL_TARGET="current,edge"
 KERNEL_TEST_TARGET="current"
 MODULES_BLACKLIST="simpledrm" # SimpleDRM conflicts with Panfrost
-FULL_DESKTOP="yes"
 FORCE_BOOTSCRIPT_UPDATE="yes"
-BOOT_LOGO="desktop"
 BOOTCONFIG="odroid-n2_defconfig" # For mainline uboot
 
 # Enable btrfs support in u-boot
@@ -18,7 +16,7 @@ enable_extension "watchdog"
 
 # Newer u-boot for the N2/N2+
 BOOTBRANCH_BOARD="tag:v2026.07"
-BOOTPATCHDIR="v2026.07"
+BOOTPATCHDIR="v2026.07 storage-64bit-lba"
 
 # Enable writing u-boot to SPI on the N2(+) for current and edge
 # eMMC shares pins with the SPI NOR on the N2(+); the odroid-n2-spi overlay drops eMMC to 4 bits and enables the SPI NOR:

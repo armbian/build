@@ -7,8 +7,6 @@ INTRODUCED="2021"
 BOOTCONFIG="tinker-2-rk3399_defconfig"
 KERNEL_TARGET="current,edge"
 KERNEL_TEST_TARGET="current"
-FULL_DESKTOP="yes"
-BOOT_LOGO="desktop"
 BOOT_FDT_FILE="rockchip/rk3399-tinker-2.dtb"
 SERIALCON="ttyS2"
 BOARD_FIRMWARE_INSTALL="-full" # Install full firmware, for rtl8822ce firmware and others
@@ -19,7 +17,7 @@ DDR_BLOB="rk33/rk3399_ddr_800MHz_v1.27.bin" # Different blob for TB2
 
 function post_family_config__tinkerboard2_atf() {
 	display_alert "$BOARD" "u-boot: TF-A lts-v2.14.11" "info"
-	declare -g ATFSOURCE="https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
+	declare -g ATFSOURCE="https://github.com/ARM-software/arm-trusted-firmware"
 	declare -g ATFBRANCH="tag:lts-v2.14.11"
 	declare -g ATFPATCHDIR="atf-rockchip64/v2.14"
 }

@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Midgy BALON <midgy971@gmail.com>
+Date: Thu, 17 Dec 2026 01:17:30 +0100
+Subject: accel: rocket: Reset the NPU before detaching the IOMMU on timeout
+
+On a job timeout the NPU AXI master can be left wedged with
+outstanding transactions. rocket_reset() detached the IOMMU group
+before resetting the hardware, so iommu_detach_group() ->
+__iommu_group_set_core_domain() asked the rk_iommu to stall and wait
+for the in-flight transactions to drain. They never did, the stall
+request timed out (-ETIMEDOUT) and the IOMMU core WARNed:
+
+  WARNING: drivers/iommu/iommu.c:157 __iommu_group_set_core_domain
+    iommu_detach_group
+    rocket_reset
+    rocket_job_timedout
+
+Assert the core reset first: it quiesces the AXI master so the
+following IOMMU detach completes cleanly. Move the detach after
+rocket_core_reset() and out of the job_lock (it does not touch
+in_flight_job).
+
+While at it, close two races around the reset: hold a runtime PM
+reference across rocket_core_reset() so autosuspend cannot gate the
+clocks while the reset lines are asserted, and serialize the reset
+against BO map/unmap with a new per-device reset_lock, held by
+rocket_reset() around the reset and by rocket_ioctl_create_bo() /
+rocket_gem_free_object() around the pending check plus
+iommu_map_sgtable()/iommu_unmap(), so no IOMMU MMIO can be issued while
+the AHB/AXI reset lines are asserted.  create_bo fails with -EAGAIN
+while a reset is pending on any core, so userspace retries.
+
+Fixes: 0810d5ad88a1 ("accel/rocket: Add job submission IOCTL")
+Reviewed-by: Chaoyi Chen <chaoyi.chen@rock-chips.com>
+Signed-off-by: Midgy BALON <midgy971@gmail.com>
+[backport to 7.3 + rk3576-npu-v18 + rk3588-npu-dvfs-v2: the reset-pending scan covers max_cores and skips free slots; rocket_devfreq_record_idle() stays under job_lock]
+---
+ drivers/accel/rocket/rocket_device.c |  4 ++++
+ drivers/accel/rocket/rocket_device.h |  1 +
+ drivers/accel/rocket/rocket_gem.c    | 33 ++++++++++++++++++++++++++++-----
+ drivers/accel/rocket/rocket_job.c    | 17 +++++++++++++----
+ 4 files changed, 46 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/accel/rocket/rocket_device.c b/drivers/accel/rocket/rocket_device.c
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_device.c
++++ b/drivers/accel/rocket/rocket_device.c
+@@ -44,6 +44,10 @@ struct rocket_device *rocket_device_init(struct platform_device *pdev,
+ 	if (err)
+ 		return ERR_PTR(-ENOMEM);
+ 
++	err = devm_mutex_init(dev, &rdev->reset_lock);
++	if (err)
++		return ERR_PTR(-ENOMEM);
++
+ 	err = drm_dev_register(ddev, 0);
+ 	if (err)
+ 		return ERR_PTR(err);
+diff --git a/drivers/accel/rocket/rocket_device.h b/drivers/accel/rocket/rocket_device.h
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_device.h
++++ b/drivers/accel/rocket/rocket_device.h
+@@ -17,6 +17,7 @@ struct rocket_device {
+ 	struct drm_device ddev;
+ 
+ 	struct mutex sched_lock;
++	struct mutex reset_lock;
+ 
+ 	const struct rocket_soc_data *soc_data;
+ 	struct rocket_core *cores;
+diff --git a/drivers/accel/rocket/rocket_gem.c b/drivers/accel/rocket/rocket_gem.c
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_gem.c
++++ b/drivers/accel/rocket/rocket_gem.c
+@@ -14,12 +14,16 @@
+ static void rocket_gem_bo_free(struct drm_gem_object *obj)
+ {
+ 	struct rocket_gem_object *bo = to_rocket_bo(obj);
++	struct rocket_device *rdev = to_rocket_device(obj->dev);
+ 	struct rocket_vm *vm = bo->vm;
+ 	size_t unmapped;
+ 
+ 	drm_WARN_ON(obj->dev, refcount_read(&bo->base.pages_use_count) > 1);
+ 
+-	unmapped = iommu_unmap(vm->domain, bo->mm.start, bo->size);
++	/* Don't unmap while a core reset is asserting the AHB/AXI lines. */
++	scoped_guard(mutex, &rdev->reset_lock) {
++		unmapped = iommu_unmap(vm->domain, bo->mm.start, bo->size);
++	}
+ 	drm_WARN_ON(obj->dev, unmapped != bo->size);
+ 
+ 	mutex_lock(&vm->lock);
+@@ -65,7 +69,9 @@ int rocket_ioctl_create_bo(struct drm_device *dev, void *data, struct drm_file *
+ 	struct rocket_gem_object *rkt_obj;
+ 	struct drm_gem_object *gem_obj;
+ 	struct rocket_vm *vm;
++	struct rocket_device *rdev = to_rocket_device(dev);
+ 	struct sg_table *sgt;
++	unsigned int i;
+ 	int ret;
+ 
+ 	shmem_obj = drm_gem_shmem_create(dev, args->size);
+@@ -94,10 +100,27 @@ int rocket_ioctl_create_bo(struct drm_device *dev, void *data, struct drm_file *
+ 	if (ret)
+ 		goto err;
+ 
+-	ret = iommu_map_sgtable(vm->domain,
+-				rkt_obj->mm.start,
+-				shmem_obj->sgt,
+-				IOMMU_READ | IOMMU_WRITE);
++	/*
++	 * Don't program the IOMMU while a core reset is in progress:
++	 * rocket_core_reset() asserts the AHB/AXI lines and concurrent IOMMU
++	 * MMIO can be lost.  Hold the reset lock across the check and the map
++	 * so the reset cannot start in between; fail with -EAGAIN so
++	 * userspace retries.
++	 */
++	scoped_guard(mutex, &rdev->reset_lock) {
++		for (i = 0; i < rdev->max_cores; i++) {
++			if (rdev->cores[i].dev &&
++			    atomic_read(&rdev->cores[i].reset.pending)) {
++				ret = -EAGAIN;
++				goto err_remove_node;
++			}
++		}
++
++		ret = iommu_map_sgtable(vm->domain,
++					rkt_obj->mm.start,
++					shmem_obj->sgt,
++					IOMMU_READ | IOMMU_WRITE);
++	}
+ 	if (ret < 0 || ret < args->size) {
+ 		drm_err(dev, "failed to map buffer: size=%d request_size=%u\n",
+ 			ret, args->size);
+diff --git a/drivers/accel/rocket/rocket_job.c b/drivers/accel/rocket/rocket_job.c
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_job.c
++++ b/drivers/accel/rocket/rocket_job.c
+@@ -419,7 +419,7 @@ static void rocket_job_handle_irq(struct rocket_core *core)
+ static void
+ rocket_reset(struct rocket_core *core, struct drm_sched_job *bad)
+ {
+-	bool put_job_ref;
++	bool put_job_ref, pm_active;
+ 
+ 	if (!atomic_read(&core->reset.pending))
+ 		return;
+@@ -446,13 +446,22 @@ rocket_reset(struct rocket_core *core, struct drm_sched_job *bad)
+ 
+ 		rocket_devfreq_record_idle(core);
+ 
+-		iommu_detach_group(NULL, core->iommu_group);
+-
+ 		core->in_flight_job = NULL;
+ 	}
+ 
+-	/* Proceed with reset now. */
++	/*
++	 * Reset first: a wedged AXI master would make the IOMMU detach stall
++	 * time out.  Hold a runtime PM reference while asserting the reset
++	 * lines so autosuspend cannot gate the clocks mid-reset.  The reset
++	 * also wipes the page-table base, so the domain is detached below to
++	 * force re-attach.
++	 */
++	pm_active = pm_runtime_get_if_active(core->dev) > 0;
+ 	rocket_core_reset(core);
++	if (pm_active)
++		pm_runtime_put_autosuspend(core->dev);
++
++	iommu_detach_group(NULL, core->iommu_group);
+ 
+ 	if (put_job_ref)
+ 		pm_runtime_put_autosuspend(core->dev);
+-- 
+Armbian
+

@@ -1,0 +1,672 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Darmur <2484663+Darmur@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:00:00 +0100
+Subject: drm: nexell: add the video layer as an overlay plane
+
+The GPU is too slow to convert and scale 1080p video. The display
+controller has a video layer that can do this, but the driver does not
+use it.
+
+Add it as an overlay plane for NV12, YUV420 and YVU420 with scaling. Use
+the vblank interrupt, so that a frame is only released when the display
+does not read it any more.
+
+Signed-off-by: Darmur <2484663+Darmur@users.noreply.github.com>
+---
+ arch/arm64/boot/dts/nexell/s5p6818.dtsi |   1 +
+ drivers/gpu/drm/nexell/nx_display_drv.c | 485 +++++++++++++++++++++++++++-----
+ 2 files changed, 413 insertions(+), 73 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/nexell/s5p6818.dtsi b/arch/arm64/boot/dts/nexell/s5p6818.dtsi
+index 382fa75..9402b70 100644
+--- a/arch/arm64/boot/dts/nexell/s5p6818.dtsi
++++ b/arch/arm64/boot/dts/nexell/s5p6818.dtsi
+@@ -233,6 +233,7 @@
+ 			reg = <0xc0100000 0x10000>,	/* DISPLAYTOP */
+ 			      <0xc0200000 0x30000>;	/* HDMI LINK/CORE/PHY window */
+ 			reg-names = "displaytop", "hdmi";
++			interrupts = <GIC_SPI 33 IRQ_TYPE_LEVEL_HIGH>;	/* DPC.0 vblank */
+ 			ddc-i2c-bus = <&i2c_1>;		/* HDMI DDC/EDID */
+ 			/* HDMI resets: hdmi, video, spdif, tmds, phy (phy last). */
+ 			resets = <&nexell_reset 13>, <&nexell_reset 14>,
+diff --git a/drivers/gpu/drm/nexell/nx_display_drv.c b/drivers/gpu/drm/nexell/nx_display_drv.c
+index ed9ff52..ce92889 100644
+--- a/drivers/gpu/drm/nexell/nx_display_drv.c
++++ b/drivers/gpu/drm/nexell/nx_display_drv.c
+@@ -2,17 +2,19 @@
+ /*
+  * Nexell S5P6818 display driver - atomic KMS (WIP, phase 4).
+  *
+- * A minimal single-CRTC / single-plane atomic-KMS driver built on
+- * drm_simple_display_pipe + drm_gem_dma, exposing /dev/dri/card0 and a DRM
+- * fbdev console on HDMI. It programmes the HDMI PHY/Link and the DPC timing
+- * for the mode, and drives MLC.0 RGB layer 0 (the plane) from the DRM
+- * framebuffer.
++ * A minimal single-CRTC atomic-KMS driver built on drm_gem_dma, exposing
++ * /dev/dri/card0 and a DRM fbdev console on HDMI. It programmes the HDMI
++ * PHY/Link and the DPC timing for the mode. The primary plane is MLC.0 RGB
++ * layer 0, the overlay plane is the MLC.0 video layer (YUV, with scaler).
+  */
+ 
+ #include <drm/clients/drm_client_setup.h>
++#include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_drv.h>
++#include <drm/drm_dumb_buffers.h>
+ #include <drm/drm_edid.h>
++#include <drm/drm_encoder.h>
+ #include <drm/drm_fb_dma_helper.h>
+ #include <drm/drm_fbdev_dma.h>
+ #include <drm/drm_fourcc.h>
+@@ -21,10 +23,12 @@
+ #include <drm/drm_gem_framebuffer_helper.h>
+ #include <drm/drm_managed.h>
+ #include <drm/drm_probe_helper.h>
+-#include <drm/drm_simple_kms_helper.h>
++#include <drm/drm_vblank.h>
+ 
++#include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/i2c.h>
++#include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -32,6 +36,7 @@
+ #include <linux/reset.h>
+ 
+ #include "soc/s5pxx18_soc_mlc.h"
++#include "soc/s5pxx18_soc_dpc.h"
+ #include "soc/s5pxx18_soc_disptop.h"
+ #include "soc/s5pxx18_soc_dp_glue.h"
+ #include "soc/s5pxx18_dp_hdmi.h"
+@@ -57,13 +62,25 @@
+ #define MAX_W				1920
+ #define MAX_H				1080
+ 
++/* MLC layers */
++#define NX_LAYER_RGB			0
++#define NX_LAYER_VIDEO			3
++
++/* The MLC can hang if a line of a colour plane does not start at 16 bytes. */
++#define NX_VIDEO_ALIGN			16
++
+ struct nx_drm {
+ 	struct drm_device drm;
+ 	void __iomem *clk_spdif;
+ 	void __iomem *clk_vclk;
+ 	void __iomem *hdmi_ctrl;
+ 	void __iomem *mlc;
+-	struct drm_simple_display_pipe pipe;
++	struct drm_plane primary;
++	struct drm_plane video;
++	struct drm_crtc crtc;
++	struct drm_encoder encoder;
++	struct drm_pending_vblank_event *event;	/* under drm.event_lock */
++	spinlock_t irq_lock;			/* DPC interrupt register */
+ 	struct drm_connector conn;
+ 	struct i2c_adapter *ddc;
+ 
+@@ -72,7 +89,7 @@ struct nx_drm {
+ 	bool hdmi_ready;
+ };
+ 
+-#define pipe_to_nx(p)	container_of(p, struct nx_drm, pipe)
++#define drm_to_nx(d)	container_of(d, struct nx_drm, drm)
+ #define conn_to_nx(c)	container_of(c, struct nx_drm, conn)
+ 
+ /* ---- connector: HDMI, EDID from the DDC (i2c_1) ---- */
+@@ -200,7 +217,7 @@ static int nx_hdmi_setup(struct nx_drm *nx)
+ }
+ 
+ /* Program the DPC timing + HDMI PHY/Link for a mode (independent of u-boot). */
+-static void nx_hdmi_set_mode(struct nx_drm *nx,
++static bool nx_hdmi_set_mode(struct nx_drm *nx,
+ 			     const struct drm_display_mode *in)
+ {
+ 	struct dp_control_dev *dpc = &nx->nxdev.ctrl.dpc;
+@@ -209,7 +226,7 @@ static void nx_hdmi_set_mode(struct nx_drm *nx,
+ 
+ 	/* Pick + program the HDMI preset (also fills dpc->ctrl). */
+ 	if (nx_dp_hdmi_mode_set(&nx->nxdev, &mode, false, 0))
+-		return;
++		return false;
+ 
+ 	/* Fill the DPC sync from the (now preset) timing. */
+ 	sync->h_active_len  = mode.hdisplay;
+@@ -228,33 +245,195 @@ static void nx_hdmi_set_mode(struct nx_drm *nx,
+ 	nx_soc_dp_cont_prepare(dpc);		/* DPC timing */
+ 	if (nx_dp_hdmi_mode_commit(&nx->nxdev, 0)) {	/* HDMI PHY + Link */
+ 		dev_err(nx->drm.dev, "HDMI PHY/Link commit failed\n");
+-		return;
++		return false;
+ 	}
+ 	nx_soc_dp_cont_power_on(dpc, true);	/* DPC enable */
+ 	nx_dp_hdmi_power(&nx->nxdev, true);	/* HDMI enable */
++	return true;
+ }
+ 
+-/* ---- plane/CRTC = MLC.0 RGB layer 0 ---- */
++/* ---- planes ---- */
+ 
+-static void nx_pipe_enable(struct drm_simple_display_pipe *pipe,
+-			   struct drm_crtc_state *crtc_state,
+-			   struct drm_plane_state *plane_state)
++static int nx_primary_check(struct drm_plane *plane,
++			    struct drm_atomic_commit *state)
+ {
+-	struct nx_drm *nx = pipe_to_nx(pipe);
+-	const struct drm_display_mode *mode = &crtc_state->adjusted_mode;
+-	struct drm_gem_dma_object *gem;
+-	u32 stride = mode->hdisplay * 4;
+-	u32 addr = 0;
+-
+-	if (plane_state->fb) {
+-		gem = drm_fb_dma_get_gem_obj(plane_state->fb, 0);
+-		addr = (u32)gem->dma_addr;
+-		stride = plane_state->fb->pitches[0];
++	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
++
++	if (!ps->crtc)
++		return 0;
++	return drm_atomic_helper_check_plane_state(ps,
++			drm_atomic_get_new_crtc_state(state, ps->crtc),
++			DRM_PLANE_NO_SCALING, DRM_PLANE_NO_SCALING,
++			false, false);
++}
++
++static void nx_primary_update(struct drm_plane *plane,
++			      struct drm_atomic_commit *state)
++{
++	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_framebuffer *fb = ps->fb;
++
++	nx_mlc_set_position(0, NX_LAYER_RGB, 0, 0, ps->crtc_w - 1,
++			    ps->crtc_h - 1);
++	nx_mlc_set_rgblayer_stride(0, NX_LAYER_RGB, 4, fb->pitches[0]);
++	nx_mlc_set_rgblayer_address(0, NX_LAYER_RGB,
++				    (u32)drm_fb_dma_get_gem_addr(fb, ps, 0));
++	nx_mlc_set_layer_enable(0, NX_LAYER_RGB, 1);
++}
++
++static void nx_primary_disable(struct drm_plane *plane,
++			       struct drm_atomic_commit *state)
++{
++	nx_mlc_set_layer_enable(0, NX_LAYER_RGB, 0);
++}
++
++static int nx_video_check(struct drm_plane *plane,
++			  struct drm_atomic_commit *state)
++{
++	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
++	int i;
++
++	if (!ps->crtc)
++		return 0;
++	for (i = 0; i < ps->fb->format->num_planes; i++)
++		if (!IS_ALIGNED(ps->fb->pitches[i] | ps->fb->offsets[i],
++				NX_VIDEO_ALIGN))
++			return -EINVAL;
++	/* the MLC gets at least two lines, keep them inside the framebuffer */
++	if (ps->fb->height & 1)
++		return -EINVAL;
++	/* up to 8 times smaller or 16 times larger */
++	return drm_atomic_helper_check_plane_state(ps,
++			drm_atomic_get_new_crtc_state(state, ps->crtc),
++			DRM_PLANE_NO_SCALING / 16, DRM_PLANE_NO_SCALING * 8,
++			true, false);
++}
++
++static void nx_video_disable(struct drm_plane *plane,
++			     struct drm_atomic_commit *state)
++{
++	nx_mlc_set_layer_enable(0, NX_LAYER_VIDEO, 0);
++}
++
++static void nx_video_update(struct drm_plane *plane,
++			    struct drm_atomic_commit *state)
++{
++	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_framebuffer *fb = ps->fb;
++	const struct drm_rect *dst = &ps->dst;
++	u32 addr[3], sx, sy, sw, sh, dw, dh;
++	bool nv12 = fb->format->format == DRM_FORMAT_NV12;
++	int i, filter;
++
++	if (!ps->visible) {
++		nx_video_disable(plane, state);
++		return;
+ 	}
+ 
++	/* keep the start of all colour planes aligned */
++	sx = ALIGN_DOWN(ps->src.x1 >> 16,
++			nv12 ? NX_VIDEO_ALIGN : 2 * NX_VIDEO_ALIGN);
++	sy = (ps->src.y1 >> 16) & ~1;
++	/* the scale factor of a single line underflows and hangs the MLC */
++	sw = max(drm_rect_width(&ps->src) >> 16, 2);
++	sh = max(drm_rect_height(&ps->src) >> 16, 2);
++	dw = drm_rect_width(dst);
++	dh = drm_rect_height(dst);
++	filter = sw != dw || sh != dh;
++
++	for (i = 0; i < fb->format->num_planes; i++)
++		addr[i] = (u32)drm_fb_dma_get_gem_obj(fb, i)->dma_addr +
++			  fb->offsets[i] +
++			  (i ? sy / 2 : sy) * fb->pitches[i] +
++			  (i && !nv12 ? sx / 2 : sx);
++
++	if (nv12) {
++		nx_mlc_set_format_yuv(0, nx_mlc_yuvfmt_420_cbcr);
++		nx_mlc_set_video_layer_stride(0, fb->pitches[0],
++					      fb->pitches[1], fb->pitches[1]);
++		nx_mlc_set_video_layer_address(0, addr[0], addr[1], addr[1]);
++	} else {
++		int cb = fb->format->format == DRM_FORMAT_YVU420 ? 2 : 1;
++
++		nx_mlc_set_format_yuv(0, nx_mlc_yuvfmt_420);
++		nx_mlc_set_video_layer_stride(0, fb->pitches[0],
++					      fb->pitches[cb],
++					      fb->pitches[3 - cb]);
++		nx_mlc_set_video_layer_address(0, addr[0], addr[cb],
++					       addr[3 - cb]);
++	}
++	nx_mlc_set_position(0, NX_LAYER_VIDEO, dst->x1, dst->y1, dst->x2 - 1,
++			    dst->y2 - 1);
++	nx_mlc_set_video_layer_scale(0, sw, sh, dw, dh, filter, filter, filter,
++				     filter);
++	nx_mlc_set_layer_enable(0, NX_LAYER_VIDEO, 1);
++}
++
++static const struct drm_plane_helper_funcs nx_primary_helper_funcs = {
++	.atomic_check = nx_primary_check,
++	.atomic_update = nx_primary_update,
++	.atomic_disable = nx_primary_disable,
++};
++
++static const struct drm_plane_helper_funcs nx_video_helper_funcs = {
++	.atomic_check = nx_video_check,
++	.atomic_update = nx_video_update,
++	.atomic_disable = nx_video_disable,
++};
++
++static const struct drm_plane_funcs nx_plane_funcs = {
++	.update_plane = drm_atomic_helper_update_plane,
++	.disable_plane = drm_atomic_helper_disable_plane,
++	.destroy = drm_plane_cleanup,
++	.atomic_create_state = drm_atomic_helper_plane_create_state,
++	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
++};
++
++static const u32 nx_primary_formats[] = {
++	DRM_FORMAT_XRGB8888,
++};
++
++static const u32 nx_video_formats[] = {
++	DRM_FORMAT_NV12,
++	DRM_FORMAT_YUV420,
++	DRM_FORMAT_YVU420,
++};
++
++/* ---- CRTC = MLC.0 + DPC.0 ---- */
++
++/* The hardware takes over the new settings at the next vblank. */
++static void nx_mlc_commit(void)
++{
++	nx_mlc_set_dirty_flag(0, NX_LAYER_RGB);
++	nx_mlc_set_dirty_flag(0, NX_LAYER_VIDEO);
++	nx_mlc_set_top_dirty_flag(0);
++}
++
++/* The hardware clears the flags when it uses the new settings. */
++static bool nx_mlc_pending(void)
++{
++	return nx_mlc_get_dirty_flag(0, NX_LAYER_RGB) ||
++	       nx_mlc_get_dirty_flag(0, NX_LAYER_VIDEO);
++}
++
++static int nx_crtc_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
++{
++	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
++
++	return cs->enable ? drm_atomic_helper_check_crtc_primary_plane(cs) : 0;
++}
++
++static void nx_crtc_enable(struct drm_crtc *crtc,
++			   struct drm_atomic_commit *state)
++{
++	struct nx_drm *nx = drm_to_nx(crtc->dev);
++	const struct drm_display_mode *mode = &crtc->state->adjusted_mode;
++	bool running = false;
++
+ 	/* Programme the DPC timing + HDMI PHY for this mode ourselves. */
+ 	if (nx->hdmi_ready)
+-		nx_hdmi_set_mode(nx, mode);
++		running = nx_hdmi_set_mode(nx, mode);
+ 
+ 	nx_mlc_set_base_address(0, nx->mlc);
+ 	/* turn off whatever layer u-boot left running (stale RAM = noise) */
+@@ -263,55 +442,68 @@ static void nx_pipe_enable(struct drm_simple_display_pipe *pipe,
+ 
+ 	nx_mlc_set_screen_size(0, mode->hdisplay, mode->vdisplay);
+ 	nx_mlc_set_layer_priority(0, nx_mlc_priority_videofirst);
+-	nx_mlc_set_lock_size(0, 0, 16);
+-	nx_mlc_set_alpha_blending(0, 0, 0, 0);
+-	nx_mlc_set_color_inversion(0, 0, 0, 0);
+-	nx_mlc_set_format_rgb(0, 0, nx_mlc_rgbfmt_x8r8g8b8);
+-	nx_mlc_set_position(0, 0, 0, 0, mode->hdisplay - 1,
+-			    mode->vdisplay - 1);
+-	nx_mlc_set_rgblayer_invalid_position(0, 0, 0, 0, 0, 0, 0, 0);
+-	nx_mlc_set_rgblayer_invalid_position(0, 0, 1, 0, 0, 0, 0, 0);
+-	nx_mlc_set_rgblayer_stride(0, 0, 4, stride);
+-	nx_mlc_set_rgblayer_address(0, 0, addr);
+-	nx_mlc_set_layer_enable(0, 0, 1);
+-	nx_mlc_set_dirty_flag(0, 0);
+-	nx_mlc_set_top_dirty_flag(0);
++	nx_mlc_set_lock_size(0, NX_LAYER_RGB, 16);
++	nx_mlc_set_alpha_blending(0, NX_LAYER_RGB, 0, 0);
++	nx_mlc_set_color_inversion(0, NX_LAYER_RGB, 0, 0);
++	nx_mlc_set_format_rgb(0, NX_LAYER_RGB, nx_mlc_rgbfmt_x8r8g8b8);
++	nx_mlc_set_rgblayer_invalid_position(0, NX_LAYER_RGB, 0, 0, 0, 0, 0, 0);
++	nx_mlc_set_rgblayer_invalid_position(0, NX_LAYER_RGB, 1, 0, 0, 0, 0, 0);
++
++	nx_mlc_set_transparency(0, NX_LAYER_VIDEO, 0, 0);
++	nx_mlc_set_color_inversion(0, NX_LAYER_VIDEO, 0, 0);
++	nx_mlc_set_alpha_blending(0, NX_LAYER_VIDEO, 0, 0);
++	nx_mlc_set_video_layer_line_buffer_power_mode(0, 1);
++	nx_mlc_set_video_layer_line_buffer_sleep_mode(0, 0);
++
++	/* without the timing there is no vblank interrupt to wait for */
++	if (running)
++		drm_crtc_vblank_on(crtc);
+ }
+ 
+-static void nx_pipe_disable(struct drm_simple_display_pipe *pipe)
++static void nx_crtc_disable(struct drm_crtc *crtc,
++			    struct drm_atomic_commit *state)
+ {
+-	struct nx_drm *nx = pipe_to_nx(pipe);
++	struct nx_drm *nx = drm_to_nx(crtc->dev);
+ 
+-	nx_mlc_set_layer_enable(0, 0, 0);
+-	nx_mlc_set_dirty_flag(0, 0);
+-	nx_mlc_set_top_dirty_flag(0);
++	drm_atomic_helper_disable_planes_on_crtc(
++			drm_atomic_get_old_crtc_state(state, crtc), false);
++	nx_mlc_commit();
+ 
+ 	if (nx->hdmi_ready) {
++		drm_crtc_vblank_off(crtc);
+ 		nx_dp_hdmi_power(&nx->nxdev, false);
+ 		nx_soc_dp_cont_power_on(&nx->nxdev.ctrl.dpc, false);
++
++		spin_lock_irq(&crtc->dev->event_lock);
++		if (crtc->state->event && !crtc->state->active) {
++			drm_crtc_send_vblank_event(crtc, crtc->state->event);
++			crtc->state->event = NULL;
++		}
++		spin_unlock_irq(&crtc->dev->event_lock);
+ 	}
+ }
+ 
+-static void nx_pipe_update(struct drm_simple_display_pipe *pipe,
+-			   struct drm_plane_state *old_state)
++static void nx_crtc_flush(struct drm_crtc *crtc,
++			  struct drm_atomic_commit *state)
+ {
+-	struct drm_framebuffer *fb = pipe->plane.state->fb;
+-	struct drm_gem_dma_object *gem;
+-
+-	if (!fb)
+-		return;
+-	gem = drm_fb_dma_get_gem_obj(fb, 0);
+-	nx_mlc_set_rgblayer_stride(0, 0, 4, fb->pitches[0]);
+-	nx_mlc_set_rgblayer_address(0, 0, (u32)gem->dma_addr);
+-	nx_mlc_set_dirty_flag(0, 0);
+-	nx_mlc_set_top_dirty_flag(0);
++	struct nx_drm *nx = drm_to_nx(crtc->dev);
++
++	spin_lock_irq(&crtc->dev->event_lock);
++	nx_mlc_commit();
++	if (nx->hdmi_ready && crtc->state->event) {
++		if (drm_crtc_vblank_get(crtc))
++			drm_crtc_send_vblank_event(crtc, crtc->state->event);
++		else
++			nx->event = crtc->state->event;
++		crtc->state->event = NULL;
++	}
++	spin_unlock_irq(&crtc->dev->event_lock);
+ }
+ 
+ static enum drm_mode_status
+-nx_pipe_mode_valid(struct drm_simple_display_pipe *pipe,
+-		   const struct drm_display_mode *mode)
++nx_crtc_mode_valid(struct drm_crtc *crtc, const struct drm_display_mode *mode)
+ {
+-	struct nx_drm *nx = pipe_to_nx(pipe);
++	struct nx_drm *nx = drm_to_nx(crtc->dev);
+ 
+ 	/* With self-programming, accept any mode the HDMI presets support. */
+ 	if (nx->hdmi_ready)
+@@ -323,15 +515,108 @@ nx_pipe_mode_valid(struct drm_simple_display_pipe *pipe,
+ 	return MODE_BAD;
+ }
+ 
+-static const struct drm_simple_display_pipe_funcs nx_pipe_funcs = {
+-	.mode_valid = nx_pipe_mode_valid,
+-	.enable = nx_pipe_enable,
+-	.disable = nx_pipe_disable,
+-	.update = nx_pipe_update,
++static irqreturn_t nx_irq(int irq, void *data)
++{
++	struct nx_drm *nx = data;
++
++	spin_lock(&nx->irq_lock);
++	if (!nx_dpc_get_interrupt_pending_all(0)) {
++		spin_unlock(&nx->irq_lock);
++		return IRQ_NONE;
++	}
++	nx_dpc_clear_interrupt_pending_all(0);
++	spin_unlock(&nx->irq_lock);
++
++	drm_crtc_handle_vblank(&nx->crtc);
++
++	return READ_ONCE(nx->event) ? IRQ_WAKE_THREAD : IRQ_HANDLED;
++}
++
++/* The hardware uses the new settings about 0.1 ms after the interrupt. */
++static irqreturn_t nx_irq_thread(int irq, void *data)
++{
++	struct nx_drm *nx = data;
++	int i;
++
++	for (i = 0; i < 10 && nx_mlc_pending(); i++)
++		usleep_range(50, 100);
++
++	spin_lock_irq(&nx->drm.event_lock);
++	if (nx->event && !nx_mlc_pending()) {
++		drm_crtc_send_vblank_event(&nx->crtc, nx->event);
++		drm_crtc_vblank_put(&nx->crtc);
++		nx->event = NULL;
++	}
++	spin_unlock_irq(&nx->drm.event_lock);
++
++	return IRQ_HANDLED;
++}
++
++static int nx_enable_vblank(struct drm_crtc *crtc)
++{
++	struct nx_drm *nx = drm_to_nx(crtc->dev);
++	unsigned long flags;
++
++	spin_lock_irqsave(&nx->irq_lock, flags);
++	nx_soc_dp_cont_irq_on(0, true);
++	spin_unlock_irqrestore(&nx->irq_lock, flags);
++	return 0;
++}
++
++static void nx_disable_vblank(struct drm_crtc *crtc)
++{
++	struct nx_drm *nx = drm_to_nx(crtc->dev);
++	unsigned long flags;
++
++	spin_lock_irqsave(&nx->irq_lock, flags);
++	nx_soc_dp_cont_irq_on(0, false);
++	spin_unlock_irqrestore(&nx->irq_lock, flags);
++}
++
++static const struct drm_crtc_helper_funcs nx_crtc_helper_funcs = {
++	.mode_valid = nx_crtc_mode_valid,
++	.atomic_check = nx_crtc_check,
++	.atomic_enable = nx_crtc_enable,
++	.atomic_disable = nx_crtc_disable,
++	.atomic_flush = nx_crtc_flush,
+ };
+ 
+-static const uint32_t nx_formats[] = {
+-	DRM_FORMAT_XRGB8888,
++static const struct drm_crtc_funcs nx_crtc_funcs = {
++	.set_config = drm_atomic_helper_set_config,
++	.page_flip = drm_atomic_helper_page_flip,
++	.destroy = drm_crtc_cleanup,
++	.atomic_create_state = drm_atomic_helper_crtc_create_state,
++	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
++	.enable_vblank = nx_enable_vblank,
++	.disable_vblank = nx_disable_vblank,
++};
++
++static const struct drm_encoder_funcs nx_encoder_funcs = {
++	.destroy = drm_encoder_cleanup,
++};
++
++/*
++ * Like drm_atomic_helper_commit_tail_rpm(), but keep the old frame until the
++ * hardware uses the new settings. A vblank alone does not guarantee that.
++ */
++static void nx_commit_tail(struct drm_atomic_commit *state)
++{
++	struct drm_device *dev = state->dev;
++
++	drm_atomic_helper_commit_modeset_disables(dev, state);
++	/* the planes need the display clocks, so enable the CRTC first */
++	drm_atomic_helper_commit_modeset_enables(dev, state);
++	drm_atomic_helper_commit_planes(dev, state,
++					DRM_PLANE_COMMIT_ACTIVE_ONLY);
++	drm_atomic_helper_fake_vblank(state);
++	drm_atomic_helper_commit_hw_done(state);
++	drm_atomic_helper_wait_for_flip_done(dev, state);
++	drm_atomic_helper_cleanup_planes(dev, state);
++}
++
++static const struct drm_mode_config_helper_funcs nx_modecfg_helper_funcs = {
++	.atomic_commit_tail = nx_commit_tail,
+ };
+ 
+ static const struct drm_mode_config_funcs nx_modecfg_funcs = {
+@@ -340,6 +625,15 @@ static const struct drm_mode_config_funcs nx_modecfg_funcs = {
+ 	.atomic_commit = drm_atomic_helper_commit,
+ };
+ 
++static int nx_dumb_create(struct drm_file *file, struct drm_device *drm,
++			  struct drm_mode_create_dumb *args)
++{
++	/* the lines of the YUV420 colour planes are half as long */
++	int ret = drm_mode_size_dumb(drm, args, 2 * NX_VIDEO_ALIGN, 0);
++
++	return ret ?: drm_gem_dma_dumb_create_internal(file, drm, args);
++}
++
+ DEFINE_DRM_GEM_DMA_FOPS(nx_drm_fops);
+ 
+ static const struct drm_driver nx_drm_driver = {
+@@ -349,10 +643,57 @@ static const struct drm_driver nx_drm_driver = {
+ 	.major = 1,
+ 	.minor = 0,
+ 	.fops = &nx_drm_fops,
+-	DRM_GEM_DMA_DRIVER_OPS,
++	DRM_GEM_DMA_DRIVER_OPS_WITH_DUMB_CREATE(nx_dumb_create),
+ 	DRM_FBDEV_DMA_DRIVER_OPS,
+ };
+ 
++static int nx_pipe_init(struct nx_drm *nx)
++{
++	struct drm_device *drm = &nx->drm;
++	int irq, ret;
++
++	ret = drm_universal_plane_init(drm, &nx->primary, 1, &nx_plane_funcs,
++				       nx_primary_formats,
++				       ARRAY_SIZE(nx_primary_formats), NULL,
++				       DRM_PLANE_TYPE_PRIMARY, NULL);
++	if (ret)
++		return ret;
++	drm_plane_helper_add(&nx->primary, &nx_primary_helper_funcs);
++
++	ret = drm_universal_plane_init(drm, &nx->video, 1, &nx_plane_funcs,
++				       nx_video_formats,
++				       ARRAY_SIZE(nx_video_formats), NULL,
++				       DRM_PLANE_TYPE_OVERLAY, NULL);
++	if (ret)
++		return ret;
++	drm_plane_helper_add(&nx->video, &nx_video_helper_funcs);
++
++	ret = drm_crtc_init_with_planes(drm, &nx->crtc, &nx->primary, NULL,
++					&nx_crtc_funcs, NULL);
++	if (ret)
++		return ret;
++	drm_crtc_helper_add(&nx->crtc, &nx_crtc_helper_funcs);
++
++	ret = drm_encoder_init(drm, &nx->encoder, &nx_encoder_funcs,
++			       DRM_MODE_ENCODER_TMDS, NULL);
++	if (ret)
++		return ret;
++	nx->encoder.possible_crtcs = drm_crtc_mask(&nx->crtc);
++	ret = drm_connector_attach_encoder(&nx->conn, &nx->encoder);
++	if (ret || !nx->hdmi_ready)
++		return ret;
++
++	ret = drm_vblank_init(drm, 1);
++	if (ret)
++		return ret;
++	spin_lock_init(&nx->irq_lock);
++	irq = platform_get_irq(to_platform_device(drm->dev), 0);
++	if (irq < 0)
++		return irq;
++	return devm_request_threaded_irq(drm->dev, irq, nx_irq, nx_irq_thread, 0,
++					 "nexell-display", nx);
++}
++
+ static int nx_load(struct nx_drm *nx)
+ {
+ 	struct drm_device *drm = &nx->drm;
+@@ -368,9 +709,8 @@ static int nx_load(struct nx_drm *nx)
+ 		return -ENOMEM;
+ 
+ 	/*
+-	 * Register the MLC base with the soc layer now: the simple-pipe helper
+-	 * can call .update (which touches MLC) before .enable on the first
+-	 * modeset, so the base must be live before any pipe callback runs.
++	 * Register the MLC base with the soc layer now, so that it is live
++	 * before any plane or CRTC callback runs.
+ 	 */
+ 	nx_mlc_set_base_address(0, nx->mlc);
+ 
+@@ -403,6 +743,7 @@ static int nx_load(struct nx_drm *nx)
+ 	drm->mode_config.max_width = MAX_W;
+ 	drm->mode_config.max_height = MAX_H;
+ 	drm->mode_config.funcs = &nx_modecfg_funcs;
++	drm->mode_config.helper_private = &nx_modecfg_helper_funcs;
+ 
+ 	/* HDMI DDC for EDID (optional). */
+ 	ddc_node = of_parse_phandle(drm->dev->of_node, "ddc-i2c-bus", 0);
+@@ -419,9 +760,7 @@ static int nx_load(struct nx_drm *nx)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = drm_simple_display_pipe_init(drm, &nx->pipe, &nx_pipe_funcs,
+-					   nx_formats, ARRAY_SIZE(nx_formats),
+-					   NULL, &nx->conn);
++	ret = nx_pipe_init(nx);
+ 	if (ret)
+ 		return ret;
+ 

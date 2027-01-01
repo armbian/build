@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "mayuresh.wani" <mayuresh.wani@mediatek.com>
+Date: Thu, 3 Sep 2026 22:49:32 -0700
+Subject: [PATCH 13/34] NVIDIA: SAUCE: soc: mediatek: power_wrap: enable DVFSRC
+ via SPM SYSRAM flag
+
+BugLink: https://bugs.launchpad.net/bugs/2167298
+
+Set the SPM SYSRAM flag that enables DVFSRC so dynamic voltage and
+frequency scaling resource control is active when the driver has
+initialized.
+
+Signed-off-by: mayuresh.wani <mayuresh.wani@mediatek.com>
+Signed-off-by: David Cemin <dcemin@nvidia.com>
+Acked-by: Carol L Soto <csoto@nvidia.com>
+Acked-by: Jamie Nguyen <jamien@nvidia.com>
+Signed-off-by: Brad Figg <bfigg@nvidia.com>
+(cherry picked from commit d8887689f16bf04e72ea28c0ffa9c7783267f223 resolute:linux-nvidia-bos)
+Signed-off-by: Jacob Martin <jacob.martin@canonical.com>
+(cherry picked from commit 05d617c442321351cd6596c896896356ceaa1b6e)
+---
+ .../soc/mediatek/power_wrap/inc/power_wrap.h  |  2 +
+ drivers/soc/mediatek/power_wrap/power_wrap.c  | 80 +++++++++++++++++++
+ 2 files changed, 82 insertions(+)
+
+diff --git a/drivers/soc/mediatek/power_wrap/inc/power_wrap.h b/drivers/soc/mediatek/power_wrap/inc/power_wrap.h
+index ee0181dab1cb..a2b64a4c7926 100644
+--- a/drivers/soc/mediatek/power_wrap/inc/power_wrap.h
++++ b/drivers/soc/mediatek/power_wrap/inc/power_wrap.h
+@@ -97,6 +97,8 @@ struct pwrap_driver_data {
+ 	//struct pwrap_dev_ctrl dev_ctrl;
+ 	struct platform_device *pdev;
+ 	struct acpi_buffer acpi_path;
++	/* Platform id from the PLID method, 0 when unavailable */
++	unsigned long long plid;
+ };
+ 
+ /* Create the sysfs debug/test nodes (non-fatal; group is devm-managed) */
+diff --git a/drivers/soc/mediatek/power_wrap/power_wrap.c b/drivers/soc/mediatek/power_wrap/power_wrap.c
+index 14c85c929d5f..c7a7f6b6fda2 100644
+--- a/drivers/soc/mediatek/power_wrap/power_wrap.c
++++ b/drivers/soc/mediatek/power_wrap/power_wrap.c
+@@ -42,6 +42,29 @@ enum acpi_crs_irq_res {
+ 
+ static struct pwrap_dev_ctrl dev_ctrl;
+ 
++/*
++ * DVFSRC enable flag in SPM SYSRAM.
++ *
++ * The Windows PEP driver (ppmnotify.c, PepPpmLpiSupported()) writes a DVFSRC
++ * enable flag into SPM SYSRAM so the firmware enables DVFSRC for the
++ * suspend/resume low-power flow. On Windows the address/length/value are
++ * seeded into the registry by nvpep.inx (AddReg) and read back at runtime;
++ * they are fixed platform constants, so we hardcode them here.
++ *
++ * Windows source values (nvpep.inx):
++ *   HKR,Parameters\DVFSRC,Offset,%REG_DWORD%,0x12FC00
++ *   HKR,Parameters\DVFSRC,Length,%REG_DWORD%,0x4
++ *   HKR,Parameters\DVFSRC,Value, %REG_DWORD%,0x1
++ *
++ * 0x12FC00 is an absolute physical address (not an offset into any base):
++ * Windows maps it directly via MmMapIoSpaceEx(), so the Linux equivalent is
++ * ioremap(0x12FC00, 4) + writel(0x1).
++ */
++#define PWRAP_PLID_MT8901		0x2	/* SOC_MT8901 */
++#define PWRAP_DVFSRC_FLAG_ADDR	0x12FC00
++#define PWRAP_DVFSRC_FLAG_LEN	0x4
++#define PWRAP_DVFSRC_FLAG_VAL	0x1
++
+ /* Getter for static pwrap_dev_ctrl */
+ struct pwrap_dev_ctrl *pwrap_get_dev_ctrl(void)
+ {
+@@ -453,6 +476,44 @@ static int pwrap_probe_init_resources(struct pwrap_driver_data *priv,
+ 	return 0;
+ }
+ 
++/**
++ * pwrap_write_dvfsrc_flag() - Enable DVFSRC via the SPM SYSRAM flag
++ * @dev: device (used for logging)
++ *
++ * Writes the DVFSRC enable flag into SPM SYSRAM so the firmware enables
++ * DVFSRC for the suspend/resume low-power flow. The flag address, length,
++ * and value are fixed platform constants (see PWRAP_DVFSRC_FLAG_* above).
++ *
++ * The flag is written once at probe. This mirrors the initial write done by
++ * the Windows PEP driver in PepPpmLpiSupported() (ppmnotify.c). SYSRAM
++ * contents are assumed to persist across the platform sleep states used on
++ * this target, so no resume-time re-write is performed.
++ *
++ * Failure to map the SYSRAM region is non-fatal: the driver continues so the
++ * SCMI device-control path stays functional.
++ */
++static void pwrap_write_dvfsrc_flag(struct device *dev)
++{
++	void __iomem *vaddr;
++
++	vaddr = ioremap(PWRAP_DVFSRC_FLAG_ADDR, PWRAP_DVFSRC_FLAG_LEN);
++	if (!vaddr) {
++		dev_warn(dev,
++			 "DVFSRC: failed to map SYSRAM flag at 0x%x (DVFSRC not enabled)\n",
++			 PWRAP_DVFSRC_FLAG_ADDR);
++		return;
++	}
++
++	writel(PWRAP_DVFSRC_FLAG_VAL, vaddr);
++
++	dev_info(dev,
++		 "DVFSRC: enabled via SYSRAM flag phys=0x%x len=0x%x val=0x%x\n",
++		 PWRAP_DVFSRC_FLAG_ADDR, PWRAP_DVFSRC_FLAG_LEN,
++		 PWRAP_DVFSRC_FLAG_VAL);
++
++	iounmap(vaddr);
++}
++
+ static int mtk_pwrap_probe(struct platform_device *pdev)
+ {
+ 	const struct acpi_device_id	*id;
+@@ -491,6 +552,25 @@ static int mtk_pwrap_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * The register writes below are MT8901 platform constants: gate them
++	 * on the PLID platform id so another SoC exposing this HID is left
++	 * untouched.
++	 */
++	if (ACPI_FAILURE(acpi_evaluate_integer(adev->handle, "PLID", NULL,
++					       &priv->plid)))
++		priv->plid = 0;
++
++	/*
++	 * Enable DVFSRC by writing the SPM SYSRAM flag. Ported from the
++	 * Windows PEP driver (PepPpmLpiSupported() in ppmnotify.c). Non-fatal.
++	 */
++	if (priv->plid == PWRAP_PLID_MT8901)
++		pwrap_write_dvfsrc_flag(dev);
++	else
++		dev_info(dev, "platform id 0x%llx is not MT8901, DVFSRC flag not written\n",
++			 priv->plid);
++
+ 	/*
+ 	 * The sysfs nodes are debug/test hooks. Their creation must not fail
+ 	 * probe or disable the driver, so log a warning and continue if the

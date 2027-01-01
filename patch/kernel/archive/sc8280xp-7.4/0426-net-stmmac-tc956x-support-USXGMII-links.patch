@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Junhao Xie <bigfoot@radxa.com>
+Date: Wed, 10 Jun 2026 18:21:01 +0800
+Subject: [PATCH] net: stmmac: tc956x: support USXGMII links
+
+TC956x currently configures only SGMII and 2500BASE-X links, preventing
+boards with a USXGMII copper PHY from using the 10G MAC.
+
+Program the USXGMII speed selectors and shared SerDes clocks, advertise
+the 10G maximum speed and retain the initialized PMA on link changes.
+Expose the shared system registers to the MAC for the lower speed
+selectors. Use device diagnostics during initialization, before the
+netdev exists.
+
+[sophon: Adapt to current stmmac APIs and expose the per-chip shared system
+registers to the MAC.]
+
+Signed-off-by: Junhao Xie <bigfoot@radxa.com>
+Signed-off-by: Xilin Wu <sophon@radxa.com>
+(cherry picked from commit b8e0ca8b4bcee34a84188d6a28820ef81c5f4c4b)
+---
+ drivers/misc/tc956x_pci.c                     |  1 +
+ .../ethernet/stmicro/stmmac/dwmac-tc956x.c    | 58 +++++++++++++++++++
+ include/soc/toshiba/tc956x-dwmac.h            | 15 +++++
+ 3 files changed, 74 insertions(+)
+
+diff --git a/drivers/misc/tc956x_pci.c b/drivers/misc/tc956x_pci.c
+index 91a8c620565f..23a821be9c85 100644
+--- a/drivers/misc/tc956x_pci.c
++++ b/drivers/misc/tc956x_pci.c
+@@ -353,6 +353,7 @@ static int function_xgmac_adev_add(struct pci_dev *pdev,
+ 	data->msigen_irq = msigen_irq;
+ 	data->emac = sfr + DWMAC_OFFSET(mac_id);
+ 	data->emac_ctl = sfr + EMAC_CTL_OFFSET(mac_id);
++	data->sfr = sfr;
+ 	data->rev_id = chip->rev_id;
+ 	data->mac_id = mac_id;
+ 
+diff --git a/drivers/net/ethernet/stmicro/stmmac/dwmac-tc956x.c b/drivers/net/ethernet/stmicro/stmmac/dwmac-tc956x.c
+index ef0ef416e4f3..056d28ae605f 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/dwmac-tc956x.c
++++ b/drivers/net/ethernet/stmicro/stmmac/dwmac-tc956x.c
+@@ -41,12 +41,22 @@
+ #define SP_SEL_SGMII_1000M		5
+ #define SP_SEL_SGMII_100M		6
+ #define SP_SEL_SGMII_10M		7
++#define SP_SEL_USXGMII_10G		8
++#define SP_SEL_USXGMII_5G		9
++#define SP_SEL_USXGMII_2500M		11
+ #define EMAC_PHY_INF_SEL_MASK		GENMASK(5, 4)
+ #define PCS_CLK_PHY			1	/* Clock from PHY */
+ #define EMAC_INV_SGM_SIG_DET		BIT(6)	/* 1 = polarity inverted */
+ #define EMAC_LPIHWCLKEN			BIT(8)	/* 1 = low power mode */
+ #define EMAC_INIT_DONE			BIT(21)
+ 
++#define MISC_CTL_OFFSET			0x1800
++#define MISC_SP_ETH0_MASK		GENMASK(18, 16)
++#define MISC_SP_ETH1_MASK		GENMASK(26, 24)
++#define MISC_SP_ETH_1G			1
++#define MISC_SP_ETH_100M			3
++#define MISC_SP_ETH_10M			7
++
+ /* MSIGEN Registers */
+ #define MSI_OUT_EN_OFFSET		0x0000
+ #define MSI_MASK_CLR_OFFSET		0x000c
+@@ -135,6 +145,12 @@ struct tc956x_mac_speed {
+ };
+ 
+ static struct tc956x_mac_speed mac_speed[] = {
++	{ PHY_INTERFACE_MODE_USXGMII,	SPEED_10000, SP_SEL_USXGMII_10G },
++	{ PHY_INTERFACE_MODE_USXGMII,	SPEED_5000,  SP_SEL_USXGMII_5G },
++	{ PHY_INTERFACE_MODE_USXGMII,	SPEED_2500,  SP_SEL_USXGMII_2500M },
++	{ PHY_INTERFACE_MODE_USXGMII,	SPEED_1000,  SP_SEL_USXGMII_10G },
++	{ PHY_INTERFACE_MODE_USXGMII,	SPEED_100,   SP_SEL_USXGMII_5G },
++	{ PHY_INTERFACE_MODE_USXGMII,	SPEED_10,    SP_SEL_USXGMII_5G },
+ 	{ PHY_INTERFACE_MODE_2500BASEX,	SPEED_2500,  SP_SEL_2500BASEX },
+ 	{ PHY_INTERFACE_MODE_SGMII,	SPEED_1000,  SP_SEL_SGMII_1000M },
+ 	{ PHY_INTERFACE_MODE_SGMII,	SPEED_100,   SP_SEL_SGMII_100M },
+@@ -320,6 +336,8 @@ static int tc956x_mac_configure(struct tc956x_data *td,
+ 				phy_interface_t interface, int speed)
+ {
+ 	void __iomem *emac_ctl = td->auxbus_data->emac_ctl;
++	void __iomem *misc_ctl = td->auxbus_data->sfr + MISC_CTL_OFFSET;
++	u32 rate = 0;
+ 	int sp_sel;
+ 	u32 val;
+ 
+@@ -334,6 +352,27 @@ static int tc956x_mac_configure(struct tc956x_data *td,
+ 	val = u32_replace_bits(val, sp_sel, EMAC_SP_SEL_MASK);
+ 	writel(val, emac_ctl);
+ 
++	if (interface == PHY_INTERFACE_MODE_USXGMII) {
++		switch (speed) {
++		case SPEED_1000:
++			rate = MISC_SP_ETH_1G;
++			break;
++		case SPEED_100:
++			rate = MISC_SP_ETH_100M;
++			break;
++		case SPEED_10:
++			rate = MISC_SP_ETH_10M;
++			break;
++		}
++
++		val = readl(misc_ctl);
++		if (td->auxbus_data->mac_id)
++			val = u32_replace_bits(val, rate, MISC_SP_ETH1_MASK);
++		else
++			val = u32_replace_bits(val, rate, MISC_SP_ETH0_MASK);
++		writel(val, misc_ctl);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -354,6 +393,8 @@ static int tc956x_mac_initial_speed(phy_interface_t interface)
+ 		return SPEED_1000;
+ 	case PHY_INTERFACE_MODE_2500BASEX:
+ 		return SPEED_2500;
++	case PHY_INTERFACE_MODE_USXGMII:
++		return SPEED_10000;
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
+@@ -372,6 +413,14 @@ static void tc956x_mac_enable(struct tc956x_data *td)
+ 	if (id)
+ 		tc956x_clock_enable(chip, id, MAC_CLOCK_RMII);
+ 
++	if (interface == PHY_INTERFACE_MODE_USXGMII) {
++		tc956x_common_clock_enable(chip, COMMON_CLOCK_PLL);
++		tc956x_common_clock_enable(chip, COMMON_CLOCK_SGMII);
++		tc956x_common_clock_enable(chip, COMMON_CLOCK_REFCLK);
++		tc956x_clock_enable(chip, id, MAC_CLOCK_125M);
++		tc956x_clock_enable(chip, id, MAC_CLOCK_312_5M);
++	}
++
+ 	tc956x_reset_deassert(chip, id, MAC_RESET_MAC);
+ 
+ 	speed = tc956x_mac_initial_speed(interface);
+@@ -396,6 +445,10 @@ static void tc956x_mac_disable(struct tc956x_data *td)
+ 	tc956x_clock_disable(chip, id, MAC_CLOCK_TX);
+ 	if (id)
+ 		tc956x_clock_disable(chip, id, MAC_CLOCK_RMII);
++
++	/* The shared SerDes clocks can still be in use by the other MAC. */
++	tc956x_clock_disable(chip, id, MAC_CLOCK_125M);
++	tc956x_clock_disable(chip, id, MAC_CLOCK_312_5M);
+ }
+ 
+ static void tc956x_mac_init_state(struct tc956x_data *td)
+@@ -535,6 +588,8 @@ static void tc956x_fix_mac_speed(void *bsp_priv, phy_interface_t interface,
+ 	struct tc956x_data *td = bsp_priv;
+ 
+ 	tc956x_mac_configure(td, interface, speed);
++	if (interface == PHY_INTERFACE_MODE_USXGMII)
++		return;
+ 	tc956x_pma_init(td);
+ }
+ 
+@@ -586,6 +641,9 @@ static int tc956x_dwmac_parse_dt(struct tc956x_data *td)
+ static int tc956x_lookup_max_speed(phy_interface_t phy_interface)
+ {
+ 	switch (phy_interface) {
++	case PHY_INTERFACE_MODE_USXGMII:
++		return SPEED_10000;
++
+ 	case PHY_INTERFACE_MODE_SGMII:
+ 	case PHY_INTERFACE_MODE_2500BASEX:
+ 		return SPEED_2500;
+diff --git a/include/soc/toshiba/tc956x-dwmac.h b/include/soc/toshiba/tc956x-dwmac.h
+index 5ca39cf764be..fac1edc50660 100644
+--- a/include/soc/toshiba/tc956x-dwmac.h
++++ b/include/soc/toshiba/tc956x-dwmac.h
+@@ -23,6 +23,12 @@ enum tc956x_reset_id {
+ 	MAC_RESET_XPCS		= 31,
+ };
+ 
++enum tc956x_common_clock_id {
++	COMMON_CLOCK_PLL		= 24,
++	COMMON_CLOCK_SGMII	= 25,
++	COMMON_CLOCK_REFCLK	= 26,
++};
++
+ enum tc956x_clock_id {
+ 	MAC_CLOCK_TX		= 7,
+ 	MAC_CLOCK_RX		= 14,
+@@ -37,6 +43,7 @@ enum tc956x_clock_id {
+  * @chip:		Context pointer needed for reset and clock operations
+  * @emac:		I/O mapped address used by eMAC
+  * @emac_ctl:		I/O mapped address used for eMAC control
++ * @sfr:		I/O mapped address of the shared system registers
+  * @msigen:		I/O mapped address used by MSIGEN
+  * @msigen_irq:		IRQ number used by MSIGEN
+  * @rev_id:		Chip revision ID (for quirks)
+@@ -48,6 +55,7 @@ struct tc956x_dwmac_data {
+ 	const struct tc956x_chip *chip;
+ 	void __iomem *emac;
+ 	void __iomem *emac_ctl;
++	void __iomem *sfr;
+ 	void __iomem *msigen;
+ 	unsigned int msigen_irq;
+ 	u8 rev_id;
+@@ -57,6 +65,13 @@ struct tc956x_dwmac_data {
+ extern void tc956x_reset_clock_set(const struct tc956x_chip *chip, bool reset,
+ 				   bool reg0, bool set, u8 bit);
+ 
++static inline void
++tc956x_common_clock_enable(const struct tc956x_chip *chip,
++			   enum tc956x_common_clock_id id)
++{
++	tc956x_reset_clock_set(chip, false, true, true, (u8)id);
++}
++
+ static inline void tc956x_reset_assert(const struct tc956x_chip *chip,
+ 				       u8 mac_id, enum tc956x_reset_id id)
+ {

@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xilin Wu <sophon@radxa.com>
+Date: Fri, 13 Nov 2026 10:27:03 +0800
+Subject: [PATCH] misc: tc956x_pci: allocate unique IDs for multiple chips
+
+Each TC956x chip registers its GPIO auxiliary with ID 0 and its MAC
+auxiliaries with their PCI function numbers. On boards with multiple
+chips, these names collide on the auxiliary bus. The second chip's
+function 0 fails with -EEXIST, leaving function 1 waiting for its shared
+chip resources. MDIO bus IDs based on the MAC number would also collide
+once auxiliary registration succeeds.
+
+Allocate auxiliary IDs from an IDA shared by all chips and return each ID
+when its device is released. Use the unique auxiliary ID for the MDIO bus
+number while retaining the per-chip MAC number for hardware selection.
+
+Fixes: 30604b643466 ("misc: tc956x_pci: add TC956x/QPS615 support")
+Fixes: 5298cb2e064a ("net: stmmac: tc956x: add TC956x/QPS615 support")
+Signed-off-by: Xilin Wu <sophon@radxa.com>
+(cherry picked from commit 07f7226126369da723f3c32e0a1c2619aa3a02af)
+---
+ drivers/misc/tc956x_pci.c                     | 19 ++++++++++++++++---
+ .../ethernet/stmicro/stmmac/dwmac-tc956x.c    |  2 +-
+ 2 files changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/misc/tc956x_pci.c b/drivers/misc/tc956x_pci.c
+index 23a821be9c85..ab9484621943 100644
+--- a/drivers/misc/tc956x_pci.c
++++ b/drivers/misc/tc956x_pci.c
+@@ -47,6 +47,7 @@
+ #include <linux/compiler_types.h>
+ #include <linux/device.h>
+ #include <linux/dev_printk.h>
++#include <linux/idr.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
+ #include <linux/module.h>
+@@ -162,6 +163,8 @@ struct tc956x_chip {
+ 	u8 rev_id;
+ };
+ 
++static DEFINE_IDA(tc956x_adev_ida);
++
+ static const struct regmap_config gpio_regmap_config = {
+ 	.name		= "tc956x-gpio",
+ 	.reg_bits	= 32,
+@@ -224,6 +227,7 @@ static void adev_release(struct device *dev)
+ {
+ 	struct auxiliary_device *adev = to_auxiliary_dev(dev);
+ 
++	ida_free(&tc956x_adev_ida, adev->id);
+ 	of_node_put(adev->dev.of_node);
+ 	kfree(adev);
+ }
+@@ -237,10 +241,11 @@ static void adev_remove(void *data)
+ }
+ 
+ /* The of_node reference is always be dropped (success or not) */
+-static int adev_device_add(struct device *dev, const char *name, u32 id,
++static int adev_device_add(struct device *dev, const char *name,
+ 			   struct device_node *of_node, void *platform_data)
+ {
+ 	struct auxiliary_device *adev;
++	int id;
+ 	int ret;
+ 
+ 	adev = kzalloc_obj(*adev);
+@@ -249,6 +254,13 @@ static int adev_device_add(struct device *dev, const char *name, u32 id,
+ 		return -ENOMEM;
+ 	}
+ 
++	id = ida_alloc(&tc956x_adev_ida, GFP_KERNEL);
++	if (id < 0) {
++		of_node_put(of_node);
++		kfree(adev);
++		return id;
++	}
++
+ 	adev->id = id;
+ 	adev->name = name;
+ 	adev->dev.parent = dev;
+@@ -258,6 +270,7 @@ static int adev_device_add(struct device *dev, const char *name, u32 id,
+ 
+ 	ret = auxiliary_device_init(adev);
+ 	if (ret) {
++		ida_free(&tc956x_adev_ida, adev->id);
+ 		of_node_put(of_node);
+ 		kfree(adev);
+ 		return ret;
+@@ -315,7 +328,7 @@ static int chip_gpio_adev_add(struct tc956x_chip *chip)
+ 		return PTR_ERR(regmap);
+ 	}
+ 
+-	return adev_device_add(dev, GPIO_DEVICE_NAME, 0, np, regmap);
++	return adev_device_add(dev, GPIO_DEVICE_NAME, np, regmap);
+ }
+ 
+ /* The two embedded XGMAC controllers have an auxiliary device driver */
+@@ -357,7 +370,7 @@ static int function_xgmac_adev_add(struct pci_dev *pdev,
+ 	data->rev_id = chip->rev_id;
+ 	data->mac_id = mac_id;
+ 
+-	ret = adev_device_add(dev, TC956X_XGMAC_DEV_NAME, mac_id, np, data);
++	ret = adev_device_add(dev, TC956X_XGMAC_DEV_NAME, np, data);
+ 	if (ret)
+ 		return ret;
+ 
+diff --git a/drivers/net/ethernet/stmicro/stmmac/dwmac-tc956x.c b/drivers/net/ethernet/stmicro/stmmac/dwmac-tc956x.c
+index 26bf9dcdfbca..239cb7d88d24 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/dwmac-tc956x.c
++++ b/drivers/net/ethernet/stmicro/stmmac/dwmac-tc956x.c
+@@ -736,7 +736,7 @@ static int tc956x_plat_dat_init(struct tc956x_data *td)
+ 	speed = ret;
+ 
+ 	plat->core_type = DWMAC_CORE_XGMAC;
+-	plat->bus_id = td->auxbus_data->mac_id;
++	plat->bus_id = to_auxiliary_dev(dev)->id;
+ 	plat->phy_interface = phy_interface;
+ 	plat->mdio_bus_data = &td->mdio_bus_data;
+ 	/* Parent PCI device is used for DMA */

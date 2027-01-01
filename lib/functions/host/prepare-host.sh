@@ -200,10 +200,10 @@ function adaptative_prepare_host_dependencies() {
 
 	# @TODO: distcc -- handle in extension?
 
-	### Python
-	host_deps_add_extra_python # See python-tools.sh::host_deps_add_extra_python()
+	# The release checks below need host_release.
+	[[ -z "${host_release}" ]] && exit_with_error "host_release is not set"
 
-	### Python3 -- required for Armbian's Python tooling, and also for more recent u-boot builds. Needs 3.9+; ffi-dev is needed for some Python packages when the wheel is not prebuilt
+	### Python3 -- required for Armbian's Python tooling, and also for more recent u-boot builds. Needs 3.12+; ffi-dev is needed for some Python packages when the wheel is not prebuilt
 	### 'python3-setuptools' and 'python3-pyelftools' moved to requirements.txt to make sure build hosts use the same/latest versions of these tools.
 	### 'python3-dev' depends on distutils, so instead depend on libpython3-dev which doesn't.
 	### 'python3-yaml' is needed by configng's parse_desktop_yaml.py during
@@ -231,15 +231,6 @@ function adaptative_prepare_host_dependencies() {
 		resolute) host_dependencies+=("qemu::qemu-user-binfmt") ;;
 		*) host_dependencies+=("qemu::qemu-user-static") ;;
 	esac
-
-	### Python2 -- required for some older u-boot builds
-	# Debian newer than 'bookworm' and Ubuntu newer than 'lunar'/'mantic' does not carry python2 anymore; in this case some u-boot's might fail to build.
-	# Last versions to support python2 were Debian 'bullseye' and Ubuntu 'jammy'
-	if [[ "bullseye jammy" == *"${host_release}"* ]]; then
-		host_dependencies+=("python::python2" "python::python2-dev")
-	else
-		display_alert "Python2 not available on host release '${host_release}'" "ancient u-boot versions might/will fail to build" "info"
-	fi
 
 	# Only install acng if asked to.
 	if [[ "${MANAGE_ACNG}" == "yes" ]]; then

@@ -484,6 +484,10 @@ function board_side_bsp_cli_postrm() { # not run here
 		systemctl disable armbian-zram-config.service armbian-ramlog.service > /dev/null 2>&1
 		systemctl disable armbian-live-patch.service > /dev/null 2>&1
 		update-alternatives --remove newt-palette /etc/newt/palette.armbian > /dev/null 2>&1 || true
+		# Links of commands that install on first use
+		for link in /usr/local/bin/*; do
+			[[ -L "${link}" && "$(readlink "${link}")" == /usr/lib/armbian/armbian-install-on-use ]] && rm -f "${link}"
+		done
 	fi
 }
 
@@ -515,6 +519,8 @@ function board_side_bsp_cli_postinst_base() {
 
 function board_side_bsp_cli_postinst_finish() {
 	ln -sf /var/run/motd /etc/motd
+	# Commands that install their package on first use
+	/usr/lib/armbian/armbian-install-on-use --link || true
 	rm -f /etc/update-motd.d/00-header /etc/update-motd.d/10-help-text
 
 	if [[ ! -f "/etc/default/armbian-motd" ]]; then
@@ -544,6 +550,11 @@ function board_side_bsp_cli_postinst_finish() {
 			sed -i -e '/^#\?ADD_EXTRA_GROUPS=/d' -e '/^#\?EXTRA_GROUPS=/d' /etc/adduser.conf
 			printf 'ADD_EXTRA_GROUPS=1\nEXTRA_GROUPS="%s"\n' "${armbian_user_groups}" >> /etc/adduser.conf
 		fi
+	fi
+
+	# Load the local AppArmor rules for who, if AppArmor is active.
+	if [[ -d /sys/kernel/security/apparmor && -f /etc/apparmor.d/who ]] && command -v apparmor_parser > /dev/null; then
+		apparmor_parser -r /etc/apparmor.d/who > /dev/null 2>&1 || true
 	fi
 
 	# Reload services

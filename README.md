@@ -92,7 +92,7 @@ Repository automation (board/maintainer data sync, labeling, security scanning, 
 
 👉 **[CI overview for `armbian/build`](https://actions.armbian.com/?repo=build)**
 
-Self-hosted runner setup notes live in [`.github/workflows/README.md`](.github/workflows/README.md).
+`armbian-config` handles the self-hosted runner setup.
 
 ## Using the GitHub Action
 

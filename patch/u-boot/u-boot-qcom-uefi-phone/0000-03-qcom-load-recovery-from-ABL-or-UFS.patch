@@ -1,0 +1,225 @@
+Subject: [PATCH] arm: qcom: load recovery from ABL or UFS
+
+Reserve the ABL ramdisk before other allocations. Bound UFS reads to the booted slot and fastboot buffer.
+
+diff --git a/arch/arm/mach-snapdragon/qcom-priv.h b/arch/arm/mach-snapdragon/qcom-priv.h
+--- a/arch/arm/mach-snapdragon/qcom-priv.h
++++ b/arch/arm/mach-snapdragon/qcom-priv.h
+@@ -25,6 +25,11 @@
+ void qcom_save_slot(const void *abl_fdt, enum qcom_slot_policy policy);
+ const char *qcom_get_slot_suffix(void);
+ 
++void qcom_find_recovery_uki(const void *fdt, const char *option);
++void qcom_reserve_recovery_uki(const char *addr_var, const char *size_var);
++bool qcom_is_recovery_uki(void *image, u32 size);
++void *qcom_load_recovery_ramdisk(u32 version, u32 *size);
++
+ #if IS_ENABLED(CONFIG_EFI_HAVE_CAPSULE_SUPPORT)
+ void qcom_configure_capsule_updates(void);
+ #else
+diff --git a/arch/arm/mach-snapdragon/abl_recovery.c b/arch/arm/mach-snapdragon/abl_recovery.c
+new file mode 100644
+--- /dev/null
++++ b/arch/arm/mach-snapdragon/abl_recovery.c
+@@ -0,0 +1,201 @@
++// SPDX-License-Identifier: GPL-2.0+
++
++#include <android_image.h>
++#include <asm/cache.h>
++#include <blk.h>
++#include <dm/device.h>
++#include <env.h>
++#include <fdtdec.h>
++#include <linux/libfdt.h>
++#include <linux/sizes.h>
++#include <lmb.h>
++#include <malloc.h>
++#include <mapmem.h>
++#include <part.h>
++#include <stdio.h>
++
++#include "qcom-priv.h"
++
++#define ABL_BOOT_PAGE_SIZE SZ_4K
++#define ABL_RECOVERY_LIMIT SZ_128M
++#define ABL_READ_CHUNK SZ_1M
++
++static phys_addr_t recovery_start __section(".data") = 0;
++static phys_addr_t recovery_end __section(".data") = 0;
++
++static phys_addr_t recovery_address(const void *fdt, int node, const char *name)
++{
++	const fdt32_t *cells;
++	int len;
++
++	cells = fdt_getprop(fdt, node, name, &len);
++	if (!cells || (len != sizeof(*cells) && len != 2 * sizeof(*cells)))
++		return 0;
++
++	return fdtdec_get_number(cells, len / sizeof(*cells));
++}
++
++void qcom_find_recovery_uki(const void *fdt, const char *option)
++{
++	const char separators[] = " \t\r\n";
++	const char *args;
++	int chosen, len;
++	size_t token;
++
++	chosen = fdt_path_offset(fdt, "/chosen");
++	if (chosen < 0)
++		return;
++
++	if (option) {
++		args = fdt_getprop(fdt, chosen, "bootargs", &len);
++		if (!args || len <= 0 || args[len - 1])
++			return;
++		for (;; args += token) {
++			args += strspn(args, separators);
++			token = strcspn(args, separators);
++			if (!token)
++				return;
++			if (token == strlen(option) && !memcmp(args, option, token))
++				break;
++		}
++	}
++
++	recovery_start = recovery_address(fdt, chosen, "linux,initrd-start");
++	recovery_end = recovery_address(fdt, chosen, "linux,initrd-end");
++}
++
++void qcom_reserve_recovery_uki(const char *addr_var, const char *size_var)
++{
++	phys_addr_t start = recovery_start;
++	phys_size_t reserved, size;
++	void *image;
++	bool valid;
++	int ret;
++
++	if (!start && !recovery_end)
++		return;
++
++	if (!start || !IS_ALIGNED(start, SZ_4K) || recovery_end <= start ||
++	    recovery_end > (phys_addr_t)-SZ_4K ||
++	    recovery_end - start < SZ_4K || recovery_end - start > ABL_RECOVERY_LIMIT) {
++		puts("Recovery: invalid ABL ramdisk bounds\n");
++		return;
++	}
++
++	size = recovery_end - start;
++	reserved = ALIGN(size, SZ_4K);
++	ret = lmb_alloc_mem(LMB_MEM_ALLOC_ADDR, 0, &start, reserved, LMB_NOOVERWRITE);
++	if (ret) {
++		printf("Recovery: cannot reserve ABL ramdisk (%d)\n", ret);
++		return;
++	}
++
++	image = map_sysmem(start, size);
++	valid = qcom_is_recovery_uki(image, size);
++	unmap_sysmem(image);
++	if (!valid)
++		puts("Recovery: ABL ramdisk is not an EFI image\n");
++	if (!valid || env_set_hex(size_var, size) ||
++	    env_set_hex(addr_var, start))
++		lmb_free(start, reserved, LMB_NOOVERWRITE);
++}
++
++/* Return the mapped ramdisk. The caller checks its format and unmaps it. */
++void *qcom_load_recovery_ramdisk(u32 version, u32 *size)
++{
++	struct disk_partition part, found;
++	struct blk_desc *desc = NULL, *candidate;
++	struct andr_boot_img_hdr_v0 *header;
++	struct udevice *dev;
++	const char *slot = qcom_get_slot_suffix();
++	char name[8];
++	ulong address = env_get_hex("fastboot_addr_r", 0);
++	lbaint_t offset, blocks, chunk, done, count;
++	u32 kernel_size;
++	bool valid;
++	u8 *payload;
++	int ret;
++
++	if (!slot || !address) {
++		puts("Recovery: missing boot slot or load buffer\n");
++		return NULL;
++	}
++	snprintf(name, sizeof(name), "boot%s", slot);
++	for (ret = blk_first_device(UCLASS_SCSI, &dev); !ret;
++	     ret = blk_next_device(&dev)) {
++		candidate = dev_get_uclass_plat(dev);
++		if (part_get_info_by_name(candidate, name, &part) < 0)
++			continue;
++		if (desc) {
++			printf("Recovery: multiple partitions named %s\n", name);
++			return NULL;
++		}
++		desc = candidate;
++		found = part;
++	}
++	if (!desc || desc->blksz < SZ_512 || desc->blksz > ABL_BOOT_PAGE_SIZE ||
++	    ABL_BOOT_PAGE_SIZE % desc->blksz ||
++	    found.size < ABL_BOOT_PAGE_SIZE / desc->blksz ||
++	    found.start >= desc->lba || found.size > desc->lba - found.start) {
++		printf("Recovery: unavailable or invalid partition %s\n", name);
++		return NULL;
++	}
++
++	header = memalign(ARCH_DMA_MINALIGN, ABL_BOOT_PAGE_SIZE);
++	if (!header)
++		return NULL;
++
++	blocks = ABL_BOOT_PAGE_SIZE / desc->blksz;
++	valid = blk_dread(desc, found.start, blocks, header) == blocks &&
++		!memcmp(header->magic, ANDR_BOOT_MAGIC, ANDR_BOOT_MAGIC_SIZE) &&
++		header->header_version == version && header->page_size == ABL_BOOT_PAGE_SIZE;
++	if (valid && version == 2)
++		valid = header->header_size == sizeof(*header) && !header->second_size &&
++			!header->recovery_dtbo_size && header->dtb_size;
++	kernel_size = valid ? header->kernel_size : 0;
++	*size = valid ? header->ramdisk_size : 0;
++	free(header);
++
++	if (!kernel_size || *size < (version == 0 ? sizeof(struct fdt_header) : SZ_4K) ||
++	    *size > ABL_RECOVERY_LIMIT || *size > CONFIG_FASTBOOT_BUF_SIZE) {
++		printf("Recovery: invalid Android boot image in %s\n", name);
++		return NULL;
++	}
++
++	offset = (ABL_BOOT_PAGE_SIZE + ALIGN((u64)kernel_size, ABL_BOOT_PAGE_SIZE)) /
++		 desc->blksz;
++	blocks = DIV_ROUND_UP(*size, desc->blksz);
++	if (offset >= found.size || blocks > found.size - offset) {
++		printf("Recovery: ramdisk exceeds %s\n", name);
++		return NULL;
++	}
++
++	payload = map_sysmem(address, blocks * desc->blksz);
++	done = 0;
++	/* A v0 image can also carry a legacy FIT. Check its header first. */
++	if (version == 0) {
++		if (blk_dread(desc, found.start + offset, 1, payload) != 1 ||
++		    ((*size < SZ_4K || memcmp(payload, "MZ", 2)) &&
++		     (fdt_check_header(payload) || fdt_totalsize(payload) > *size))) {
++			printf("Recovery: invalid ramdisk header in %s\n", name);
++			goto fail;
++		}
++		done = 1;
++	}
++
++	/* Keep each read below the SCSI READ(10) transfer length limit. */
++	chunk = ABL_READ_CHUNK / desc->blksz;
++	for (; done < blocks; done += count) {
++		count = min(blocks - done, chunk);
++		if (blk_dread(desc, found.start + offset + done, count,
++			      payload + done * desc->blksz) != count) {
++			printf("Recovery: failed to read the ramdisk in %s\n", name);
++			goto fail;
++		}
++	}
++	return payload;
++
++fail:
++	unmap_sysmem(payload);
++	return NULL;
++}

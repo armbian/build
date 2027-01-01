@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Igor Pecovnik <igor@armbian.com>
+Date: Mon, 28 Dec 2026 16:30:00 +0000
+Subject: [PATCH] PCI: rtd139x: add banked access to a large BAR
+
+The CPU window of the RTD1395 PCIe bridge is 120 KiB.
+A device with a larger BAR does not get an address and cannot work.
+
+Add banked access for one such BAR.
+The BAR gets a bus address outside the window.
+One 64 KiB CPU page shows the BAR page that MEM_TRAN0 selects.
+Each access selects its page under a lock.
+
+A device driver must use this interface explicitly.
+Other BARs are not reachable while the bank is on.
+
+Assisted-by: Claude Fable 5.2
+Signed-off-by: Igor Pecovnik <igor@armbian.com>
+---
+ drivers/pci/controller/pcie-rtd139x.c | 134 ++++++++++++++++++++++++++
+ include/linux/pci-rtd139x.h           |  42 ++++++++
+ 2 files changed, 176 insertions(+)
+ create mode 100644 include/linux/pci-rtd139x.h
+
+diff --git a/drivers/pci/controller/pcie-rtd139x.c b/drivers/pci/controller/pcie-rtd139x.c
+index 95b6f39..26e9eb0 100644
+--- a/drivers/pci/controller/pcie-rtd139x.c
++++ b/drivers/pci/controller/pcie-rtd139x.c
+@@ -21,9 +21,11 @@
+ #include <linux/of.h>
+ #include <linux/of_pci.h>
+ #include <linux/pci.h>
++#include <linux/pci-rtd139x.h>
+ #include <linux/platform_device.h>
+ #include <linux/reset.h>
+ #include <linux/sizes.h>
++#include <linux/spinlock.h>
+ 
+ #include "../pci.h"
+ 
+@@ -88,6 +90,10 @@
+ #define RTD_CFG_RD_TIMEOUT_US		(10 * USEC_PER_MSEC)
+ #define RTD_DLLP_RETRIES		5
+ 
++/* Banked access: one 64 KiB CPU page, moved over a BAR with MEM_TRAN0 */
++#define RTD_BANK_SIZE			SZ_64K
++#define RTD_BANK_PCI_BASE		0x40000000	/* bus address, not routed from the CPU */
++
+ static bool rtd139x_debug;
+ module_param_named(debug, rtd139x_debug, bool, 0444);
+ MODULE_PARM_DESC(debug, "Keep the controller powered when the link stays down");
+@@ -144,6 +150,12 @@ struct rtd139x_pcie {
+ 	u32 win_base;
+ 	u32 win_mask;
+ 	u32 win_tran;
++
++	raw_spinlock_t bank_lock;
++	void __iomem *bank;
++	u32 bank_cpu;
++	u32 bank_page;
++	bool bank_on;
+ };
+ 
+ static inline u32 rtd_readl(struct rtd139x_pcie *p, u32 reg)
+@@ -456,12 +468,133 @@ static int rtd139x_parse_window(struct rtd139x_pcie *p,
+ 	p->win_mask = ~(gran - 1);
+ 	p->win_tran = pci & p->win_mask;
+ 
++	/* The last aligned 64 KiB of the window carries the bank */
++	p->bank_cpu = round_down(cpu + size, RTD_BANK_SIZE) - RTD_BANK_SIZE;
++	if (p->bank_cpu < cpu)
++		p->bank_cpu = 0;
++
+ 	dev_dbg(p->dev, "window %pR: base 0x%08x mask 0x%08x tran 0x%08x\n",
+ 		win->res, p->win_base, p->win_mask, p->win_tran);
+ 
+ 	return 0;
+ }
+ 
++/*
++ * Banked access. The CPU window is 120 KiB. A device with a larger BAR gets
++ * a bus address outside the window. One 64 KiB CPU page then shows the BAR
++ * page that MEM_TRAN0 selects. Each access selects its page under a lock.
++ * Other BARs are not reachable while the bank is on.
++ */
++struct rtd139x_pcie *rtd139x_pcie_bank_enable(struct pci_dev *pdev, int bar)
++{
++	struct pci_host_bridge *bridge = pci_find_host_bridge(pdev->bus);
++	struct resource *res = pci_resource_n(pdev, bar);
++	int pos = PCI_BASE_ADDRESS_0 + 4 * bar;
++	struct rtd139x_pcie *p;
++	unsigned long flags;
++	u32 lo, size;
++	u16 cmd;
++
++	if (bridge->ops != &rtd139x_pcie_ops)
++		return ERR_PTR(-ENODEV);
++
++	/* The BAR fits the window: use the normal path */
++	if (res->start && !(res->flags & IORESOURCE_UNSET))
++		return ERR_PTR(-ENODEV);
++
++	p = pci_host_bridge_priv(bridge);
++	if (p->bank_on)
++		return ERR_PTR(-EBUSY);
++	if (!p->bank_cpu)
++		return ERR_PTR(-ENODEV);
++
++	pci_read_config_dword(pdev, pos, &lo);
++	if (lo & PCI_BASE_ADDRESS_SPACE_IO)
++		return ERR_PTR(-EINVAL);
++
++	pci_write_config_dword(pdev, pos, ~0);
++	pci_read_config_dword(pdev, pos, &size);
++	size = ~(size & PCI_BASE_ADDRESS_MEM_MASK) + 1;
++	if (!size || size > SZ_256M)
++		return ERR_PTR(-EINVAL);
++
++	if (!p->bank) {
++		p->bank = devm_ioremap(p->dev, p->bank_cpu, RTD_BANK_SIZE);
++		if (!p->bank)
++			return ERR_PTR(-ENOMEM);
++	}
++
++	pci_write_config_dword(pdev, pos, RTD_BANK_PCI_BASE);
++	if ((lo & PCI_BASE_ADDRESS_MEM_TYPE_MASK) ==
++	    PCI_BASE_ADDRESS_MEM_TYPE_64)
++		pci_write_config_dword(pdev, pos + 4, 0);
++
++	pci_read_config_word(pdev, PCI_COMMAND, &cmd);
++	pci_write_config_word(pdev, PCI_COMMAND, cmd | PCI_COMMAND_MEMORY);
++
++	raw_spin_lock_irqsave(&p->bank_lock, flags);
++	p->bank_page = RTD_BANK_PCI_BASE;
++	rtd_writel(p, RTD_MEM_BASE0, p->bank_cpu);
++	rtd_writel(p, RTD_MEM_MASK0, ~(RTD_BANK_SIZE - 1));
++	rtd_writel(p, RTD_MEM_TRAN0, p->bank_page);
++	p->bank_on = true;
++	raw_spin_unlock_irqrestore(&p->bank_lock, flags);
++
++	pci_info(pdev, "BAR %d: %u KiB, banked access through a %u KiB page\n",
++		 bar, size / SZ_1K, RTD_BANK_SIZE / SZ_1K);
++
++	return p;
++}
++EXPORT_SYMBOL_GPL(rtd139x_pcie_bank_enable);
++
++void rtd139x_pcie_bank_disable(struct rtd139x_pcie *p)
++{
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&p->bank_lock, flags);
++	rtd_writel(p, RTD_MEM_BASE0, p->win_base);
++	rtd_writel(p, RTD_MEM_MASK0, p->win_mask);
++	rtd_writel(p, RTD_MEM_TRAN0, p->win_tran);
++	p->bank_on = false;
++	raw_spin_unlock_irqrestore(&p->bank_lock, flags);
++}
++EXPORT_SYMBOL_GPL(rtd139x_pcie_bank_disable);
++
++static void __iomem *rtd139x_bank_select(struct rtd139x_pcie *p, u32 offset)
++{
++	u32 page = RTD_BANK_PCI_BASE + (offset & ~(RTD_BANK_SIZE - 1));
++
++	if (page != p->bank_page) {
++		rtd_writel(p, RTD_MEM_TRAN0, page);
++		p->bank_page = page;
++	}
++
++	return p->bank + (offset & (RTD_BANK_SIZE - 1));
++}
++
++u32 rtd139x_pcie_bank_readl(struct rtd139x_pcie *p, u32 offset)
++{
++	unsigned long flags;
++	u32 val;
++
++	raw_spin_lock_irqsave(&p->bank_lock, flags);
++	val = readl(rtd139x_bank_select(p, offset));
++	raw_spin_unlock_irqrestore(&p->bank_lock, flags);
++
++	return val;
++}
++EXPORT_SYMBOL_GPL(rtd139x_pcie_bank_readl);
++
++void rtd139x_pcie_bank_writel(struct rtd139x_pcie *p, u32 offset, u32 val)
++{
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&p->bank_lock, flags);
++	writel(val, rtd139x_bank_select(p, offset));
++	raw_spin_unlock_irqrestore(&p->bank_lock, flags);
++}
++EXPORT_SYMBOL_GPL(rtd139x_pcie_bank_writel);
++
+ /* Vendor pinctrl-rtd139x.h: gpio_46 function "pcie" (pcie_clk_pins) */
+ static void rtd139x_pinmux(struct rtd139x_pcie *p)
+ {
+@@ -494,6 +627,7 @@ static int rtd139x_pcie_probe(struct platform_device *pdev)
+ 
+ 	p = pci_host_bridge_priv(bridge);
+ 	p->dev = dev;
++	raw_spin_lock_init(&p->bank_lock);
+ 
+ 	p->base = devm_platform_ioremap_resource_byname(pdev, "ctrl");
+ 	if (IS_ERR(p->base))
+diff --git a/include/linux/pci-rtd139x.h b/include/linux/pci-rtd139x.h
+new file mode 100644
+index 0000000..b532cc5
+--- /dev/null
++++ b/include/linux/pci-rtd139x.h
+@@ -0,0 +1,42 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Realtek RTD1395 PCIe host: banked access to a BAR larger than the
++ * 120 KiB CPU window.
++ */
++#ifndef _LINUX_PCI_RTD139X_H
++#define _LINUX_PCI_RTD139X_H
++
++#include <linux/err.h>
++#include <linux/types.h>
++
++struct pci_dev;
++struct rtd139x_pcie;
++
++#if IS_ENABLED(CONFIG_PCIE_RTD139X)
++struct rtd139x_pcie *rtd139x_pcie_bank_enable(struct pci_dev *pdev, int bar);
++void rtd139x_pcie_bank_disable(struct rtd139x_pcie *p);
++u32 rtd139x_pcie_bank_readl(struct rtd139x_pcie *p, u32 offset);
++void rtd139x_pcie_bank_writel(struct rtd139x_pcie *p, u32 offset, u32 val);
++#else
++static inline struct rtd139x_pcie *
++rtd139x_pcie_bank_enable(struct pci_dev *pdev, int bar)
++{
++	return ERR_PTR(-ENODEV);
++}
++
++static inline void rtd139x_pcie_bank_disable(struct rtd139x_pcie *p)
++{
++}
++
++static inline u32 rtd139x_pcie_bank_readl(struct rtd139x_pcie *p, u32 offset)
++{
++	return ~0;
++}
++
++static inline void rtd139x_pcie_bank_writel(struct rtd139x_pcie *p, u32 offset,
++					    u32 val)
++{
++}
++#endif
++
++#endif
+-- 
+2.53.0
+

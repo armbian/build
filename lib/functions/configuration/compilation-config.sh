@@ -7,11 +7,21 @@
 # This file is a part of the Armbian Build Framework
 # https://github.com/armbian/build/
 
+# Compile-cache extensions call this while they load, so that a second backend
+# fails before the Docker image is built. Two would fight over ${CCACHE} and PATH.
+function register_compile_cache_backend() {
+	# The Docker launcher quietly loads every extension with host dependencies, enabled or not.
+	[[ "${enable_extension_quiet:-no}" == "yes" ]] && return 0
+
+	if [[ "${__compile_cache_backend:-"${1}"}" != "${1}" ]]; then
+		exit_with_error "Multiple compile-cache backends enabled, choose one" "${__compile_cache_backend} ${1}"
+	fi
+	declare -g __compile_cache_backend="${1}"
+}
+
 function prepare_compilation_vars() {
 	# Only an enabled backend extension sets CCACHE, never the caller's environment.
 	declare -g CCACHE=""
-	# Two backends would fight over ${CCACHE} and PATH.
-	declare -g -a COMPILE_CACHE_BACKENDS=()
 	call_extension_method "compile_prepare_vars" <<- 'COMPILE_PREPARE_VARS'
 		*compile-cache env setup hook for ccache / sccache / similar backends*
 		Called once from main_default_start_build, after all extension
@@ -19,12 +29,10 @@ function prepare_compilation_vars() {
 		make invocations begin. Implementations export the env vars their
 		backend needs (CCACHE, CCACHE_DIR, CCACHE_UMASK, SCCACHE_DIR, …)
 		so later array-building code captures them, and tweak PATH if a
-		wrapper prefix directory is needed. A backend appends its name to
-		COMPILE_CACHE_BACKENDS; enabling more than one backend is an error.
+		wrapper prefix directory is needed. A backend extension also calls
+		register_compile_cache_backend at its top level; enabling more than
+		one backend is an error.
 	COMPILE_PREPARE_VARS
-	if [[ ${#COMPILE_CACHE_BACKENDS[@]} -gt 1 ]]; then
-		exit_with_error "Multiple compile-cache backends enabled, choose one" "${COMPILE_CACHE_BACKENDS[*]}"
-	fi
 
 	# Migration reminder — remove after mid-2027.
 	if [[ ("${USE_CCACHE:-}" == "yes" || "${PRIVATE_CCACHE:-}" == "yes") && -z "${CCACHE}" ]]; then

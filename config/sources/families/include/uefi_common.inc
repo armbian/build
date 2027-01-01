@@ -12,7 +12,6 @@ declare -g UEFI_GRUB_HIDDEN_MENU=${UEFI_GRUB_HIDDEN_MENU:-yes} # Hide the menu, 
 declare -g BOARD_FIRMWARE_INSTALL="-full"            # Install full firmware for UEFI boards
 declare -g DISTRO_GENERIC_KERNEL=no
 declare -g POWER_MANAGEMENT_FEATURES=yes # Suspend and resume might work well in UEFI, elsewhere is disabled by default
-declare -g INSTALL_CLONE_SUPPORTED="${INSTALL_CLONE_SUPPORTED:-yes}" # The first-run wizard can copy the system to another drive. Tested on UEFI only.
 
 # Intel SOF (Sound Open Firmware) DSP blobs for Meteor / Lunar / Panther
 # Lake and friends. Most UEFI x86 laptops route audio through SOF — without
@@ -32,7 +31,7 @@ case "${BRANCH}" in
 		;;
 	cloud)
 		declare -g GRUB_CMDLINE_LINUX_DEFAULT="selinux=0 max_loop=32"
-		declare -g KERNEL_MAJOR_MINOR="6.18"
+		declare -g KERNEL_MAJOR_MINOR="7.3"
 		declare -g LINUXCONFIG="linux-uefi-${LINUXFAMILY}-cloud"
 		declare -g INSTALL_ARMBIAN_FIRMWARE="no"
 		declare -g EXTRAWIFI="no"
@@ -51,12 +50,16 @@ case "${BRANCH}" in
 		declare -g KERNEL_MAJOR_MINOR="6.12"
 		;;
 
-	current)
+	oldlts)
 		declare -g KERNEL_MAJOR_MINOR="6.18"
 		;;
 
-	edge)
+	current)
 		declare -g KERNEL_MAJOR_MINOR="7.3"
+		;;
+
+	edge)
+		declare -g KERNEL_MAJOR_MINOR="7.4"
 		;;
 
 	bleedingedge)

@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jaewun <jaewun@users.noreply.github.com>
+Date: Thu, 17 Sep 2026 11:25:17 +0000
+Subject: tty: serial: qcom-geni: mask non-console IRQ across system suspend
+
+A peripheral that streams continuously over a non-console geni UART
+(such as the AYN gamepad MCU on uart15) can keep transmitting across
+system-suspend teardown. uart_suspend_port() sets uport->suspended = 1
+before the line is quiet, and qcom_geni_serial_isr() then returns
+IRQ_NONE without clearing the GENI IRQ status. The level-triggered line
+re-asserts and storms until the kernel's spurious-IRQ detector disables
+the IRQ permanently, breaking the gamepad after resume and wedging the
+subsequent suspend cycle.
+
+Mask the IRQ at the GIC in qcom_geni_serial_suspend() for non-console
+ports before uart_suspend_port() runs, and balance it with enable_irq()
+in qcom_geni_serial_resume() and on suspend/resume failure paths.
+
+Signed-off-by: jaewun <jaewun@users.noreply.github.com>
+Backported from Armada OS and adapted to Linux 7.3's force-suspend path.
+
+Source: https://github.com/armada-os/armada/commit/956bd2c73e
+Signed-off-by: Chris Riccomini <criccomini@users.noreply.github.com>
+---
+ drivers/tty/serial/qcom_geni_serial.c | 32 +++++++++++++++++++++++++++++---
+ 1 file changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/tty/serial/qcom_geni_serial.c b/drivers/tty/serial/qcom_geni_serial.c
+index 111111111111..222222222222 100644
+--- a/drivers/tty/serial/qcom_geni_serial.c
++++ b/drivers/tty/serial/qcom_geni_serial.c
+@@ -2092,6 +2092,19 @@ static int qcom_geni_serial_suspend(struct device *dev)
+ 	struct qcom_geni_private_data *private_data = uport->private_data;
+ 	int ret;
+ 
++	/*
++	 * A peer that keeps streaming into a non-console geni UART across the
++	 * suspend teardown (e.g. the gamepad MCU) storms the RX IRQ once
++	 * uart_suspend_port() sets uport->suspended: the ISR then returns
++	 * IRQ_NONE without clearing the line, the level IRQ re-asserts, and
++	 * the spurious-IRQ detector ("nobody cared") permanently disables it,
++	 * killing the peripheral after resume and wedging the next suspend.
++	 * Mask it here while the ISR still services and acks the IRQ so
++	 * synchronize_irq() drains the last handler cleanly.
++	 */
++	if (!uart_console(uport))
++		disable_irq(uport->irq);
++
+ 	/*
+ 	 * This is done so we can hit the lowest possible state in suspend
+ 	 * even with no_console_suspend
+@@ -2102,8 +2115,11 @@ static int qcom_geni_serial_suspend(struct device *dev)
+ 	}
+ 
+ 	ret = uart_suspend_port(private_data->drv, uport);
+-	if (ret)
++	if (ret) {
++		if (!uart_console(uport))
++			enable_irq(uport->irq);
+ 		return ret;
++	}
+ 
+ 	/*
+ 	 * When no_console_suspend is set the console must remain active
+@@ -2112,7 +2128,12 @@ static int qcom_geni_serial_suspend(struct device *dev)
+ 	if (!console_suspend_enabled && uart_console(uport))
+ 		return 0;
+ 
+-	return pm_runtime_force_suspend(dev);
++	ret = pm_runtime_force_suspend(dev);
++	if (ret && !uart_console(uport)) {
++		uart_resume_port(private_data->drv, uport);
++		enable_irq(uport->irq);
++	}
++	return ret;
+ }
+ 
+ static int qcom_geni_serial_resume(struct device *dev)
+@@ -2124,8 +2145,11 @@ static int qcom_geni_serial_resume(struct device *dev)
+ 
+ 	if (console_suspend_enabled || !uart_console(uport)) {
+ 		ret = pm_runtime_force_resume(dev);
+-		if (ret)
++		if (ret) {
++			if (!uart_console(uport))
++				enable_irq(uport->irq);
+ 			return ret;
++		}
+ 	}
+ 
+ 	if (console_suspend_enabled && uart_console(uport)) {
+@@ -2135,6 +2159,8 @@ static int qcom_geni_serial_resume(struct device *dev)
+ 	}
+ 
+ 	ret = uart_resume_port(private_data->drv, uport);
++	if (!uart_console(uport))
++		enable_irq(uport->irq);
+ 	if (uart_console(uport)) {
+ 		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ALWAYS);
+ 		geni_icc_set_bw(&port->se);
+-- 
+Armbian

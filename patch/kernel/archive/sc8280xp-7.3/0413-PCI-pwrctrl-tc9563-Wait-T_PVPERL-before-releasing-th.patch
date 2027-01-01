@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xilin Wu <sophon@radxa.com>
+Date: Thu, 17 Dec 2026 10:42:49 +0800
+Subject: [PATCH] PCI/pwrctrl: tc9563: Wait T_PVPERL before releasing the
+ downstream PERST#
+
+The TC9563 drives PERST# of its downstream ports and releases it at the
+end of tc9563_pwrctrl_power_on(). The pwrctrl core powers on the
+downstream slots just before the switch, so when the slot supplies were
+off, as they are after system suspend, PERST# is released only 20 to
+30 ms after the slot power came up. The PCIe CEM specification requires
+PERST# to stay asserted for T_PVPERL (100 ms) after the power is stable.
+
+On the Radxa DragonStation 6, a WD SN740 NVMe SSD behind the switch
+fails after resume when PERST# is released this early: the Set Features
+command for the host memory buffer times out, namespace 1 reports a size
+of 0, or the link goes down some seconds later. In one test it failed
+after 3 of 6 resumes. With the wait, it worked across 52 resumes.
+
+Keep PERST# asserted until T_PVPERL has elapsed since the switch
+supplies were enabled.
+
+Fixes: 4c9c7be47310 ("PCI: pwrctrl: Add power control driver for TC9563")
+Cc: stable@vger.kernel.org
+Signed-off-by: Xilin Wu <sophon@radxa.com>
+(cherry picked from commit 4ac9e4cd36069b4e310baaabb5a6c7d95126c973)
+---
+ drivers/pci/pwrctrl/pci-pwrctrl-tc9563.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/drivers/pci/pwrctrl/pci-pwrctrl-tc9563.c b/drivers/pci/pwrctrl/pci-pwrctrl-tc9563.c
+index 1ee0fa7fdfe1..d3dbc251f5ae 100644
+--- a/drivers/pci/pwrctrl/pci-pwrctrl-tc9563.c
++++ b/drivers/pci/pwrctrl/pci-pwrctrl-tc9563.c
+@@ -10,6 +10,7 @@
+ #include <linux/device.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+@@ -499,6 +500,8 @@ static int tc9563_pwrctrl_power_on(struct pci_pwrctrl *pwrctrl)
+ 					    struct tc9563_pwrctrl, pwrctrl);
+ 	struct device *dev = tc9563->pwrctrl.dev;
+ 	struct tc9563_pwrctrl_cfg *cfg;
++	ktime_t power_on_time;
++	s64 elapsed_ms;
+ 	int ret, i;
+ 
+ 	if (tc9563->powered_on)
+@@ -509,6 +512,7 @@ static int tc9563_pwrctrl_power_on(struct pci_pwrctrl *pwrctrl)
+ 	if (ret < 0)
+ 		return dev_err_probe(dev, ret, "cannot enable regulators\n");
+ 
++	power_on_time = ktime_get();
+ 	tc9563->powered_on = true;
+ 	gpiod_set_value_cansleep(tc9563->reset_gpio, 0);
+ 
+@@ -584,6 +588,15 @@ static int tc9563_pwrctrl_power_on(struct pci_pwrctrl *pwrctrl)
+ 		goto power_off;
+ 	}
+ 
++	/*
++	 * PERST# of the downstream ports must stay asserted for T_PVPERL
++	 * after their power is stable. The pwrctrl core powers on the
++	 * downstream slots before the switch, so count from here.
++	 */
++	elapsed_ms = ktime_ms_delta(ktime_get(), power_on_time);
++	if (elapsed_ms < PCIE_T_PVPERL_MS)
++		msleep(PCIE_T_PVPERL_MS - elapsed_ms);
++
+ 	ret = tc9563_pwrctrl_assert_deassert_reset(tc9563, true);
+ 	if (!ret)
+ 		return 0;

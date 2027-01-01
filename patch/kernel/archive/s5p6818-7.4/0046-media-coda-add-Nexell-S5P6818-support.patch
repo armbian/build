@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Darmur <2484663+Darmur@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 12:00:00 +0100
+Subject: media: coda: add Nexell S5P6818 support
+
+The S5P6818 has the same Coda960 as the i.MX6 and runs its firmware. It
+has no on-chip SRAM for the codec. It also needs the Nexell bus setting in
+register 0x38 and a different frame cache configuration: with the i.MX6
+value the colours of predicted frames are wrong.
+
+Signed-off-by: Darmur <2484663+Darmur@users.noreply.github.com>
+---
+ .../media/platform/chips-media/coda/Kconfig   |  2 +-
+ .../platform/chips-media/coda/coda-bit.c      |  6 ++++
+ .../platform/chips-media/coda/coda-common.c   | 29 +++++++++++++++----
+ .../media/platform/chips-media/coda/coda.h    |  1 +
+ .../platform/chips-media/coda/coda_regs.h     |  1 +
+ 5 files changed, 33 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/media/platform/chips-media/coda/Kconfig b/drivers/media/platform/chips-media/coda/Kconfig
+index cb7b66c..ab252b4 100644
+--- a/drivers/media/platform/chips-media/coda/Kconfig
++++ b/drivers/media/platform/chips-media/coda/Kconfig
+@@ -3,7 +3,7 @@
+ config VIDEO_CODA
+ 	tristate "Chips&Media Coda multi-standard codec IP"
+ 	depends on V4L_MEM2MEM_DRIVERS
+-	depends on VIDEO_DEV && OF && (ARCH_MXC || COMPILE_TEST)
++	depends on VIDEO_DEV && OF && (ARCH_MXC || ARCH_NEXELL || COMPILE_TEST)
+ 	select SRAM
+ 	select VIDEOBUF2_DMA_CONTIG
+ 	select VIDEOBUF2_VMALLOC
+diff --git a/drivers/media/platform/chips-media/coda/coda-bit.c b/drivers/media/platform/chips-media/coda/coda-bit.c
+index b055930..d98b827 100644
+--- a/drivers/media/platform/chips-media/coda/coda-bit.c
++++ b/drivers/media/platform/chips-media/coda/coda-bit.c
+@@ -1011,6 +1011,12 @@ static void coda9_set_frame_cache(struct coda_ctx *ctx, u32 fourcc)
+ {
+ 	u32 cache_size, cache_config;
+ 
++	if (ctx->dev->devtype->nexell) {
++		/* the i.MX6 values corrupt the chroma of predicted frames */
++		coda_write(ctx->dev, 0x7e0, CODA9_CMD_SET_FRAME_CACHE_CONFIG);
++		return;
++	}
++
+ 	if (ctx->tiled_map_type == GDI_LINEAR_FRAME_MAP) {
+ 		/* Luma 2x0 page, 2x6 cache, chroma 2x0 page, 2x4 cache size */
+ 		cache_size = 0x20262024;
+diff --git a/drivers/media/platform/chips-media/coda/coda-common.c b/drivers/media/platform/chips-media/coda/coda-common.c
+index be37ea5..cc1edb7 100644
+--- a/drivers/media/platform/chips-media/coda/coda-common.c
++++ b/drivers/media/platform/chips-media/coda/coda-common.c
+@@ -2858,6 +2858,9 @@ static int coda_hw_init(struct coda_dev *dev)
+ 	coda_write(dev, CODA_INT_INTERRUPT_ENABLE,
+ 		      CODA_REG_BIT_INT_ENABLE);
+ 
++	if (dev->devtype->nexell)
++		coda_write(dev, 1, CODA9_REG_BIT_NEXELL_EXPAND);
++
+ 	/* Reset VPU and start processor */
+ 	data = coda_read(dev, CODA_REG_BIT_CODE_RESET);
+ 	data |= CODA_REG_RESET_ENABLE;
+@@ -3053,6 +3056,7 @@ enum coda_platform {
+ 	CODA_IMX53,
+ 	CODA_IMX6Q,
+ 	CODA_IMX6DL,
++	CODA_S5P6818,
+ };
+ 
+ static const struct coda_devtype coda_devdata[] = {
+@@ -3130,6 +3134,19 @@ static const struct coda_devtype coda_devdata[] = {
+ 		.tempbuf_size = 204 * 1024,
+ 		.iram_size    = 0x1f000, /* leave 4k for suspend code */
+ 	},
++	[CODA_S5P6818] = {
++		.firmware     = {
++			"v4l-coda960-imx6q.bin"
++		},
++		.product      = CODA_960,
++		.codecs       = coda9_codecs,
++		.num_codecs   = ARRAY_SIZE(coda9_codecs),
++		.vdevs        = coda9_video_devices,
++		.num_vdevs    = ARRAY_SIZE(coda9_video_devices),
++		.workbuf_size = 80 * 1024,
++		.tempbuf_size = 204 * 1024,
++		.nexell       = true,
++	},
+ };
+ 
+ static const struct of_device_id coda_dt_ids[] = {
+@@ -3138,6 +3155,7 @@ static const struct of_device_id coda_dt_ids[] = {
+ 	{ .compatible = "fsl,imx53-vpu", .data = &coda_devdata[CODA_IMX53] },
+ 	{ .compatible = "fsl,imx6q-vpu", .data = &coda_devdata[CODA_IMX6Q] },
+ 	{ .compatible = "fsl,imx6dl-vpu", .data = &coda_devdata[CODA_IMX6DL] },
++	{ .compatible = "nexell,s5p6818-vpu", .data = &coda_devdata[CODA_S5P6818] },
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, coda_dt_ids);
+@@ -3213,7 +3231,7 @@ static int coda_probe(struct platform_device *pdev)
+ 
+ 	/* Get IRAM pool from device tree */
+ 	pool = of_gen_pool_get(np, "iram", 0);
+-	if (!pool) {
++	if (!pool && dev->devtype->iram_size) {
+ 		dev_err(&pdev->dev, "iram pool not available\n");
+ 		return -ENOMEM;
+ 	}
+@@ -3253,11 +3271,12 @@ static int coda_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	dev->iram.size = dev->devtype->iram_size;
+-	dev->iram.vaddr = gen_pool_dma_alloc(dev->iram_pool, dev->iram.size,
+-					     &dev->iram.paddr);
+-	if (!dev->iram.vaddr) {
++	if (pool)
++		dev->iram.vaddr = gen_pool_dma_alloc(pool, dev->iram.size,
++						     &dev->iram.paddr);
++	if (pool && !dev->iram.vaddr) {
+ 		dev_warn(&pdev->dev, "unable to alloc iram\n");
+-	} else {
++	} else if (pool) {
+ 		memset(dev->iram.vaddr, 0, dev->iram.size);
+ 		dev->iram.blob.data = dev->iram.vaddr;
+ 		dev->iram.blob.size = dev->iram.size;
+diff --git a/drivers/media/platform/chips-media/coda/coda.h b/drivers/media/platform/chips-media/coda/coda.h
+index ddfd0a3..7fbb0cb 100644
+--- a/drivers/media/platform/chips-media/coda/coda.h
++++ b/drivers/media/platform/chips-media/coda/coda.h
+@@ -65,6 +65,7 @@ struct coda_devtype {
+ 	size_t			workbuf_size;
+ 	size_t			tempbuf_size;
+ 	size_t			iram_size;
++	bool			nexell;
+ };
+ 
+ struct coda_aux_buf {
+diff --git a/drivers/media/platform/chips-media/coda/coda_regs.h b/drivers/media/platform/chips-media/coda/coda_regs.h
+index db81a90..3306561 100644
+--- a/drivers/media/platform/chips-media/coda/coda_regs.h
++++ b/drivers/media/platform/chips-media/coda/coda_regs.h
+@@ -31,6 +31,7 @@
+ #define		CODA9_SW_RESET_GDI_CORE   0x080
+ #define		CODA9_SW_RESET_GDI_BUS    0x100
+ #define CODA9_REG_BIT_SW_RESET_STATUS		0x034
++#define CODA9_REG_BIT_NEXELL_EXPAND		0x038
+ 
+ /* Static SW registers */
+ #define CODA_REG_BIT_CODE_BUF_ADDR		0x100
