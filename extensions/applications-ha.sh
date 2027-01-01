@@ -164,7 +164,8 @@ function pre_customize_image__500_add_ha_to_image() {
 			echo "\$i"
 			sleep 2
 		done
-		if [[ -n "\$(ss | grep 8123)" ]]; then
+		# Until Home Assistant is there, a "landingpage" holds its place.
+		if ha core info 2> /dev/null | grep "^version:" | grep -qv landingpage; then
 				break;
 		fi
 	done | dialog --gauge "Preparing Home Assistant Supervised\n\nPlease wait! (can take 15 minutes) " 10 50 0
