@@ -11,7 +11,6 @@ BOOTPATCHDIR="v2026.10-sunxi"
 CRUSTCONFIG="h3_defconfig"
 KERNEL_TARGET="current,edge,legacy"
 KERNEL_TEST_TARGET="current"
-FULL_DESKTOP="yes"
 
 function post_config_uboot_target__extra_configs_for_orangepi_plus2e() {
 	display_alert "$BOARD" "set dram clock" "info"

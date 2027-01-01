@@ -9,10 +9,7 @@ BOOTCONFIG="longanpi_3h_defconfig"
 # DT (sun50i-h618-longanpi-3h + longan-module-3h.dtsi, incl. eMMC) is upstream;
 # the defconfig is carried board-scoped in v2026.10-sunxi64/board_longanpi-3h.
 # Was self-pinned to v2024.10.
-BOOT_LOGO="desktop"
 OVERLAY_PREFIX="sun50i-h616"
 KERNEL_TARGET="current,edge"
 KERNEL_TEST_TARGET="current"
 FORCE_BOOTSCRIPT_UPDATE="yes"
-enable_extension "radxa-aic8800" # compatible with radxa-aic8800
-AIC8800_TYPE="usb"

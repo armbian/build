@@ -48,16 +48,18 @@ GOVERNOR=${GOVERNOR:-ondemand}
 case $BRANCH in
 
 	oldlts)
-		declare -g KERNEL_MAJOR_MINOR="6.12"
-		;;
-	current)
 		declare -g KERNEL_MAJOR_MINOR="6.18"
 		;;
-	edge)
+	current)
 		declare -g KERNEL_MAJOR_MINOR="7.3"
+		;;
+	edge)
+		declare -g KERNEL_MAJOR_MINOR="7.4"
+		enable_extension "kernel-rust"		
 		;;
 	bleedingedge)
 		declare -g KERNEL_MAJOR_MINOR="7.4"
+		enable_extension "kernel-rust"
 		;;
 
 esac

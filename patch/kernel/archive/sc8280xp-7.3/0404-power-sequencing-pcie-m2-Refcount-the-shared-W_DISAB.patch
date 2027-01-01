@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Junhao Xie <bigfoot@radxa.com>
+Date: Wed, 29 Jul 2026 14:08:47 +0800
+Subject: [PATCH] power: sequencing: pcie-m2: Refcount the shared W_DISABLE_2#
+ GPIO
+
+Signed-off-by: Junhao Xie <bigfoot@radxa.com>
+(cherry picked from commit dd072e3ee11877372cc8937741d9235ff7547bcb)
+---
+ drivers/power/sequencing/pwrseq-pcie-m2.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/drivers/power/sequencing/pwrseq-pcie-m2.c b/drivers/power/sequencing/pwrseq-pcie-m2.c
+index 54a90eb2412d..69efb2409a16 100644
+--- a/drivers/power/sequencing/pwrseq-pcie-m2.c
++++ b/drivers/power/sequencing/pwrseq-pcie-m2.c
+@@ -4,11 +4,13 @@
+  * Author: Manivannan Sadhasivam <manivannan.sadhasivam@oss.qualcomm.com>
+  */
+ 
++#include <linux/cleanup.h>
+ #include <linux/device.h>
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/list.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_graph.h>
+ #include <linux/of_platform.h>
+@@ -39,6 +41,8 @@ struct pwrseq_pcie_m2_ctx {
+ 	struct notifier_block nb;
+ 	struct gpio_desc *w_disable1_gpio;
+ 	struct gpio_desc *w_disable2_gpio;
++	unsigned int w_disable2_refcnt;
++	struct mutex w_disable2_lock;
+ 	struct device *dev;
+ 	struct list_head pci_devices;
+ 	struct mutex list_lock;
+@@ -73,6 +77,11 @@ static int pwrseq_pci_m2_e_bt_enable(struct pwrseq_device *pwrseq)
+ {
+ 	struct pwrseq_pcie_m2_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+ 
++	guard(mutex)(&ctx->w_disable2_lock);
++
++	if (ctx->w_disable2_refcnt++)
++		return 0;
++
+ 	return gpiod_set_value_cansleep(ctx->w_disable2_gpio, 0);
+ }
+ 
+@@ -80,6 +89,14 @@ static int pwrseq_pci_m2_e_bt_disable(struct pwrseq_device *pwrseq)
+ {
+ 	struct pwrseq_pcie_m2_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+ 
++	guard(mutex)(&ctx->w_disable2_lock);
++
++	if (WARN_ON(!ctx->w_disable2_refcnt))
++		return 0;
++
++	if (--ctx->w_disable2_refcnt)
++		return 0;
++
+ 	return gpiod_set_value_cansleep(ctx->w_disable2_gpio, 1);
+ }
+ 
+@@ -550,6 +567,10 @@ static int pwrseq_pcie_m2_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, -ENODEV,
+ 				     "Failed to obtain platform data\n");
+ 
++	ret = devm_mutex_init(dev, &ctx->w_disable2_lock);
++	if (ret)
++		return ret;
++
+ 	/*
+ 	 * Currently, of_regulator_bulk_get_all() is the only regulator API that
+ 	 * allows to get all supplies in the devicetree node without manually

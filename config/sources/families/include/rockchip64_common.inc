@@ -27,31 +27,45 @@ RKBIN_DIR="$SRC/cache/sources/rkbin-tools"
 
 case $BRANCH in
 
-	current)
+	oldlts)
 		declare -g KERNEL_MAJOR_MINOR="6.18"
 		declare -g LINUXFAMILY=rockchip64
 		declare -g LINUXCONFIG='linux-rockchip64-'$BRANCH
 		;;
 
-	edge)
+	current)
 		declare -g KERNEL_MAJOR_MINOR="7.3"
 		declare -g LINUXFAMILY=rockchip64
 		declare -g LINUXCONFIG='linux-rockchip64-'$BRANCH
+		;;
+
+	edge)
+		declare -g KERNEL_MAJOR_MINOR="7.4"
+		declare -g LINUXFAMILY=rockchip64
+		declare -g LINUXCONFIG='linux-rockchip64-'$BRANCH
+		enable_extension "kernel-rust"
 		;;
 
 	bleedingedge)
 		declare -g KERNEL_MAJOR_MINOR="7.4"
 		declare -g LINUXFAMILY=rockchip64
 		declare -g LINUXCONFIG='linux-rockchip64-'$BRANCH
+		enable_extension "kernel-rust"
 		;;
 esac
 
 # Drivers that boards of the family need for what their device trees describe.
 function custom_kernel_config__rockchip64_board_drivers() {
 	[[ "${LINUXFAMILY}" == "rockchip64" ]] || return 0
+	# The gamepad of the GameForce Ace. Kernels without the driver patch drop
+	# the option.
+	opts_m+=(CONFIG_JOYSTICK_GAMEFORCE_ACE)
 	# ROCK 5 ITX gives its USB hub a reset GPIO and a supply, Orange Pi 5 Pro
 	# gives its USB-A connector a VBUS supply. Only onboard_usb_dev drives them.
 	opts_y+=(CONFIG_USB_ONBOARD_DEV)
+	# The 3.1 inch DSI screen of TaishanPi 1M sets its backlight through a GP7101.
+	# Kernels without the driver patch (6.18) drop the option.
+	opts_y+=(CONFIG_BACKLIGHT_GP7101)
 }
 
 # rockchip64 (used mainly for RK3399) legacy kernel 4.4 is dead code

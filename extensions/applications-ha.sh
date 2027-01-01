@@ -1,4 +1,4 @@
-# @description Builds a Home Assistant Supervised image: enables `docker-ce`, installs `os-agent` and the Armbian-patched `homeassistant-supervised` deb, adds AppArmor to the kernel cmdline, and pulls in NetworkManager, AppArmor and CIFS/NFS support. Requires a full (non-`MINIMAL`) Debian image and appends a `-homeassistant` suffix to the output.
+# @description Builds a Home Assistant Supervised image: enables `docker-ce`, installs `os-agent` and the Armbian-patched `homeassistant-supervised` deb, and pulls in NetworkManager and CIFS/NFS support. AppArmor is on by default in Armbian kernels and images. Requires a full (non-`MINIMAL`) Debian image and appends a `-homeassistant` suffix to the output.
 
 enable_extension "docker-ce"
 
@@ -20,18 +20,13 @@ function extension_prepare_config__home_assistant() {
 
         EXTRA_IMAGE_SUFFIXES+=("-homeassistant") # global array
 
+	# The first login waits for Home Assistant, whose containers do not fit into the
+	# small image. With the copy to another drive, the resize comes after that wait.
+	declare -g INSTALL_CLONE_SUPPORTED="no"
+
 }
 
 function pre_customize_image__500_add_ha_to_image() {
-
-	# AppArmor must be on the kernel cmdline for Home Assistant Supervised. On
-	# u-boot boards it goes in via extraargs (armbianEnv.txt / extlinux.conf);
-	# Raspberry Pi (bcm2711) is handled separately through cmdline.txt in the
-	# pre_umount hook, so it is excluded here. The Rockchip RK3588 vendor kernel
-	# in particular needs these to work right.
-	if [[ ${BOARDFAMILY} != "bcm2711" ]]; then
-		declare -g HA_UBOOT_EXTRAARGS="apparmor=1 security=apparmor"
-	fi
 
         # We need extra space in the rootfs for the Java build machine
         display_alert "Adding extra space" "current extra: ${EXTRA_ROOTFS_MIB_SIZE}" "info"
@@ -79,7 +74,7 @@ function pre_customize_image__500_add_ha_to_image() {
 	declare -g HA_SUPERVISED_CACHE_FILE="${HA_OS_AGENT_CACHE_DIR}/${HA_SUPERVISED_FILENAME}"
 
 	display_alert "Adding HA dependency packages" "${EXTENSION}" "info"
-	chroot_sdcard_apt_get_install systemd-journal-remote apparmor cifs-utils nfs-common network-manager bluetooth systemd-timesyncd
+	chroot_sdcard_apt_get_install systemd-journal-remote cifs-utils nfs-common network-manager bluetooth systemd-timesyncd
 
 	display_alert "Fetching Home Assistant debs" "${EXTENSION}" "info"
 	mkdir -p "${HA_OS_AGENT_CACHE_DIR}"
@@ -161,7 +156,8 @@ function pre_customize_image__500_add_ha_to_image() {
 
 	cat <<- PROVISIONING > "${SDCARD}/root/provisioning.sh"
 	#!/bin/bash
-	trap 'rm -- "\$0"' EXIT
+	# armbian-firstlogin sources this file: no exit trap here, and \$0 is not this file.
+	rm -f /root/provisioning.sh
 	sleep 5
 	for s in {1..50};do
 		for i in {0..100..10}; do
@@ -169,37 +165,14 @@ function pre_customize_image__500_add_ha_to_image() {
 			echo "\$i"
 			sleep 2
 		done
-		if [[ -n "\$(ss | grep 8123)" ]]; then
+		# Until Home Assistant is there, a "landingpage" holds its place.
+		if ha core info 2> /dev/null | grep "^version:" | grep -qv landingpage; then
 				break;
 		fi
 	done | dialog --gauge "Preparing Home Assistant Supervised\n\nPlease wait! (can take 15 minutes) " 10 50 0
-	if [[ \$? -eq 0 ]]; then
-		if dialog --title " Reboot required " --yes-button "Reboot" --no-button "Cancel" --yesno \
-		"A reboot is required to enable AppArmor. Shall we reboot now?" 7 68; then
-		reboot
-		fi
-	else
+	if [[ \$? -ne 0 ]]; then
 		echo "Something went wrong. Check logs!"
 	fi
 	PROVISIONING
 
-}
-
-function pre_umount_final_image__xset_apparmor_in_armbianEnvTxt() {
-	if [[ -f "${MOUNT}/boot/firmware/cmdline.txt" ]]; then
-		# Rpi workaround
-		sed -i '/./ s/$/ apparmor=1 security=apparmor/' "${MOUNT}/boot/firmware/cmdline.txt"
-		display_alert "cmdline.txt contents" "${MOUNT}/boot/firmware/cmdline.txt" "info"
-		run_host_command_logged cat "${MOUNT}/boot/firmware/cmdline.txt"
-	elif [[ -f "${MOUNT}/boot/armbianEnv.txt" ]]; then
-		echo "extraargs=${HA_UBOOT_EXTRAARGS}" >> "${MOUNT}/boot/armbianEnv.txt"
-		display_alert "armbianEnv.txt contents" "${MOUNT}/boot/armbianEnv.txt" "info"
-		run_host_command_logged cat "${MOUNT}/boot/armbianEnv.txt"
-	elif [[ -f "${MOUNT}/boot/extlinux/extlinux.conf" ]]; then
-		sed -i "/^[[:space:]]*append / s|\$| ${HA_UBOOT_EXTRAARGS}|" "${MOUNT}/boot/extlinux/extlinux.conf"
-		display_alert "armbianEnv.txt contents" "${MOUNT}/boot/extlinux/extlinux.conf" "info"
-		run_host_command_logged cat "${MOUNT}/boot/extlinux/extlinux.conf"
-	else
-		exit_with_error "cmdline.txt, armbianEnv.txt or extlinux.conf not found at ${MOUNT}/boot/"
-	fi
 }

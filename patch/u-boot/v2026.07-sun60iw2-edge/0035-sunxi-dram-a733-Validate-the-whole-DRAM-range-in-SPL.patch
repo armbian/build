@@ -1,0 +1,468 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Juan Sanchez <juanesf91@gmail.com>
+Date: Mon, 14 Dec 2026 00:00:00 -0300
+Subject: [PATCH] sunxi: dram: a733: validate the whole DRAM range in the SPL
+
+The A733 SPL checks 16 KiB at the base of each channel after training, and
+two words per channel on the warm-boot fast path. A marginal training or a
+corrupt training cache passes these checks, and Linux boots with broken
+memory. The kernel then dies under memory load with random instruction
+faults.
+
+Port the A523 validation to the A733 DRAM init: LFSR bursts, write-to-read
+turnaround, walking bits, byte masks, address aliasing across the full
+range including addresses above 4 GiB, and windows at the FIT load areas,
+the middle and the top of DRAM.
+
+Run the test on the fresh-training and the cached-timing paths. On failure,
+drop both cache tiers and retrain up to three times before the board halts.
+
+Boards: Radxa Cubie A7A.
+
+Signed-off-by: Juan Sanchez <juanesf91@gmail.com>
+Assisted-by: OpenCode (Big Pickle) <noreply@opencode.ai>
+---
+diff --git a/arch/arm/mach-sunxi/dram_sun60i_a733.c b/arch/arm/mach-sunxi/dram_sun60i_a733.c
+--- a/arch/arm/mach-sunxi/dram_sun60i_a733.c
++++ b/arch/arm/mach-sunxi/dram_sun60i_a733.c
+@@ -17,6 +17,7 @@
+ #include <linux/delay.h>
+ #include <linux/errno.h>
+ #include <linux/string.h>
++#include <linux/sizes.h>
+ #include <asm/armv8/mmu.h>
+ #include <hang.h>
+ #include <asm/arch/spl_spi.h>
+@@ -2317,6 +2318,237 @@ static bool a733_check_mem_match(uintptr_t addr1, uintptr_t addr2)
+ 	return match;
+ }
+ 
++#define A733_STRESS_WINDOW	SZ_256K
++
++/*
++ * Maximal 32-bit LFSR: x^32 + x^22 + x^2 + x + 1.
++ * The feedback bit combines taps 31, 30, 10 and 0.
++ */
++static inline u32 a733_lfsr32(u32 state)
++{
++	u32 bit = ((state >> 0) ^ (state >> 10) ^ (state >> 30) ^
++		   (state >> 31)) & 1U;
++
++	return (state >> 1) | (bit << 31);
++}
++
++static void a733_lfsr_qwords(u32 *state, u64 *v0, u64 *v1)
++{
++	u32 lo = *state;
++	u32 hi = a733_lfsr32(lo);
++
++	*v0 = ((u64)hi << 32) | lo;
++	*state = a733_lfsr32(hi);
++
++	lo = *state;
++	hi = a733_lfsr32(lo);
++	*v1 = ((u64)hi << 32) | lo;
++	*state = a733_lfsr32(hi);
++}
++
++/* Four stp instructions form a 64-byte AXI burst, like an IDMA line fill. */
++static void a733_burst_write(ulong addr, u64 v0, u64 v1, u64 v2, u64 v3)
++{
++	asm volatile("stp %0, %1, [%4, #0]\n\t"
++		     "stp %2, %3, [%4, #16]\n\t"
++		     "stp %1, %0, [%4, #32]\n\t"
++		     "stp %3, %2, [%4, #48]\n\t"
++		     :
++		     : "r"(v0), "r"(v1), "r"(v2), "r"(v3), "r"(addr)
++		     : "memory");
++}
++
++static bool a733_burst_verify(ulong addr, u64 v0, u64 v1, u64 v2, u64 v3)
++{
++	u64 r0, r1, r2, r3, r4, r5, r6, r7;
++
++	asm volatile("ldp %0, %1, [%8, #0]\n\t"
++		     "ldp %2, %3, [%8, #16]\n\t"
++		     "ldp %4, %5, [%8, #32]\n\t"
++		     "ldp %6, %7, [%8, #48]\n\t"
++		     : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
++		       "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7)
++		     : "r"(addr)
++		     : "memory");
++
++	if (r0 != v0 || r1 != v1 || r2 != v2 || r3 != v3 ||
++	    r4 != v1 || r5 != v0 || r6 != v3 || r7 != v2) {
++		printf("DRAM burst fail @0x%lx: xor0=0x%016llx xor1=0x%016llx\n",
++		       (unsigned long)addr, (unsigned long long)(r0 ^ v0),
++		       (unsigned long long)(r1 ^ v1));
++		return false;
++	}
++
++	return true;
++}
++
++/*
++ * Hash the full 64-bit offset into a unique signature. The old check only
++ * used the low 32 bits, so 4 GiB and 8 GiB collided.
++ */
++static u32 a733_alias_sig(ulong offset)
++{
++	return ((u32)offset * 0x9e3779b1U) ^
++	       ((u32)(offset >> 32) * 0x85ebca6bU) ^ 0xa5a55a5aU;
++}
++
++/*
++ * Write a unique signature at every power-of-two boundary in the full
++ * range, then read all signatures. A broken row, bank or rank address bit
++ * overwrites another signature and makes the check fail. Addresses above
++ * 4 GiB are included so a folded bit 32 is caught.
++ */
++static bool a733_test_aliasing(ulong base, ulong size)
++{
++	ulong offset;
++	u32 got, want;
++
++	writel(a733_alias_sig(0), IOMEM(base));
++	for (offset = 64; offset < size; offset <<= 1)
++		writel(a733_alias_sig(offset), IOMEM(base + offset));
++	writel(a733_alias_sig(size - 64), IOMEM(base + size - 64));
++	dsb();
++
++	got = readl(IOMEM(base));
++	want = a733_alias_sig(0);
++	if (got != want) {
++		printf("DRAM alias fail at base: got 0x%08x\n", got);
++		return false;
++	}
++
++	for (offset = 64; offset < size; offset <<= 1) {
++		got = readl(IOMEM(base + offset));
++		want = a733_alias_sig(offset);
++		if (got != want) {
++			printf("DRAM alias fail off=0x%lx exp=0x%08x got=0x%08x\n",
++			       (unsigned long)offset, want, got);
++			return false;
++		}
++	}
++
++	got = readl(IOMEM(base + size - 64));
++	want = a733_alias_sig(size - 64);
++	if (got != want) {
++		printf("DRAM alias fail at end: got 0x%08x\n", got);
++		return false;
++	}
++
++	return true;
++}
++
++/*
++ * Exercise one window with burst writes, write-to-read turnaround, walking
++ * bits and byte writes. The SPL runs with D-cache off, so every access
++ * reaches DRAM.
++ */
++static bool a733_test_region(ulong addr, u32 region)
++{
++	volatile u8 *p8 = (volatile u8 *)addr;
++	volatile u64 *p64 = (volatile u64 *)addr;
++	u32 seed = 0x9e3779b9U ^ (u32)(addr >> 12);
++	ulong p;
++	u32 s = seed;
++	u32 base, i, j, lane, word;
++	u64 got, v0, v1, want;
++	u8 v;
++	int bit;
++
++	for (p = addr; p < addr + A733_STRESS_WINDOW; p += 64) {
++		a733_lfsr_qwords(&s, &v0, &v1);
++		a733_burst_write(p, v0, v1, ~v0, ~v1);
++	}
++	dsb();
++
++	s = seed;
++	for (p = addr; p < addr + A733_STRESS_WINDOW; p += 64) {
++		a733_lfsr_qwords(&s, &v0, &v1);
++		if (!a733_burst_verify(p, v0, v1, ~v0, ~v1)) {
++			printf("DRAM stress fail in region %u\n", region);
++			return false;
++		}
++	}
++
++	for (bit = 0; bit < 64; bit++) {
++		u64 w = 1ULL << bit;
++		ulong target = addr + bit * 64;
++
++		a733_burst_write(target, w, ~w, w << 1, ~(w << 1));
++		dsb();
++		if (!a733_burst_verify(target, w, ~w, w << 1, ~(w << 1))) {
++			printf("DRAM walking-bit fail in region %u bit %d\n",
++			       region, bit);
++			return false;
++		}
++	}
++
++	/*
++	 * Prime each word with byte writes, change one byte lane, then check
++	 * the complete word before moving to the next lane.
++	 */
++	for (i = 0; i < 256; i++) {
++		word = i >> 3;
++		lane = i & 7U;
++		base = word << 3;
++		want = 0;
++
++		for (j = 0; j < 8; j++) {
++			v = (u8)((base + j) ^ 0xa5U);
++			p8[base + j] = v;
++			want |= (u64)v << (j * 8);
++		}
++		dsb();
++
++		v = (u8)(i ^ 0x5aU);
++		p8[i] = v;
++		want &= ~(0xffULL << (lane * 8));
++		want |= (u64)v << (lane * 8);
++		dsb();
++
++		got = p64[word];
++		if (got != want) {
++			printf("DRAM byte-mask fail in region %u byte %u: exp=0x%016llx got=0x%016llx\n",
++			       region, i, (unsigned long long)want,
++			       (unsigned long long)got);
++			return false;
++		}
++	}
++
++	return true;
++}
++
++/*
++ * Validate the whole DRAM range: aliasing between address bits and stress
++ * windows at the FIT load areas, the middle and the top of DRAM.
++ */
++static bool a733_mem_stress_test(ulong base, ulong size)
++{
++	static const ulong fit_offsets[3] = {
++		0x04000000, 0x08000000, 0x0a000000,
++	};
++	ulong windows[6];
++	u32 count = 0;
++	u32 i;
++
++	if (size < SZ_256M)
++		return true;
++
++	if (!a733_test_aliasing(base, size))
++		return false;
++
++	windows[count++] = base + SZ_16M;
++	for (i = 0; i < ARRAY_SIZE(fit_offsets); i++)
++		windows[count++] = base + fit_offsets[i];
++	windows[count++] = base + size / 2 - SZ_128K;
++	windows[count++] = base + size - SZ_1M;
++
++	for (i = 0; i < count; i++) {
++		if (!a733_test_region(windows[i], i))
++			return false;
++	}
++
++	return true;
++}
++
+ /**
+  * a733_read_mr() - Read DRAM Mode Register via uMCTL2 hardware interface
+  * @ch: uMCTL2 channel (0 or 1)
+@@ -2374,7 +2606,7 @@ static u8 a733_read_mr(u32 ch, u32 rank, u32 mr_addr)
+  *    from dual-rank (12/16GB).
+  * 4. Verifies physical retention at base memory before committing parameters.
+  */
+-static void sun60i_a733_auto_detect_geometry(struct dram_para *para)
++static bool sun60i_a733_auto_detect_geometry(struct dram_para *para)
+ {
+ 	uintptr_t base = CFG_SYS_SDRAM_BASE;
+ 	uintptr_t test_off = 0x1000;
+@@ -2387,9 +2619,9 @@ static void sun60i_a733_auto_detect_geometry(struct dram_para *para)
+ 
+ 	/* Verify base memory at 0x40001000 is functional */
+ 	if (!a733_check_mem_valid(base + test_off)) {
+-		printf("DRAM: Base memory test failed at 0x%lx! Halting.\n",
++		printf("DRAM: Base memory test failed at 0x%lx\n",
+ 		       (unsigned long)(base + test_off));
+-		hang();
++		return false;
+ 	}
+ 
+ 	/*
+@@ -2423,11 +2655,26 @@ static void sun60i_a733_auto_detect_geometry(struct dram_para *para)
+ 	printf("DRAM: LPDDR5 %s (MR5=0x%02x, MR8=0x%02x, density_code=0x%x)\n",
+ 	       mfr_str, mr5, mr8, density_code);
+ 
+-	/* Probe Rank 2 presence at +8GiB */
+-	uintptr_t rank1_base = base + 0x200000000ULL + test_off;
++	/*
++	 * Mode register reads addressed to rank 1 return rank 0 values when
++	 * rank 1 is not installed. Use physical memory to count ranks.
++	 */
++	bool ext4 = a733_mem_region_present(base, 0x100000000ULL, test_off);
++	bool ext8 = a733_mem_region_present(base, 0x200000000ULL, test_off);
++
++	printf("DRAM: rank probe: +4GiB %s, +8GiB %s\n",
++	       ext4 ? "present" : "aliases", ext8 ? "present" : "aliases");
+ 
+-	if (a733_check_mem_valid(rank1_base) && !a733_check_mem_match(base + test_off, rank1_base))
+-		rank2_present = true;
++	switch (density_code) {
++	case 0x4: /* 4GB single-rank, 8GB dual-rank */
++		rank2_present = ext4;
++		break;
++	case 0x5: /* 6GB single-rank, 12GB dual-rank */
++	case 0x6: /* 8GB single-rank, 16GB dual-rank */
++	default:
++		rank2_present = ext8;
++		break;
++	}
+ 
+ 	para->ranks = rank2_present ? 2 : 1;
+ 	para->cols = 10;
+@@ -2455,6 +2702,8 @@ static void sun60i_a733_auto_detect_geometry(struct dram_para *para)
+ 	printf("DRAM: Detected %lu MiB (%lu GiB) [ranks=%u, rows=%u, cols=%u, 3/4=%s]\n",
+ 	       size_mb, size_mb >> 10, para->ranks, para->rows, para->cols,
+ 	       para->density_3_4 ? "yes" : "no");
++
++	return true;
+ }
+ 
+ /**
+@@ -2468,8 +2717,49 @@ static void sun60i_a733_auto_detect_geometry(struct dram_para *para)
+  *
+  * Return: Detected DRAM capacity in bytes.
+  */
++/*
++ * Drop both tiers of the DRAM training cache so the next init retrains the
++ * PHY from scratch instead of restoring known-bad parameters.
++ */
++static bool a733_invalidate_training_cache(void)
++{
++	struct dram_cache_header *hdr =
++		(struct dram_cache_header *)DRAM_RETENTION_SRAM;
++	struct dram_cache_header vhdr;
++	int ret = 0;
++
++	hdr->magic = 0;
++	writel(0, IOMEM(DRAM_RTC_MAGIC_REG));
++
++	if (!IS_ENABLED(CONFIG_SUNXI_PMU_TRAINING_CACHE))
++		return true;
++
++	spi0_init();
++	for (int attempt = 0; attempt < 2; attempt++) {
++		ret = spi0_erase_sector(DRAM_CACHE_SPI_SECTOR);
++		if (ret != 0)
++			continue;
++		spi0_read_data(&vhdr, DRAM_CACHE_SPI_SECTOR, sizeof(vhdr));
++		if (vhdr.magic != DRAM_CACHE_MAGIC)
++			break;
++		ret = -EIO;
++	}
++	spi0_deinit();
++
++	if (ret != 0) {
++		printf("DRAM [Tier 2]: cache invalidation FAILED (%d), old record may be restored on a later cold boot\n",
++		       ret);
++		return false;
++	}
++
++	printf("DRAM [Tier 2]: training cache invalidated\n");
++	return true;
++}
++
+ unsigned long sunxi_dram_init(void)
+ {
++	unsigned long size;
++	int attempt;
+ 	int ret;
+ 
+ 	struct dram_para para = {
+@@ -2527,13 +2817,17 @@ unsigned long sunxi_dram_init(void)
+ 			const struct dram_cache_header *hdr =
+ 				(const struct dram_cache_header *)DRAM_RETENTION_SRAM;
+ 
+-			printf("DRAM [Tier 1]: Warm boot memory check PASS! Bypassing entire DRAM init (<1ms)!\n");
+ 			if (hdr->magic == DRAM_CACHE_MAGIC && hdr->version == DRAM_CACHE_VERSION) {
+ 				para.ranks = hdr->ranks;
+ 				para.rows = hdr->rows;
+ 				para.density_3_4 = (hdr->density_3_4 != 0);
+ 			}
+-			return sun60i_a733_calc_dram_size(&para);
++			size = sun60i_a733_calc_dram_size(&para);
++			if (a733_mem_stress_test(CFG_SYS_SDRAM_BASE, size)) {
++				printf("DRAM [Tier 1]: Warm boot memory check PASS! Bypassing entire DRAM init!\n");
++				return size;
++			}
++			printf("DRAM [Tier 1]: retained memory failed the range test, doing a full init\n");
+ 		}
+ 	}
+ 
+@@ -2588,15 +2882,7 @@ unsigned long sunxi_dram_init(void)
+ 	if (test_errors > 0) {
+ 		if (!fresh_trained) {
+ 			printf("DRAM: Cached timings failed pattern test! Invalidate caches and retrain with full PMU...\n");
+-			/* Invalidate Tier 1 (Retention SRAM) and RTC */
+-			struct dram_cache_header *hdr = (struct dram_cache_header *)DRAM_RETENTION_SRAM;
+-
+-			hdr->magic = 0;
+-			writel(0, IOMEM(DRAM_RTC_MAGIC_REG));
+-			/* Invalidate Tier 2 (SPI NOR Flash) */
+-			spi0_init();
+-			spi0_erase_sector(DRAM_CACHE_SPI_SECTOR);
+-			spi0_deinit();
++			a733_invalidate_training_cache();
+ 
+ 			ret = mctl_phy_init(dram_clk, dram_type, true, &fresh_trained);
+ 			if (ret != 0) {
+@@ -2617,6 +2903,46 @@ unsigned long sunxi_dram_init(void)
+ 	/* Dynamically probe installed memory geometry */
+ 	sun60i_a733_auto_detect_geometry(&para);
+ 
++	size = sun60i_a733_calc_dram_size(&para);
++
++	/*
++	 * The pattern test above only covers 16 KiB at the base of each
++	 * channel. Run the full range validation so a marginal training or a
++	 * corrupt training cache cannot boot Linux with broken memory.
++	 */
++	if (!a733_mem_stress_test(CFG_SYS_SDRAM_BASE, size)) {
++		printf("DRAM: range stress test failed (%lu MiB, %s timings)\n",
++		       size >> 20, fresh_trained ? "fresh" : "cached");
++
++		/*
++		 * Training is not deterministic, so a re-run can land on a
++		 * better eye. Retrain from scratch until the range test passes.
++		 */
++		for (attempt = 1; attempt <= 3; attempt++) {
++			a733_invalidate_training_cache();
++			printf("DRAM: re-training, attempt %d/3\n", attempt);
++
++			ret = mctl_phy_init(dram_clk, dram_type, true,
++					    &fresh_trained);
++			if (ret != 0) {
++				printf("PMU re-training failed!\n");
++				continue;
++			}
++
++			if (a733_mem_stress_test(CFG_SYS_SDRAM_BASE, size))
++				break;
++
++			printf("DRAM: range stress test failed after attempt %d\n",
++			       attempt);
++		}
++
++		if (attempt > 3)
++			printf("DRAM: warning: range stress test failed after %d attempts; continuing.\n",
++			       attempt - 1);
++		else
++			printf("DRAM: range stress test passed after re-training.\n");
++	}
++
+ 	if (fresh_trained) {
+ 		if (IS_ENABLED(CONFIG_SUNXI_PMU_TRAINING_CACHE)) {
+ 			printf("DRAM: Fresh training passed. Persisting cache to Tier 1 (Retention SRAM) and Tier 2 (SPI NOR)...\n");

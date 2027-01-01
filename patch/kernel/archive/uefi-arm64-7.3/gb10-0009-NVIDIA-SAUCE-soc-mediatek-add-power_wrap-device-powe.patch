@@ -1,0 +1,1298 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "mayuresh.wani" <mayuresh.wani@mediatek.com>
+Date: Thu, 3 Sep 2026 22:49:30 -0700
+Subject: [PATCH 09/34] NVIDIA: SAUCE: soc: mediatek: add power_wrap device
+ power control driver
+
+BugLink: https://bugs.launchpad.net/bugs/2167298
+
+Add the power_wrap driver: ACPI-driven device power control through
+the SSPM control interface. Kernel clients and the ACPI power flows
+use it to request device power, clock and mode changes from the SSPM
+firmware, which reference counts the requests across operating system
+components.
+
+The public client header is introduced directly at
+include/linux/soc/mediatek/mtk-pwrap.h so in-tree consumers outside
+drivers/soc can include it without relative paths.
+
+Signed-off-by: mayuresh.wani <mayuresh.wani@mediatek.com>
+Co-developed-by: David Cemin <dcemin@nvidia.com>
+Signed-off-by: David Cemin <dcemin@nvidia.com>
+Acked-by: Carol L Soto <csoto@nvidia.com>
+Acked-by: Jamie Nguyen <jamien@nvidia.com>
+Signed-off-by: Brad Figg <bfigg@nvidia.com>
+(cherry picked from commit a6230b2fa8e564c7388d12083e58df1d7b5a3877 resolute:linux-nvidia-bos)
+Signed-off-by: Jacob Martin <jacob.martin@canonical.com>
+(cherry picked from commit 86e03d386b2b7c2032963ca18560fb0047e81a7c)
+---
+ drivers/soc/mediatek/Kconfig                  |   9 +
+ drivers/soc/mediatek/Makefile                 |   1 +
+ drivers/soc/mediatek/power_wrap/Makefile      |   9 +
+ drivers/soc/mediatek/power_wrap/acpiutil.c    | 429 +++++++++++++++++
+ .../soc/mediatek/power_wrap/inc/power_wrap.h  | 151 ++++++
+ .../soc/mediatek/power_wrap/inc/pwrap_scmi.h  |  81 ++++
+ drivers/soc/mediatek/power_wrap/power_wrap.c  | 446 ++++++++++++++++++
+ include/linux/soc/mediatek/mtk-pwrap.h        |  73 +++
+ 8 files changed, 1199 insertions(+)
+ create mode 100644 drivers/soc/mediatek/power_wrap/Makefile
+ create mode 100644 drivers/soc/mediatek/power_wrap/acpiutil.c
+ create mode 100644 drivers/soc/mediatek/power_wrap/inc/power_wrap.h
+ create mode 100644 drivers/soc/mediatek/power_wrap/inc/pwrap_scmi.h
+ create mode 100644 drivers/soc/mediatek/power_wrap/power_wrap.c
+ create mode 100644 include/linux/soc/mediatek/mtk-pwrap.h
+
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index e545399defde..b20141abb96e 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -96,6 +96,15 @@ config MTK_SSPM_CI
+ 	  Say yes here to enable the MediaTek SSPM control interface used
+ 	  by platform firmware communication helpers.
+ 
++	  If unsure, say N.
++config MTK_POWER_WRAP
++	bool "MediaTek Power Wrap ACPI device-control support"
++	depends on ACPI && ARM64
++	depends on MTK_SSPM_CI
++	help
++	  Say yes here to enable MediaTek Power Wrap support for ACPI based
++	  device power-control flows.
++
+ 	  If unsure, say N.
+ 
+ endmenu
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index cbeb8291f5da..91d8b58d9faf 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -10,3 +10,4 @@ obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
+ obj-$(CONFIG_MTK_SSPM_CI)	+= sspm_ci/
++obj-$(CONFIG_MTK_POWER_WRAP)	+= power_wrap/
+diff --git a/drivers/soc/mediatek/power_wrap/Makefile b/drivers/soc/mediatek/power_wrap/Makefile
+new file mode 100644
+index 000000000000..3a551b55b31c
+--- /dev/null
++++ b/drivers/soc/mediatek/power_wrap/Makefile
+@@ -0,0 +1,9 @@
++# SPDX-License-Identifier: GPL-2.0
++
++# Composite name power_wrap_drv avoids colliding with the source file power_wrap.o
++obj-y += power_wrap_drv.o
++power_wrap_drv-y += power_wrap.o
++power_wrap_drv-y += acpiutil.o
++
++ccflags-y += -Wall
++ccflags-y += -I$(src)/inc
+diff --git a/drivers/soc/mediatek/power_wrap/acpiutil.c b/drivers/soc/mediatek/power_wrap/acpiutil.c
+new file mode 100644
+index 000000000000..bcfdd8967da0
+--- /dev/null
++++ b/drivers/soc/mediatek/power_wrap/acpiutil.c
+@@ -0,0 +1,429 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (c) 2026 MediaTek Inc.
++ *
++ * acpiutil.c - ACPI utility functions for power_wrap driver
++ *
++ * This module builds the device-control (DPM) table from the PEPD
++ * device's ACPI _DSM method (UUID 64B66B51), including the per-device
++ * SCMI dev_id fetched via GDSC().
++ */
++
++#include <linux/acpi.h>
++#include <linux/device.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++#include "power_wrap.h"
++
++/* ACPI NameSeg is always exactly 4 characters, trailing-padded with '_' */
++#define PWRAP_ACPI_NAMESEG_LEN  4
++
++/* ============================================================
++ * DPM UUID (64B66B51) - Device-control config from ACPI
++ * ============================================================
++ *
++ * Builds the device-control table at probe by parsing the DPMT package
++ * returned by UUID 64B66B51 function 1 (Case 1 in Cpu.asl).
++ *
++ * Note: the DPMT package does NOT carry the per-device SCMI dev_id; that
++ * lives in a separate ASL method, GDSC(path), which writes the global
++ * SRTP package. So for CTRL_BY_SCMI devices we make a second ACPI call to
++ * GDSC() to obtain dev_id.
++ */
++
++/* GDSC return package (SRTP) layout - see Cpu.asl Name(SRTP, ...) */
++enum pwrap_gdsc_srtp_idx {
++	GDSC_SRTP_FEAT_ID = 0,	/* SCMI feature id (0x0D; 0xFFFFFFFF = unsupported) */
++	GDSC_SRTP_DEV_ID,	/* SCMI device id (the per-device value we need) */
++	GDSC_SRTP_PREPARE,	/* Package(4): prepare action payloads */
++	GDSC_SRTP_DSTATE,	/* Package(4): d-state action payloads */
++	GDSC_SRTP_FSTATE,	/* Package(4): f-state action payloads */
++	GDSC_SRTP_REQ,		/* Package(4): request action payloads */
++	GDSC_SRTP_ABANDON,	/* Package(4): abandon action payloads */
++	GDSC_SRTP_COUNT,
++};
++
++#define GDSC_FEAT_ID_UNSUPPORTED	0xFFFFFFFFU
++
++/*
++ * pwrap_acpi_normalize_path() - Pad ACPI NameSegs to 4 chars with '_'
++ *
++ * ACPI NameSegs are fixed at 4 bytes; names shorter than 4 chars are
++ * trailing-padded with '_' (ACPI spec 19.2.2 / 5.3). The kernel's
++ * acpi_get_name(ACPI_FULL_PATHNAME) - used to key device lookups - emits
++ * the padded form ("\_SB_.PCI0.RP0_"), but the _DSM string literals are
++ * written unpadded ("\_SB.PCI0.RP0"). Normalizing makes the two agree.
++ *
++ * Leading root '\' and parent '^' prefix chars are copied verbatim; each
++ * '.'-separated NameSeg is then padded to 4 chars.
++ */
++int pwrap_acpi_normalize_path(const char *in, char *out, size_t out_sz)
++{
++	size_t o = 0;
++	const char *p = in;
++
++	if (!in || !out || out_sz == 0)
++		return -EINVAL;
++
++	/* Copy leading root/parent prefix ('\' and any '^') verbatim. */
++	while (*p == '\\' || *p == '^') {
++		if (o + 1 >= out_sz)
++			return -ENOSPC;
++		out[o++] = *p++;
++	}
++
++	/* Process each '.'-separated NameSeg, padding short ones to 4. */
++	while (*p) {
++		size_t seg_len = strcspn(p, ".");
++		size_t pad = (seg_len < PWRAP_ACPI_NAMESEG_LEN) ?
++			     (PWRAP_ACPI_NAMESEG_LEN - seg_len) : 0;
++
++		if (o + seg_len + pad + 1 >= out_sz)
++			return -ENOSPC;
++
++		memcpy(&out[o], p, seg_len);
++		o += seg_len;
++		while (pad--)
++			out[o++] = '_';
++
++		p += seg_len;
++		if (*p == '.') {
++			out[o++] = '.';
++			p++;
++		}
++	}
++
++	out[o] = '\0';
++	return 0;
++}
++
++/*
++ * pwrap_acpi_fetch_scmi_dev_id() - Get per-device SCMI dev_id via GDSC()
++ * @dev:        PEPD ACPI device
++ * @raw_path:   UNPADDED device path as it appears in the _DSM literal
++ *              (GDSC's ASL ElseIf compares against unpadded names)
++ * @dev_id_out: receives the SCMI device id on success
++ *
++ * Evaluates \_SB.PEPD.GDSC(raw_path), which returns the SRTP package
++ * {feat_id, dev_id, <5 action payload packages>}. We only consume dev_id;
++ * feat_id and the action IDs are invariant and supplied by SCMI_CONFIG_INIT().
++ *
++ * Return: 0 on success, -ENODEV if the firmware reports the path as
++ * unsupported (feat_id == 0xFFFFFFFF), negative errno otherwise.
++ */
++static int pwrap_acpi_fetch_scmi_dev_id(struct device *dev,
++					const char *raw_path, u32 *dev_id_out)
++{
++	acpi_handle handle = ACPI_HANDLE(dev);
++	struct acpi_object_list args;
++	union acpi_object arg, *pkg, *feat, *devid;
++	struct acpi_buffer out = { ACPI_ALLOCATE_BUFFER, NULL };
++	acpi_status status;
++	int ret = 0;
++
++	arg.type = ACPI_TYPE_STRING;
++	arg.string.pointer = (char *)raw_path;
++	arg.string.length = strlen(raw_path);
++	args.count = 1;
++	args.pointer = &arg;
++
++	status = acpi_evaluate_object(handle, "GDSC", &args, &out);
++	if (ACPI_FAILURE(status)) {
++		dev_warn(dev, "GDSC(%s) evaluation failed: %s\n",
++			 raw_path, acpi_format_exception(status));
++		return -EIO;
++	}
++
++	pkg = out.pointer;
++	if (!pkg || pkg->type != ACPI_TYPE_PACKAGE ||
++		pkg->package.count < GDSC_SRTP_COUNT) {
++		dev_warn(dev, "GDSC(%s): unexpected return (type/count)\n",
++			 raw_path);
++		ret = -EINVAL;
++		goto out_free;
++	}
++
++	feat = &pkg->package.elements[GDSC_SRTP_FEAT_ID];
++	devid = &pkg->package.elements[GDSC_SRTP_DEV_ID];
++	if (feat->type != ACPI_TYPE_INTEGER ||
++		devid->type != ACPI_TYPE_INTEGER) {
++		dev_warn(dev, "GDSC(%s): feat_id/dev_id not integers\n",
++			 raw_path);
++		ret = -EINVAL;
++		goto out_free;
++	}
++
++	if ((u32)feat->integer.value == GDSC_FEAT_ID_UNSUPPORTED) {
++		dev_warn(dev, "GDSC(%s): firmware reports path unsupported\n",
++			 raw_path);
++		ret = -ENODEV;
++		goto out_free;
++	}
++
++	*dev_id_out = (u32)devid->integer.value;
++
++out_free:
++	ACPI_FREE(out.pointer);
++	return ret;
++}
++
++/*
++ * pwrap_parse_constraints() - Flatten the constraints sub-package
++ *
++ * ASL forms (Cpu.asl Case 1):
++ *   Package(0x3){enable, device_state, comp_count}
++ *   Package(0x4){enable, device_state, comp_count, Package(){comp_states...}}
++ *
++ * Maps onto pwrap_idle_constraints.values[] = {enable, device_state,
++ * comp_count, comp_states[0..comp_count-1]}.
++ */
++static void pwrap_parse_constraints(struct device *dev,
++					union acpi_object *pkg,
++					struct pwrap_idle_constraints *c)
++{
++	u32 i, n;
++
++	memset(c, 0, sizeof(*c));
++
++	if (!pkg || pkg->type != ACPI_TYPE_PACKAGE)
++		return;
++
++	n = pkg->package.count;
++	if (n > PWRAP_IDLE_CONSTRAINT_SCALARS &&
++		pkg->package.elements[PWRAP_IDLE_CONSTRAINT_SCALARS].type == ACPI_TYPE_PACKAGE) {
++		/* 4-element form: scalars + nested comp_states package */
++		union acpi_object *comp =
++			&pkg->package.elements[PWRAP_IDLE_CONSTRAINT_SCALARS];
++		u32 j;
++
++		for (i = 0; i < PWRAP_IDLE_CONSTRAINT_SCALARS; i++) {
++			union acpi_object *e = &pkg->package.elements[i];
++
++			if (e->type == ACPI_TYPE_INTEGER)
++				c->values[i] = e->integer.value;
++		}
++		for (j = 0; j < comp->package.count &&
++			 (PWRAP_IDLE_CONSTRAINT_SCALARS + j) <
++			 (PWRAP_MAX_COMP_NUM + PWRAP_IDLE_CONSTRAINT_SCALARS); j++) {
++			union acpi_object *e = &comp->package.elements[j];
++
++			if (e->type == ACPI_TYPE_INTEGER)
++				c->values[PWRAP_IDLE_CONSTRAINT_SCALARS + j] =
++					e->integer.value;
++		}
++	} else {
++		/* Flat form: copy each integer scalar in order */
++		for (i = 0; i < n &&
++			 i < (PWRAP_MAX_COMP_NUM + PWRAP_IDLE_CONSTRAINT_SCALARS); i++) {
++			union acpi_object *e = &pkg->package.elements[i];
++
++			if (e->type == ACPI_TYPE_INTEGER)
++				c->values[i] = e->integer.value;
++		}
++	}
++
++	/* Clamp comp_count to the number of entries actually written into
++	 * comp_states[]. Firmware may report a larger value than PWRAP_MAX_COMP_NUM
++	 * but the parse loops above cap writes at that limit. Without this clamp,
++	 * consumers iterating comp_states[] up to comp_count would read beyond the
++	 * array bounds into adjacent struct fields.
++	 */
++	if (c->comp_count > PWRAP_MAX_COMP_NUM)
++		c->comp_count = PWRAP_MAX_COMP_NUM;
++}
++
++/*
++ * pwrap_parse_dev_package() - Parse one DPMT device package into a config
++ *
++ * Package layout (DPM_DEV_* enum): {path, type, constraints, control_type}.
++ * On success @cfg->device_path / @cfg->device_type are kstrdup'd (freed by
++ * pwrap_acpi_dpm_config_free()).
++ */
++static int pwrap_parse_dev_package(struct device *dev,
++				   union acpi_object *pkg,
++				   struct pwrap_dev_config *cfg)
++{
++	union acpi_object *path_obj, *type_obj, *ctrl_obj;
++	char norm_path[PWRAP_DEV_PATH_MAX];
++	const char *raw_path;
++	u64 control_type;
++	int ret;
++
++	if (pkg->type != ACPI_TYPE_PACKAGE ||
++		pkg->package.count < DPM_DEV_PKG_COUNT) {
++		dev_warn(dev, "DPMT device package: bad type/count\n");
++		return -EINVAL;
++	}
++
++	path_obj = &pkg->package.elements[DPM_DEV_PATH];
++	type_obj = &pkg->package.elements[DPM_DEV_TYPE];
++	ctrl_obj = &pkg->package.elements[DPM_DEV_CONTROL_TYPE];
++
++	if (path_obj->type != ACPI_TYPE_STRING || !path_obj->string.pointer ||
++		ctrl_obj->type != ACPI_TYPE_INTEGER) {
++		dev_warn(dev, "DPMT device package: bad path/control_type\n");
++		return -EINVAL;
++	}
++	raw_path = path_obj->string.pointer;
++
++	/* Normalize the (unpadded) _DSM path into the padded lookup key. */
++	ret = pwrap_acpi_normalize_path(raw_path, norm_path, sizeof(norm_path));
++	if (ret) {
++		dev_warn(dev, "DPMT: cannot normalize path \"%s\": %d\n",
++			 raw_path, ret);
++		return ret;
++	}
++
++	cfg->device_path = kstrdup(norm_path, GFP_KERNEL);
++	if (!cfg->device_path)
++		return -ENOMEM;
++
++	if (type_obj->type == ACPI_TYPE_STRING && type_obj->string.pointer) {
++		cfg->device_type = kstrdup(type_obj->string.pointer, GFP_KERNEL);
++		if (!cfg->device_type) {
++			kfree(cfg->device_path);
++			cfg->device_path = NULL;
++			return -ENOMEM;
++		}
++	}
++
++	pwrap_parse_constraints(dev, &pkg->package.elements[DPM_DEV_CONSTRAINTS],
++				&cfg->constraints);
++
++	control_type = ctrl_obj->integer.value;
++	switch (control_type) {
++	case CTRL_NONE:
++		cfg->control_type = CTRL_NONE;
++		break;
++	case CTRL_BY_PWRAP:
++		cfg->control_type = CTRL_BY_PWRAP;
++		break;
++	case CTRL_BY_SCMI:
++		cfg->control_type = CTRL_BY_SCMI;
++		break;
++	default:
++		dev_warn(dev, "DPMT: \"%s\" unknown control_type %llu -> NONE\n",
++			 norm_path, control_type);
++		cfg->control_type = CTRL_NONE;
++		break;
++	}
++
++	/*
++	 * SCMI devices need the per-device dev_id, which is not in the DPMT.
++	 * Seed the invariant SCMI payload (feat_id + action IDs) the same way
++	 * the static table does, then fetch dev_id from GDSC() using the RAW
++	 * (unpadded) path the ASL compares against.
++	 */
++	if (cfg->control_type == CTRL_BY_SCMI) {
++		struct pwrap_scmi_config seed = SCMI_CONFIG_INIT(0);
++		u32 dev_id = 0;
++
++		cfg->scmi_config = seed;
++
++		ret = pwrap_acpi_fetch_scmi_dev_id(dev, raw_path, &dev_id);
++		if (ret) {
++			dev_warn(dev, "DPMT: \"%s\" SCMI but no dev_id (%d); "
++				 "demoting to CTRL_NONE\n", norm_path, ret);
++			cfg->control_type = CTRL_NONE;
++		} else {
++			cfg->scmi_config.dev_id = dev_id;
++			dev_info(dev, "DPMT: \"%s\" SCMI dev_id=0x%x\n",
++				 norm_path, dev_id);
++		}
++	}
++
++	return 0;
++}
++
++int pwrap_acpi_fetch_dpm_config(struct device *dev,
++				struct pwrap_dev_ctrl *ctrl)
++{
++	acpi_handle handle = ACPI_HANDLE(dev);
++	union acpi_object *obj, *rev_obj, *cnt_obj;
++	u64 count;
++	u32 i;
++	int ret = 0;
++
++	if (!dev || !ctrl)
++		return -EINVAL;
++
++	obj = acpi_evaluate_dsm(handle, &pwrap_dsm_dpm_uuid,
++				DSM_DPM_REV_0, DSM_DPM_GET_DEV_CTRL_INFO, NULL);
++	if (!obj) {
++		dev_err(dev, "Failed to evaluate DPM _DSM func %d\n",
++			DSM_DPM_GET_DEV_CTRL_INFO);
++		return -EINVAL;
++	}
++
++	if (obj->type != ACPI_TYPE_PACKAGE ||
++		obj->package.count <= DSM_DPM_DPMT_DCFG) {
++		dev_err(dev, "DPMT: expected package with devices, got type %d count %d\n",
++			obj->type, obj->type == ACPI_TYPE_PACKAGE ?
++			obj->package.count : -1);
++		ret = -EINVAL;
++		goto out_free;
++	}
++
++	rev_obj = &obj->package.elements[DSM_DPM_DPMT_REV];
++	cnt_obj = &obj->package.elements[DSM_DPM_DPMT_COUNT];
++	if (rev_obj->type != ACPI_TYPE_INTEGER ||
++		cnt_obj->type != ACPI_TYPE_INTEGER) {
++		dev_err(dev, "DPMT: revision/count not integers\n");
++		ret = -EINVAL;
++		goto out_free;
++	}
++
++	count = cnt_obj->integer.value;
++	if (count != obj->package.count - DSM_DPM_DPMT_DCFG) {
++		dev_err(dev, "DPMT: count %llu != package devices %u\n",
++			count, obj->package.count - DSM_DPM_DPMT_DCFG);
++		ret = -EINVAL;
++		goto out_free;
++	}
++
++	ctrl->configs = kcalloc(count, sizeof(*ctrl->configs), GFP_KERNEL);
++	if (!ctrl->configs) {
++		ret = -ENOMEM;
++		goto out_free;
++	}
++	ctrl->revision = rev_obj->integer.value;
++	ctrl->count = count;
++
++	dev_info(dev, "DPM config from ACPI: revision=%llu, %llu devices\n",
++		 ctrl->revision, count);
++
++	for (i = 0; i < count; i++) {
++		union acpi_object *pkg =
++			&obj->package.elements[DSM_DPM_DPMT_DCFG + i];
++
++		ret = pwrap_parse_dev_package(dev, pkg, &ctrl->configs[i]);
++		if (ret) {
++			dev_err(dev, "DPMT: failed to parse device %u: %d\n",
++				i, ret);
++			pwrap_acpi_dpm_config_free(ctrl);
++			goto out_free;
++		}
++	}
++
++out_free:
++	ACPI_FREE(obj);
++	return ret;
++}
++
++void pwrap_acpi_dpm_config_free(struct pwrap_dev_ctrl *ctrl)
++{
++	u64 i;
++
++	if (!ctrl || !ctrl->configs)
++		return;
++
++	for (i = 0; i < ctrl->count; i++) {
++		kfree(ctrl->configs[i].device_path);
++		kfree(ctrl->configs[i].device_type);
++	}
++	kfree(ctrl->configs);
++	ctrl->configs = NULL;
++	ctrl->count = 0;
++	ctrl->revision = 0;
++}
+diff --git a/drivers/soc/mediatek/power_wrap/inc/power_wrap.h b/drivers/soc/mediatek/power_wrap/inc/power_wrap.h
+new file mode 100644
+index 000000000000..0553ce658c13
+--- /dev/null
++++ b/drivers/soc/mediatek/power_wrap/inc/power_wrap.h
+@@ -0,0 +1,151 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (c) 2026 MediaTek Inc.
++ */
++#ifndef __MTK_PWRAP_H__
++#define __MTK_PWRAP_H__
++
++#include <linux/acpi.h>
++#include <linux/platform_device.h>
++
++#include "pwrap_scmi.h"
++#include <linux/soc/mediatek/mtk-pwrap.h>
++
++#define PWRAP_MAX_COMP_NUM 20
++/* Number of scalar constraint fields before the comp_states array */
++#define PWRAP_IDLE_CONSTRAINT_SCALARS  3
++
++/*
++ * Max length of a normalized ACPI device path string.
++ * The longest path on MT8901 is "\_SB_.PCI2.RP0_.NVM_" (20 chars);
++ * 64 leaves ample headroom for deeper hierarchies.
++ */
++#define PWRAP_DEV_PATH_MAX 64
++
++extern const guid_t pwrap_dsm_dpm_uuid;
++
++enum pwrap_control_type {
++	CTRL_NONE     = 0,
++	CTRL_BY_PWRAP = 1,
++	CTRL_BY_SCMI  = 2,
++};
++
++enum pwrap_dsm_dpm_func_rev {
++	DSM_DPM_REV_0 = 0,
++};
++
++enum pwrap_dsm_dpm_func_idx {
++	DSM_DPM_GET_SUPPORT_FUNC = 0,
++	DSM_DPM_GET_DEV_CTRL_INFO,
++};
++
++enum pwrap_dsm_dpm_dpmt_idx {
++	DSM_DPM_DPMT_REV = 0,
++	DSM_DPM_DPMT_COUNT,
++	DSM_DPM_DPMT_DCFG,
++};
++
++/*
++ * Field layout of one device package inside the DPMT (DSM_DPM_DPMT_DCFG+).
++ * ASL (Cpu.asl, UUID 64B66B51, Case 1):
++ *   Package(){ "<path>", "<type>", Package(){constraints}, <control_type> }
++ */
++enum pwrap_dpm_dev_pkg_idx {
++	DPM_DEV_PATH = 0,
++	DPM_DEV_TYPE,
++	DPM_DEV_CONSTRAINTS,
++	DPM_DEV_CONTROL_TYPE,
++	DPM_DEV_PKG_COUNT,
++};
++
++struct pwrap_idle_constraints {
++	union {
++		struct {
++			u64 enable;
++			u64 device_state;
++			u64 comp_count;
++			u64 comp_states[PWRAP_MAX_COMP_NUM];
++		};
++		u64 values[PWRAP_MAX_COMP_NUM + 3];
++	};
++};
++
++/* Device configuration data structure */
++struct pwrap_dev_config {
++	char *device_path;
++	char *device_type;
++	struct pwrap_idle_constraints constraints;
++	enum pwrap_control_type control_type;
++	struct pwrap_scmi_config scmi_config;
++};
++
++/* Device control structure */
++struct pwrap_dev_ctrl {
++	u64 revision;
++	u64 count;
++	struct pwrap_dev_config *configs;
++};
++
++struct mtk_pwrap_device {
++	const char *name;
++	unsigned int dev_id;
++};
++
++/* Driver private data */
++struct pwrap_driver_data {
++	struct device *dev;
++	//struct pwrap_dev_ctrl dev_ctrl;
++	struct platform_device *pdev;
++	struct acpi_buffer acpi_path;
++};
++
++/* Getter for static pwrap_dev_ctrl */
++struct pwrap_dev_ctrl *pwrap_get_dev_ctrl(void);
++void *pwrap_query_dev_config(const char *dev_path);
++
++/* ============================================================
++ * DPM device-control config from ACPI (UUID 64B66B51)
++ * ============================================================
++ *
++ * Implemented in acpiutil.c. Declared here because they operate on
++ * struct pwrap_dev_ctrl / pwrap_scmi_config, which are defined above.
++ */
++
++/**
++ * pwrap_acpi_normalize_path() - Pad ACPI NameSegs to 4 chars with '_'
++ * @in:  source path as written in the _DSM literal (e.g. "\\_SB.DSP1")
++ * @out: destination buffer of size @out_sz (>= PWRAP_DEV_PATH_MAX)
++ * @out_sz: size of @out
++ *
++ * ACPI NameSegs are fixed 4 bytes, short names trailing-padded with '_'
++ * (ACPI spec 19.2.2 / 5.3). acpi_get_name(ACPI_FULL_PATHNAME) emits the
++ * padded form, but _DSM string literals are unpadded. Normalizing makes
++ * the fetched path match the keys used by pwrap_query_dev_config().
++ *
++ * Return: 0 on success, -EINVAL on bad input, -ENOSPC if too long.
++ */
++int pwrap_acpi_normalize_path(const char *in, char *out, size_t out_sz);
++
++/**
++ * pwrap_acpi_fetch_dpm_config() - Populate pwrap_dev_ctrl from DPM _DSM
++ * @dev:  PEPD ACPI device
++ * @ctrl: device-control table to fill (configs[] is kalloc'd here)
++ *
++ * Evaluates UUID 64B66B51 function 1 (DPMT), parses every device package
++ * (path/type/constraints/control_type), normalizes the path, and for
++ * CTRL_BY_SCMI devices fetches the per-device SCMI dev_id via GDSC().
++ *
++ * Return: 0 on success, negative errno on failure.
++ */
++int pwrap_acpi_fetch_dpm_config(struct device *dev,
++				struct pwrap_dev_ctrl *ctrl);
++
++/**
++ * pwrap_acpi_dpm_config_free() - Free a pwrap_dev_ctrl built from ACPI
++ * @ctrl: table previously filled by pwrap_acpi_fetch_dpm_config()
++ *
++ * Frees each kstrdup'd device_path/device_type and the configs[] array.
++ */
++void pwrap_acpi_dpm_config_free(struct pwrap_dev_ctrl *ctrl);
++
++#endif
+diff --git a/drivers/soc/mediatek/power_wrap/inc/pwrap_scmi.h b/drivers/soc/mediatek/power_wrap/inc/pwrap_scmi.h
+new file mode 100644
+index 000000000000..fe924e8e341b
+--- /dev/null
++++ b/drivers/soc/mediatek/power_wrap/inc/pwrap_scmi.h
+@@ -0,0 +1,81 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (c) 2026 MediaTek Inc.
++ */
++#ifndef __MTK_PWRAP_SCMI_H__
++#define __MTK_PWRAP_SCMI_H__
++
++#include <linux/errno.h>
++#include <linux/types.h>
++
++#ifdef CONFIG_MTK_SSPM_CI
++int sspm_ci_set(u32 feature_id,
++	u32 p1, u32 p2, u32 p3, u32 p4, u32 p5);
++#else
++static inline int sspm_ci_set(u32 feature_id,
++	u32 p1, u32 p2, u32 p3, u32 p4, u32 p5)
++{
++	return -ENODEV;
++}
++#endif /* CONFIG_MTK_SSPM_CI */
++
++#define PWRAP_SCMI_DEV_ACT_ID(_a)		((_a) & (U8_MAX << 24))
++#define PWRAP_SCMI_DEV_STATE(_s)		(((u8) (_s) & U8_MAX) << 16)
++#define PWRAP_SCMI_DEV_DRIV_CMPLT(_c)	(((u8) (_c) & U8_MAX) << 8)
++#define PWRAP_SCMI_SYS_TRANS(_t)		((u8) (_t) & U8_MAX)
++
++#define PWRAP_SCMI_DEV_ACT_PAYLOAD(_a, _s, _c, _t) \
++		(PWRAP_SCMI_DEV_ACT_ID(_a) | PWRAP_SCMI_DEV_STATE(_s) | \
++		PWRAP_SCMI_DEV_DRIV_CMPLT(_c) | PWRAP_SCMI_SYS_TRANS(_t))
++
++#define PWRAP_SCMI_COM_ACT_ID(_a)		((_a) & (U8_MAX << 24))
++#define PWRAP_SCMI_COM_IDX(_c)			(((u8) (_c) & U8_MAX) << 16)
++#define PWRAP_SCMI_COM_STATE(_s)		(((u8) (_s) & U8_MAX) << 8)
++#define PWRAP_COM_DRIV_NOTIFIED(_d)		((u8) (_d) & U8_MAX)
++
++#define PWRAP_SCMI_COM_ACT_PAYLOAD(_a, _c, _s, _d) \
++		(PWRAP_SCMI_COM_ACT_ID(_a) | PWRAP_SCMI_COM_IDX(_c) | \
++		PWRAP_SCMI_COM_STATE(_s) | PWRAP_COM_DRIV_NOTIFIED(_d))
++
++#define SCMI_PROBE_ACTION_ID		0x01000000
++#define SCMI_DEV_STATE_ACTION_ID	0x02000000
++#define SCMI_COM_IDLE_ACTION_ID		0x03000000
++#define SCMI_DEV_REQUEST_ACTION_ID	0x04000000
++#define SCMI_DEV_ABANDON_ACTION_ID	0x05000000
++
++#define SCMI_CONFIG_INIT(_dev)  { \
++		.feat_id = 0x0D, \
++		.dev_id = _dev, \
++		.data = { \
++			[SCMI_DEV_PROBE] = {SCMI_PROBE_ACTION_ID}, \
++			[SCMI_DEV_STATE] = {SCMI_DEV_STATE_ACTION_ID}, \
++			[SCMI_COM_IDLE] = {SCMI_COM_IDLE_ACTION_ID}, \
++			[SCMI_DEV_REQUEST] = {SCMI_DEV_REQUEST_ACTION_ID}, \
++			[SCMI_DEV_ADANDON] = {SCMI_DEV_ABANDON_ACTION_ID}, \
++		} \
++	}
++
++enum mtk_pwrap_scmi_notify {
++	SCMI_DEV_PROBE = 0,
++	SCMI_DEV_STATE,
++	SCMI_COM_IDLE,
++	SCMI_DEV_REQUEST,
++	SCMI_DEV_ADANDON,
++	SCMI_NOTIFY_NUMBER,
++};
++
++enum mtk_pwrap_scmi_data {
++	SCMI_DATA_00 = 0,
++	SCMI_DATA_01,
++	SCMI_DATA_02,
++	SCMI_DATA_03,
++	SCMI_DATA_NUMBER,
++};
++
++struct pwrap_scmi_config  {
++	u32 feat_id;
++	u32 dev_id;
++	u32 data[SCMI_NOTIFY_NUMBER][SCMI_DATA_NUMBER];
++};
++
++#endif
+diff --git a/drivers/soc/mediatek/power_wrap/power_wrap.c b/drivers/soc/mediatek/power_wrap/power_wrap.c
+new file mode 100644
+index 000000000000..84bed7d377ec
+--- /dev/null
++++ b/drivers/soc/mediatek/power_wrap/power_wrap.c
+@@ -0,0 +1,446 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (c) 2026 MediaTek Inc.
++ */
++#include <linux/acpi.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/printk.h>
++#include <linux/slab.h>
++
++#include "power_wrap.h"
++
++/*
++ *	ACPI _DSM UUID for DPM
++ *	(64B66B51-38F7-3391-C689-4FA2109179AB)
++ */
++const guid_t pwrap_dsm_dpm_uuid = GUID_INIT(
++	0x64b66b51, 0x38f7, 0x3391,
++	0xc6, 0x89, 0x4f, 0xa2, 0x10, 0x91, 0x79, 0xab
++);
++
++enum mtk_pwrap_type {
++	NVDA6210,
++};
++
++enum acpi_crs_mem_res {
++	/* ACPI memory resource data type */
++	ACPI_CRS_MEM_RES0 = 0,
++	ACPI_CRS_MEM_RES1,
++	ACPI_CRS_MEM_RES_NUM,
++};
++
++enum acpi_crs_irq_res {
++	/* ACPI interrupt resource data type */
++	ACPI_CRS_IRQ_RES0 = 0,
++	ACPI_CRS_IRQ_RES1,
++	ACPI_CRS_IRQ_RES_NUM,
++};
++
++static struct pwrap_dev_ctrl dev_ctrl;
++
++/* Getter for static pwrap_dev_ctrl */
++struct pwrap_dev_ctrl *pwrap_get_dev_ctrl(void)
++{
++	return &dev_ctrl;
++}
++
++/*
++ * Query dev_config by device path.
++ * Return pointer to struct pwrap_dev_config as void*, NULL otherwise.
++ */
++void *pwrap_query_dev_config(const char *dev_path)
++{
++	struct pwrap_dev_ctrl *ctrl = pwrap_get_dev_ctrl();
++
++	if (!dev_path)
++		return NULL;
++
++	//pr_info("%s: search dev_path \"%s\"\n",
++	//	__func__, dev_path);
++
++	if (!ctrl || !ctrl->configs)
++		return NULL;
++
++	for (int i = 0; i < ctrl->count; ++i) {
++		char *cfg_path = ctrl->configs[i].device_path;
++		//pr_info("%s: device configs[%d] path %s\n",
++		//	__func__, i, ctrl->configs[i].device_path);
++		if (cfg_path && strcmp(dev_path, cfg_path) == 0)
++			return (void *) &ctrl->configs[i];
++	}
++	return NULL;
++}
++
++/*
++ * Common SCMI dispatch helper.
++ * Logs the raw payload, then calls sspm_ci_set() with the provided composite
++ * word as DATA_00 and the remaining three data words from the action slot.
++ * Returns the sspm_ci_set() return value, or -EINVAL if control_type is not
++ * CTRL_BY_SCMI.
++ */
++static int pwrap_scmi_dispatch(struct pwrap_dev_config *cfg,
++				   u8 action_idx, u32 composite,
++				   const char *action_name)
++{
++	if (cfg->control_type != CTRL_BY_SCMI) {
++		pr_warn("%s: control type 0x%x is not scmi for dev %s\n",
++			action_name, cfg->control_type, cfg->device_path);
++		return -EINVAL;
++	}
++
++	pr_debug("%s: scmi payload: 0x%x, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x\n",
++		action_name,
++		cfg->scmi_config.feat_id,
++		cfg->scmi_config.dev_id,
++		composite,
++		cfg->scmi_config.data[action_idx][SCMI_DATA_01],
++		cfg->scmi_config.data[action_idx][SCMI_DATA_02],
++		cfg->scmi_config.data[action_idx][SCMI_DATA_03]);
++
++	return sspm_ci_set(cfg->scmi_config.feat_id,
++			   cfg->scmi_config.dev_id,
++			   composite,
++			   cfg->scmi_config.data[action_idx][SCMI_DATA_01],
++			   cfg->scmi_config.data[action_idx][SCMI_DATA_02],
++			   cfg->scmi_config.data[action_idx][SCMI_DATA_03]);
++}
++
++int mtk_pwrap_dev_request(void *dev_cfg)
++{
++	struct pwrap_dev_config *cfg = (struct pwrap_dev_config *)dev_cfg;
++
++	if (!cfg)
++		return -ENODEV;
++	return pwrap_scmi_dispatch(cfg, SCMI_DEV_REQUEST,
++				   cfg->scmi_config.data[SCMI_DEV_REQUEST][SCMI_DATA_00],
++				   __func__);
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_dev_request);
++
++int mtk_pwrap_dev_remove(void *dev_cfg)
++{
++	struct pwrap_dev_config *cfg = (struct pwrap_dev_config *)dev_cfg;
++
++	if (!cfg)
++		return -ENODEV;
++	return pwrap_scmi_dispatch(cfg, SCMI_DEV_ADANDON,
++				   cfg->scmi_config.data[SCMI_DEV_ADANDON][SCMI_DATA_00],
++				   __func__);
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_dev_remove);
++
++int mtk_pwrap_dev_suspend(void *dev_cfg, u8 sys_trans)
++{
++	struct pwrap_dev_config *cfg = (struct pwrap_dev_config *)dev_cfg;
++	u32 composite;
++
++	if (!cfg)
++		return -ENODEV;
++	composite = PWRAP_SCMI_DEV_ACT_PAYLOAD(
++		cfg->scmi_config.data[SCMI_DEV_STATE][SCMI_DATA_00], DEV_STA_D3, 1, sys_trans);
++	return pwrap_scmi_dispatch(cfg, SCMI_DEV_STATE, composite, __func__);
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_dev_suspend);
++
++int mtk_pwrap_dev_resume(void *dev_cfg, u8 sys_trans)
++{
++	struct pwrap_dev_config *cfg = (struct pwrap_dev_config *)dev_cfg;
++	u32 composite;
++
++	if (!cfg)
++		return -ENODEV;
++	composite = PWRAP_SCMI_DEV_ACT_PAYLOAD(
++		cfg->scmi_config.data[SCMI_DEV_STATE][SCMI_DATA_00], DEV_STA_D0, 0, sys_trans);
++	return pwrap_scmi_dispatch(cfg, SCMI_DEV_STATE, composite, __func__);
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_dev_resume);
++
++int mtk_pwrap_com_idle(void *dev_cfg, u8 com_idx)
++{
++	struct pwrap_dev_config *cfg = (struct pwrap_dev_config *)dev_cfg;
++	u32 composite;
++
++	if (!cfg)
++		return -ENODEV;
++	composite = PWRAP_SCMI_DEV_ACT_PAYLOAD(
++		cfg->scmi_config.data[SCMI_COM_IDLE][SCMI_DATA_00], com_idx, COM_STA_L1, 1);
++	return pwrap_scmi_dispatch(cfg, SCMI_COM_IDLE, composite, __func__);
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_com_idle);
++
++int mtk_pwrap_com_active(void *dev_cfg, u8 com_idx)
++{
++	struct pwrap_dev_config *cfg = (struct pwrap_dev_config *)dev_cfg;
++	u32 composite;
++
++	if (!cfg)
++		return -ENODEV;
++	composite = PWRAP_SCMI_DEV_ACT_PAYLOAD(
++		cfg->scmi_config.data[SCMI_COM_IDLE][SCMI_DATA_00], com_idx, COM_STA_L0, 0);
++	return pwrap_scmi_dispatch(cfg, SCMI_COM_IDLE, composite, __func__);
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_com_active);
++
++/*
++ * Probe dev_config by ACPI path, with SCMI log if needed.
++ * Return pointer to struct pwrap_dev_config as void*, NULL otherwise.
++ */
++void *mtk_pwrap_dev_probe(const char *acpi_path)
++{
++	int ret = 0;
++	struct pwrap_dev_config *cfg =
++		(struct pwrap_dev_config *) pwrap_query_dev_config(acpi_path);
++
++	if (!cfg)
++		return NULL;
++
++	pr_info("%s: Device found at path %s\n", __func__, cfg->device_path);
++
++	if (cfg->control_type == CTRL_BY_SCMI) {
++		pr_info("%s: control type is scmi, payload: 0x%x, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x\n",
++			__func__,
++			cfg->scmi_config.feat_id,
++			cfg->scmi_config.dev_id,
++			cfg->scmi_config.data[SCMI_DEV_PROBE][SCMI_DATA_00],
++			cfg->scmi_config.data[SCMI_DEV_PROBE][SCMI_DATA_01],
++			cfg->scmi_config.data[SCMI_DEV_PROBE][SCMI_DATA_02],
++			cfg->scmi_config.data[SCMI_DEV_PROBE][SCMI_DATA_03]);
++
++		ret = sspm_ci_set(
++			cfg->scmi_config.feat_id,
++			cfg->scmi_config.dev_id,
++			cfg->scmi_config.data[SCMI_DEV_PROBE][SCMI_DATA_00],
++			cfg->scmi_config.data[SCMI_DEV_PROBE][SCMI_DATA_01],
++			cfg->scmi_config.data[SCMI_DEV_PROBE][SCMI_DATA_02],
++			cfg->scmi_config.data[SCMI_DEV_PROBE][SCMI_DATA_03]);
++
++		if (ret) {
++			pr_warn("%s: scmi ret = %d for device \"%s\"\n",
++					__func__, ret, acpi_path);
++			cfg = NULL;
++		}
++	}
++	return (void *) cfg;
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_dev_probe);
++
++static int pwrap_config_resource(struct platform_device *pdev, kernel_ulong_t driver_data)
++{
++	enum mtk_pwrap_type type;
++	struct resource *res;
++	int irq;
++
++	if (!pdev)
++		return -ENODEV;
++
++	type = (enum mtk_pwrap_type)driver_data;
++	switch (type) {
++	case NVDA6210:
++		res = platform_get_resource(pdev, IORESOURCE_MEM, ACPI_CRS_MEM_RES0);
++		if (!res) {
++			dev_err(&pdev->dev, "no memory resource for index: 0x%x\n",
++				ACPI_CRS_MEM_RES0);
++			return -ENOMEM;
++		}
++		dev_info(&pdev->dev, "ACPI MEM index 0x%x: start = 0x%llx, size = 0x%llx\n",
++			 ACPI_CRS_MEM_RES0,
++			 (unsigned long long)res->start,
++			 (unsigned long long)resource_size(res));
++
++		irq = platform_get_irq(pdev, ACPI_CRS_IRQ_RES0);
++		if (irq < 0) {
++			dev_err(&pdev->dev, "no IRQ resource for index: 0x%x, error: %d\n",
++				ACPI_CRS_IRQ_RES0, irq);
++			return irq;
++		}
++		dev_info(&pdev->dev, "ACPI IRQ index 0x%x: number = %d\n",
++			 ACPI_CRS_IRQ_RES0, irq);
++		break;
++	default:
++		dev_err(&pdev->dev, "not support memory resource for type: 0x%x\n", type);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int pwrap_acpi_config_init(struct device *dev)
++{
++	struct pwrap_dev_ctrl *ctrl = pwrap_get_dev_ctrl();
++	int err;
++
++	if (!dev)
++		return -ENODEV;
++
++	if (!ctrl)
++		return -EINVAL;
++
++	dev_info(dev, "Config dev ctrl info from ACPI data\n");
++
++	/*
++	 * Parse the full DPMT (UUID 64B66B51, func 1) into ctrl: device path,
++	 * type, constraints, control_type, and - for SCMI devices - the
++	 * per-device dev_id via GDSC(). Implemented in acpiutil.c.
++	 */
++	err = pwrap_acpi_fetch_dpm_config(dev, ctrl);
++	if (err) {
++		dev_err(dev, "Failed to fetch DPM config from ACPI: %d\n", err);
++		memset(ctrl, 0, sizeof(struct pwrap_dev_ctrl));
++	}
++
++	return err;
++}
++
++static void pwrap_free_acpi_path(void *pointer)
++{
++	ACPI_FREE(pointer);
++}
++
++/**
++ * pwrap_probe_init_resources() - Set up drvdata, ACPI path, and device configs
++ * @priv: driver private data (pdev/dev already set by caller)
++ * @adev: ACPI companion device
++ * @id:   matched ACPI device id (carries driver_data for resource config)
++ *
++ * Resolves the ACPI device path, configures the platform resources (MEM/IRQ),
++ * initializes the device control config from ACPI _DSM, and then runs the
++ * initial SCMI device probe against the populated
++ * config table. The device config init is non-fatal (logged as a warning);
++ * ACPI path resolution and resource config failures are fatal.
++ *
++ * Return: 0 on success, negative errno on a fatal resource/ACPI failure.
++ */
++static int pwrap_probe_init_resources(struct pwrap_driver_data *priv,
++					  struct acpi_device *adev,
++					  const struct acpi_device_id *id)
++{
++	struct platform_device *pdev = priv->pdev;
++	struct device *dev = priv->dev;
++	acpi_status status;
++	int ret;
++
++	priv->acpi_path.length = ACPI_ALLOCATE_BUFFER;
++	priv->acpi_path.pointer = NULL;
++	status = acpi_get_name(adev->handle, ACPI_FULL_PATHNAME, &priv->acpi_path);
++	if (ACPI_FAILURE(status)) {
++		dev_err(&pdev->dev, "Failed to get ACPI device path\n");
++		return -EINVAL;
++	}
++	ret = devm_add_action_or_reset(dev, pwrap_free_acpi_path,
++				       priv->acpi_path.pointer);
++	if (ret)
++		return ret;
++
++	ret = pwrap_config_resource(pdev, id->driver_data);
++	if (ret) {
++		dev_err(&pdev->dev, "failed to setup resource for type: 0x%x with error: 0x%x\n",
++			(enum mtk_pwrap_type)id->driver_data, ret);
++		return ret;
++	}
++
++	ret = pwrap_acpi_config_init(dev);
++	if (ret)
++		dev_warn(&pdev->dev,
++			 "Device config init failed: %d (SCMI device control disabled)\n",
++			 ret);
++
++	/*
++	 * Run the initial SCMI device probe only after the device-config table
++	 * has been populated by pwrap_acpi_config_init(); otherwise the lookup
++	 * walks an empty table and the boot-time SCMI probe is silently skipped.
++	 */
++	if (!mtk_pwrap_dev_probe((char *)priv->acpi_path.pointer))
++		dev_err(&pdev->dev, "Not find device config data\n");
++
++	return 0;
++}
++
++static int mtk_pwrap_probe(struct platform_device *pdev)
++{
++	const struct acpi_device_id	*id;
++	struct device *dev = &pdev->dev;
++	struct acpi_device *adev = ACPI_COMPANION(dev);
++	int ret;
++	struct pwrap_driver_data *priv;
++
++	if (!adev)
++		return -ENODEV;
++
++	id = acpi_match_device(dev->driver->acpi_match_table, dev);
++	if (!id)
++		return -ENODEV;
++
++	dev_info(&pdev->dev, "device probe for \"%s\"\n", id->id);
++
++	/*
++	 * dev_ctrl is one static table shared with every consumer; a second
++	 * matching device would replace it underneath them, so refuse it.
++	 */
++	if (pwrap_get_dev_ctrl()->configs)
++		return dev_err_probe(dev, -EBUSY,
++				     "power_wrap already bound, single instance only\n");
++
++	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	platform_set_drvdata(pdev, priv);
++	priv->pdev = pdev;
++	priv->dev = dev;
++
++	/* Resolve ACPI path, configure resources, init device configs */
++	ret = pwrap_probe_init_resources(priv, adev, id);
++	if (ret)
++		return ret;
++
++	return 0;
++}
++
++#ifdef CONFIG_ACPI
++static const struct acpi_device_id mtk_pwrap_acpi_ids[] = {
++	{ .id = "NVDA6210", .driver_data = NVDA6210 },
++	{ /* sentinel */ },
++};
++MODULE_DEVICE_TABLE(acpi, mtk_pwrap_acpi_ids);
++#endif /* CONFIG_ACPI */
++
++static struct platform_driver mtk_pwrap_driver = {
++	.driver = {
++		.name = "mtk_pwrap",
++#ifdef CONFIG_ACPI
++		.acpi_match_table = mtk_pwrap_acpi_ids,
++#endif /* CONFIG_ACPI */
++		/*
++		 * mtk_pwrap_dev_probe() hands consumers raw pointers into the
++		 * dev_ctrl configs[] table. The driver is built in, the ACPI
++		 * device is never hot-removed and there is no remove callback,
++		 * so the table lives for the lifetime of the kernel and those
++		 * pointers stay valid. Suppress the sysfs bind/unbind
++		 * attributes so userspace cannot rebind the driver either.
++		 */
++		.suppress_bind_attrs = true,
++	},
++	.probe = mtk_pwrap_probe,
++};
++
++static int __init power_wrap_init(void)
++{
++	int ret = 0;
++
++	ret = platform_driver_register(&mtk_pwrap_driver);
++
++	pr_info("%s driver register: %d\n", __func__, ret);
++
++	return ret;
++}
++
++/*
++ * This driver is built-in (obj-y) and bound for the lifetime of the system;
++ * it provides no module_exit() and no platform remove callback.
++ */
++subsys_initcall(power_wrap_init);
++MODULE_LICENSE("GPL");
+diff --git a/include/linux/soc/mediatek/mtk-pwrap.h b/include/linux/soc/mediatek/mtk-pwrap.h
+new file mode 100644
+index 000000000000..e884a461a7ee
+--- /dev/null
++++ b/include/linux/soc/mediatek/mtk-pwrap.h
+@@ -0,0 +1,73 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (c) 2026 MediaTek Inc.
++ */
++#ifndef __MTK_PWRAP_PUBLIC_H__
++#define __MTK_PWRAP_PUBLIC_H__
++
++#include <linux/errno.h>
++#include <linux/types.h>
++
++enum mtk_pwrap_dev_state {
++	DEV_STA_UNKNOWN = 0,
++	DEV_STA_D0,
++	DEV_STA_D1,
++	DEV_STA_D2,
++	DEV_STA_D3,
++	DEV_STA_MAX
++};
++
++enum mtk_pwrap_com_state {
++	COM_STA_L0 = 0,
++	COM_STA_L1,
++	COM_STA_L2,
++	COM_STA_L3,
++	COM_STA_MAX
++};
++
++#ifdef CONFIG_MTK_POWER_WRAP
++int mtk_pwrap_dev_request(void *dev_ctrl);
++int mtk_pwrap_dev_remove(void *dev_ctrl);
++int mtk_pwrap_dev_suspend(void *dev_ctrl, u8 sys_trans);
++int mtk_pwrap_dev_resume(void *dev_ctrl, u8 sys_trans);
++int mtk_pwrap_com_idle(void *dev_ctrl, u8 com_idx);
++int mtk_pwrap_com_active(void *dev_ctrl, u8 com_idx);
++void *mtk_pwrap_dev_probe(const char *acpi_path);
++#else
++static inline int mtk_pwrap_dev_request(void *dev_ctrl)
++{
++	return -ENODEV;
++}
++
++static inline int mtk_pwrap_dev_remove(void *dev_ctrl)
++{
++	return -ENODEV;
++}
++
++static inline int mtk_pwrap_dev_suspend(void *dev_ctrl, u8 sys_trans)
++{
++	return -ENODEV;
++}
++
++static inline int mtk_pwrap_dev_resume(void *dev_ctrl, u8 sys_trans)
++{
++	return -ENODEV;
++}
++
++static inline int mtk_pwrap_com_idle(void *dev_ctrl, u8 com_idx)
++{
++	return -ENODEV;
++}
++
++static inline int mtk_pwrap_com_active(void *dev_ctrl, u8 com_idx)
++{
++	return -ENODEV;
++}
++
++static inline void *mtk_pwrap_dev_probe(const char *acpi_path)
++{
++	return NULL;
++}
++#endif /* CONFIG_MTK_POWER_WRAP */
++
++#endif

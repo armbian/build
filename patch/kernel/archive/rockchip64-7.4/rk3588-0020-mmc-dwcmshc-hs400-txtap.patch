@@ -1,0 +1,200 @@
+From 4edbad1e6c30574285aa552a24c5c7b6653f408e Mon Sep 17 00:00:00 2001
+From: Ricardo Pardini <ricardo@pardini.net>
+Date: Tue, 8 Dec 2026 13:14:15 +0100
+Subject: [PATCH 1/2] mmc: sdhci-of-dwcmshc: Fix RK3588 HS400 TX DLL tap
+
+On some RK3588 boards, eMMC writes fail in HS400 mode, while reads
+work. On a Mixtile Blade 3, the same eMMC works in HS200, and in HS400
+with the Rockchip vendor kernel.
+
+The vendor kernel moved the RK3588 HS400 TX DLL tap from 0xA to 0x9 in
+March 2022, "according to the signal test results". The upstream port
+took the earlier 0xA. On a Mixtile Blade 3, TX taps 0x0 to 0x9 work,
+0xA and above fail.
+
+Use 0x9 for RK3588. RK3576 shares the revision 1 code path and keeps
+0xA.
+
+The DLL divides the clock cycle into 32 taps, so 0xA is 112.5 degrees,
+not the 90 degrees in DLL_TXCLK_TAPNUM_90_DEGREES, and 0x9 is 101.25
+degrees. Name the constants after the SoC and mode instead.
+
+Fixes: c6f361cba51c ("mmc: sdhci-of-dwcmshc: add support for rk3588")
+Cc: stable@vger.kernel.org
+Signed-off-by: Ricardo Pardini <ricardo@pardini.net>
+---
+ drivers/mmc/host/sdhci-of-dwcmshc.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/mmc/host/sdhci-of-dwcmshc.c b/drivers/mmc/host/sdhci-of-dwcmshc.c
+index a6059459c801..8d786ec5eb00 100644
+--- a/drivers/mmc/host/sdhci-of-dwcmshc.c
++++ b/drivers/mmc/host/sdhci-of-dwcmshc.c
+@@ -102,8 +102,10 @@
+ #define DWCMSHC_EMMC_DLL_INC		8
+ #define DWCMSHC_EMMC_DLL_BYPASS		BIT(24)
+ #define DWCMSHC_EMMC_DLL_DLYENA		BIT(27)
++/* DLL tap number N delays the signal by N/32 of the card clock cycle */
+ #define DLL_TXCLK_TAPNUM_DEFAULT	0x10
+-#define DLL_TXCLK_TAPNUM_90_DEGREES	0xA
++#define DLL_TXCLK_TAPNUM_RK3576_HS400	0xA
++#define DLL_TXCLK_TAPNUM_RK3588_HS400	0x9
+ #define DLL_TXCLK_TAPNUM_FROM_SW	BIT(24)
+ #define DLL_STRBIN_TAPNUM_DEFAULT	0x4
+ #define DLL_STRBIN_TAPNUM_FROM_SW	BIT(24)
+@@ -362,6 +364,8 @@ struct rockchip_pltfm_data {
+ 	 * than on revision == 1 (which is shared by all revision-1 SoCs).
+ 	 */
+ 	bool needs_hs400_dll_calibration;
++	/* TX DLL tap for HS400, revision 1 only */
++	u8 hs400_txclk_tapnum;
+ };
+ 
+ static void dwcmshc_enable_card_clk(struct sdhci_host *host)
+@@ -954,7 +958,7 @@ static void dwcmshc_rk3568_set_clock(struct sdhci_host *host, unsigned int clock
+ 				dll_lock_value << DLL_TAP_VALUE_OFFSET;
+ 		} else {
+ 			/* rk3588 and other revision-1 SoCs: original fixed taps */
+-			txclk_tapnum = DLL_TXCLK_TAPNUM_90_DEGREES;
++			txclk_tapnum = rockchip_pdata->hs400_txclk_tapnum;
+ 
+ 			extra = DLL_CMDOUT_SRC_CLK_NEG |
+ 				DLL_CMDOUT_EN_SRC_CLK_NEG |
+@@ -2306,6 +2310,7 @@ static const struct rockchip_pltfm_data sdhci_dwcmshc_rk3576_pdata = {
+ 		.postinit = dwcmshc_rk3576_postinit,
+ 	},
+ 	.revision = 1,
++	.hs400_txclk_tapnum = DLL_TXCLK_TAPNUM_RK3576_HS400,
+ 	.needs_hs400_dll_calibration = true,
+ };
+ 
+@@ -2323,6 +2328,7 @@ static const struct rockchip_pltfm_data sdhci_dwcmshc_rk3588_pdata = {
+ 		.postinit = dwcmshc_rk35xx_postinit,
+ 	},
+ 	.revision = 1,
++	.hs400_txclk_tapnum = DLL_TXCLK_TAPNUM_RK3588_HS400,
+ };
+ 
+ static const struct dwcmshc_pltfm_data sdhci_dwcmshc_th1520_pdata = {
+-- 
+2.47.3
+
+
+From 74aa16ceb93bb50540d85fdd7dcd6feeac0f3f0f Mon Sep 17 00:00:00 2001
+From: Ricardo Pardini <ricardo@pardini.net>
+Date: Mon, 7 Dec 2026 23:59:37 +0100
+Subject: [PATCH 2/2] mmc: sdhci-of-dwcmshc: Support clk-phase-mmc-hs400 on
+ Rockchip
+
+The HS400 TX and strobe input DLL taps are fixed per SoC, but the taps
+that work depend on the board: the clock and data trace lengths, the
+signal edges and the eMMC's setup and hold times all shift where the
+card can sample the data. On a Mixtile Blade 3 (SanDisk DA4128) TX taps
+0x0 to 0x9 work. On a Mekotronics R58X-Pro (Samsung CJTD4R) taps 0x1D
+to 0x1F and 0x0 to 0x7 work, so the RK3588 default of 0x9 fails every
+write there.
+
+A board can't adjust this from its device tree: the
+rockchip,txclk-tapnum property is a raw tap number, and revision 1
+controllers ignore it in HS400.
+
+Use the generic clk-phase-mmc-hs400 property instead: its input phase
+sets the strobe input (STRBIN) tap, and its output phase the TX tap.
+The DLL divides the card clock cycle into 32 taps, so the phase in
+degrees is rounded to the nearest tap, N = degrees * 32 / 360, with
+360 degrees wrapping around to tap 0.
+
+Boards without the property keep the per-SoC defaults: on RK3588 the
+strobe input tap 0x4 and the TX tap 0x9, the same as
+clk-phase-mmc-hs400 = <45 101>.
+
+Signed-off-by: Ricardo Pardini <ricardo@pardini.net>
+---
+ drivers/mmc/host/sdhci-of-dwcmshc.c | 29 ++++++++++++++++++++++++++++-
+ 1 file changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/mmc/host/sdhci-of-dwcmshc.c b/drivers/mmc/host/sdhci-of-dwcmshc.c
+index 8d786ec5eb00..36de1b4bad3c 100644
+--- a/drivers/mmc/host/sdhci-of-dwcmshc.c
++++ b/drivers/mmc/host/sdhci-of-dwcmshc.c
+@@ -103,6 +103,7 @@
+ #define DWCMSHC_EMMC_DLL_BYPASS		BIT(24)
+ #define DWCMSHC_EMMC_DLL_DLYENA		BIT(27)
+ /* DLL tap number N delays the signal by N/32 of the card clock cycle */
++#define DLL_TAPS_PER_CYCLE		32
+ #define DLL_TXCLK_TAPNUM_DEFAULT	0x10
+ #define DLL_TXCLK_TAPNUM_RK3576_HS400	0xA
+ #define DLL_TXCLK_TAPNUM_RK3588_HS400	0x9
+@@ -293,6 +294,7 @@
+ struct rk35xx_priv {
+ 	struct reset_control *reset;
+ 	u8 txclk_tapnum;
++	struct mmc_clk_phase_map phase_map;
+ };
+ 
+ struct eic7700_priv {
+@@ -793,6 +795,13 @@ static void rk35xx_sdhci_cqe_post_disable(struct mmc_host *mmc)
+ 	sdhci_writel(host, ctrl, dwc_priv->vendor_specific_area2 + CQHCI_CFG);
+ }
+ 
++/* Convert a clock phase in degrees to the nearest DLL tap number */
++static u8 dwcmshc_rk35xx_phase_to_tap(int degrees)
++{
++	/* 360 degrees wraps around to tap 0 */
++	return DIV_ROUND_CLOSEST(degrees * DLL_TAPS_PER_CYCLE, 360) % DLL_TAPS_PER_CYCLE;
++}
++
+ static void dwcmshc_rk3568_set_clock(struct sdhci_host *host, unsigned int clock)
+ {
+ 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+@@ -802,6 +811,8 @@ static void dwcmshc_rk3568_set_clock(struct sdhci_host *host, unsigned int clock
+ 	const struct rockchip_emmc_data *emmc_data = rockchip_pdata->emmc_data;
+ 	u8 txclk_tapnum = DLL_TXCLK_TAPNUM_DEFAULT;
+ 	u8 strbin_delay_num = DLL_STRBIN_DELAY_NUM_DEFAULT;
++	u8 strbin_tapnum = DLL_STRBIN_TAPNUM_DEFAULT;
++	bool strbin_from_phase = false;
+ 	u32 extra, reg, dll_lock_value;
+ 	int err;
+ 
+@@ -969,6 +980,18 @@ static void dwcmshc_rk3568_set_clock(struct sdhci_host *host, unsigned int clock
+ 		sdhci_writel(host, extra, DECMSHC_EMMC_DLL_CMDOUT);
+ 	}
+ 
++	if (host->mmc->ios.timing == MMC_TIMING_MMC_HS400) {
++		const struct mmc_clk_phase *phase =
++			&priv->phase_map.phase[MMC_TIMING_MMC_HS400];
++
++		/* clk-phase-mmc-hs400 = <in out>: in is the strobe input, out is TX */
++		if (phase->valid) {
++			strbin_tapnum = dwcmshc_rk35xx_phase_to_tap(phase->in_deg);
++			strbin_from_phase = true;
++			txclk_tapnum = dwcmshc_rk35xx_phase_to_tap(phase->out_deg);
++		}
++	}
++
+ 	extra = DWCMSHC_EMMC_DLL_DLYENA |
+ 		DLL_TXCLK_TAPNUM_FROM_SW |
+ 		DLL_RXCLK_NO_INVERTER << DWCMSHC_EMMC_DLL_RXCLK_SRCSEL |
+@@ -982,7 +1005,9 @@ static void dwcmshc_rk3568_set_clock(struct sdhci_host *host, unsigned int clock
+ 
+ 	extra = DWCMSHC_EMMC_DLL_DLYENA |
+ 		DLL_STRBIN_TAPNUM_FROM_SW;
+-	if (emmc_data) {
++	if (strbin_from_phase) {
++		extra |= strbin_tapnum;
++	} else if (emmc_data) {
+ 		extra |= emmc_data->hs400_strbin_tapnum;
+ 		if (emmc_data->tap_value_sel)
+ 			extra |= DLL_TAP_VALUE_SEL |
+@@ -1059,6 +1084,8 @@ static int dwcmshc_rk35xx_init(struct device *dev, struct sdhci_host *host,
+ 			rockchip_pdata->emmc_data->hs200_tx_tapnum :
+ 			DLL_TXCLK_TAPNUM_DEFAULT;
+ 
++	mmc_of_parse_clk_phase(mmc_dev(host->mmc), &priv->phase_map);
++
+ 	/* Disable cmd conflict check */
+ 	sdhci_writel(host, 0x0, dwc_priv->vendor_specific_area1 + DWCMSHC_HOST_CTRL3);
+ 	/* Reset previous settings */
+-- 
+2.47.3
+

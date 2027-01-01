@@ -4,7 +4,7 @@ BOARD_VENDOR="sinovoip"
 BOARDFAMILY="filogic"
 BOARD_MAINTAINER="SuperKali"
 INTRODUCED="2026"
-KERNEL_TARGET="current"
+KERNEL_TARGET="oldlts,current,edge"
 KERNEL_TEST_TARGET="current"
 BOOT_SOC="mt7986"
 ATF_BOOT_DEVICE="emmc"
@@ -13,7 +13,7 @@ BOOT_FDT_FILE="mediatek/mt7986a-bananapi-bpi-r3-mini.dtb"
 BOOTLOADER_BOOTS_FROM="nvme usb" # u-boot boot_targets scan these before eMMC
 SRC_EXTLINUX="yes"
 SRC_CMDLINE="console=ttyS0,115200n8 rootwait loglevel=8 swiotlb=512 cgroup_enable=memory"
-HAS_VIDEO_OUTPUT="no"
+DESKTOP_SUPPORT="no"
 PACKAGE_LIST_BOARD="mtd-utils nvme-cli" # SPI-NAND recovery medium and the M.2 M-key slot
 
 # BL2 lives in the eMMC boot0 hardware partition, which a disk image cannot carry

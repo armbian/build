@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Midgy BALON <midgy971@gmail.com>
+Date: Thu, 17 Dec 2026 01:17:28 +0100
+Subject: accel: rocket: Derive DMA width and core count from match data
+
+The probe already has the per-SoC match data, which now records the core
+count and DMA width.  Use it for the cores array allocation and the
+device DMA mask instead of re-scanning the device tree for available core
+nodes, and cache it in both the rocket_device and the per-core struct
+so later code does not have to re-do the match-data lookup.
+
+While at it, reject a device tree that declares more NPU core nodes than
+the SoC has (check against rdev->max_cores, the size of the allocated
+cores array), so the array can never be overrun even if core nodes of
+different SoCs are mixed in one DT.
+
+Signed-off-by: Midgy BALON <midgy971@gmail.com>
+[backport to 7.3 + rk3576-npu-v18 + rk3588-npu-dvfs-v2: max_cores stays the number of available core nodes, because the DVFS series starts devfreq when all of them are bound. num_cores of the match data is an upper bound, checked once at device init; the slot scan of the DVFS series replaces the bound check per probe]
+---
+ drivers/accel/rocket/rocket_core.c   |  5 -----
+ drivers/accel/rocket/rocket_core.h   |  2 ++
+ drivers/accel/rocket/rocket_device.c |  8 +++++---
+ drivers/accel/rocket/rocket_device.h |  4 +++-
+ drivers/accel/rocket/rocket_drv.c    | 20 ++++++++++++++------
+ 5 files changed, 24 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/accel/rocket/rocket_core.c b/drivers/accel/rocket/rocket_core.c
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_core.c
++++ b/drivers/accel/rocket/rocket_core.c
+@@ -7,7 +7,6 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/err.h>
+ #include <linux/iommu.h>
+-#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/reset.h>
+@@ -23,10 +22,6 @@ int rocket_core_init(struct rocket_core *core)
+ 	u32 version;
+ 	int err = 0;
+ 
+-	core->soc_data = of_device_get_match_data(dev);
+-	if (!core->soc_data)
+-		return dev_err_probe(dev, -EINVAL, "missing SoC match data\n");
+-
+ 	core->resets = devm_reset_control_array_get_exclusive(dev);
+ 	if (IS_ERR(core->resets))
+ 		return dev_err_probe(dev, PTR_ERR(core->resets),
+diff --git a/drivers/accel/rocket/rocket_core.h b/drivers/accel/rocket/rocket_core.h
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_core.h
++++ b/drivers/accel/rocket/rocket_core.h
+@@ -16,10 +16,12 @@
+ /**
+  * struct rocket_soc_data - per-SoC configuration data
+  * @hw_version: enum drm_rocket_hw_version value reported to userspace.
++ * @num_cores: Number of NPU cores in this SoC.
+  * @dma_bits: Physical address width reachable by the NPU's AXI master.
+  */
+ struct rocket_soc_data {
+ 	u32 hw_version;
++	unsigned int num_cores;
+ 	unsigned int dma_bits;
+ };
+ 
+diff --git a/drivers/accel/rocket/rocket_device.c b/drivers/accel/rocket/rocket_device.c
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_device.c
++++ b/drivers/accel/rocket/rocket_device.c
+@@ -11,7 +11,8 @@
+ 
+ struct rocket_device *rocket_device_init(struct platform_device *pdev,
+ 					 const struct drm_driver *rocket_drm_driver,
+-					 unsigned int num_cores, u32 hw_version)
++					 unsigned int num_cores,
++					 const struct rocket_soc_data *soc_data)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct rocket_device *rdev;
+@@ -24,8 +25,9 @@ struct rocket_device *rocket_device_init(struct platform_device *pdev,
+ 
+ 	ddev = &rdev->ddev;
+ 	dev_set_drvdata(dev, rdev);
+-	rdev->hw_version = hw_version;
+ 
++	rdev->soc_data = soc_data;
++	rdev->hw_version = soc_data->hw_version;
+ 	rdev->max_cores = num_cores;
+ 
+ 	rdev->cores = devm_kzalloc_objs(dev, *rdev->cores, num_cores);
+@@ -34,7 +36,7 @@ struct rocket_device *rocket_device_init(struct platform_device *pdev,
+ 
+ 	dma_set_max_seg_size(dev, UINT_MAX);
+ 
+-	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(40));
++	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(soc_data->dma_bits));
+ 	if (err)
+ 		return ERR_PTR(err);
+ 
+diff --git a/drivers/accel/rocket/rocket_device.h b/drivers/accel/rocket/rocket_device.h
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_device.h
++++ b/drivers/accel/rocket/rocket_device.h
+@@ -18,6 +18,7 @@ struct rocket_device {
+ 
+ 	struct mutex sched_lock;
+ 
++	const struct rocket_soc_data *soc_data;
+ 	struct rocket_core *cores;
+ 	/* Number of currently bound cores. */
+ 	unsigned int num_cores;
+@@ -46,7 +47,8 @@ struct rocket_device {
+ 
+ struct rocket_device *rocket_device_init(struct platform_device *pdev,
+ 					 const struct drm_driver *rocket_drm_driver,
+-					 unsigned int num_cores, u32 hw_version);
++					 unsigned int num_cores,
++					 const struct rocket_soc_data *soc_data);
+ void rocket_device_fini(struct rocket_device *rdev);
+ #define to_rocket_device(drm_dev) \
+ 	((struct rocket_device *)(container_of((drm_dev), struct rocket_device, ddev)))
+diff --git a/drivers/accel/rocket/rocket_drv.c b/drivers/accel/rocket/rocket_drv.c
+index 111111111111..222222222222 100644
+--- a/drivers/accel/rocket/rocket_drv.c
++++ b/drivers/accel/rocket/rocket_drv.c
+@@ -232,24 +232,29 @@ static int rocket_probe(struct platform_device *pdev)
+ {
+ 	const struct rocket_soc_data *soc_data = device_get_match_data(&pdev->dev);
+ 	int index = rocket_core_hw_index(&pdev->dev);
+-	u32 hw_version;
+ 	int ret;
+ 
+ 	if (!soc_data)
+ 		return -ENODEV;
+ 
+-	hw_version = soc_data->hw_version;
+-
+ 	if (index < 0)
+ 		return index;
+ 
+ 	if (rdev == NULL) {
++		unsigned int num_cores = rocket_count_cores(&pdev->dev);
++
++		/* The devicetree cannot describe more cores than the SoC has. */
++		if (num_cores > soc_data->num_cores) {
++			dev_err(&pdev->dev, "too many NPU core nodes (max %u)\n",
++				soc_data->num_cores);
++			return -EINVAL;
++		}
++
+ 		/* First core probing, initialize DRM device. */
+ 		rdev_group = devres_open_group(&drm_dev->dev, NULL, GFP_KERNEL);
+ 		if (!rdev_group)
+ 			return -ENOMEM;
+-		rdev = rocket_device_init(drm_dev, &rocket_drm_driver,
+-					  rocket_count_cores(&pdev->dev), hw_version);
++		rdev = rocket_device_init(drm_dev, &rocket_drm_driver, num_cores, soc_data);
+ 		if (IS_ERR(rdev)) {
+ 			int err = PTR_ERR(rdev);
+ 
+@@ -261,7 +266,7 @@ static int rocket_probe(struct platform_device *pdev)
+ 		devres_close_group(&drm_dev->dev, rdev_group);
+ 	}
+ 
+-	if (hw_version != rdev->hw_version)
++	if (soc_data != rdev->soc_data)
+ 		return -EINVAL;
+ 
+ 	unsigned int core;
+@@ -282,6 +287,7 @@ static int rocket_probe(struct platform_device *pdev)
+ 	rdev->cores[core].rdev = rdev;
+ 	rdev->cores[core].dev = &pdev->dev;
+ 	rdev->cores[core].index = index;
++	rdev->cores[core].soc_data = soc_data;
+ 
+ 	rdev->num_cores++;
+ 
+@@ -345,11 +351,13 @@ static void rocket_remove(struct platform_device *pdev)
+ 
+ static const struct rocket_soc_data rk3576_soc_data = {
+ 	.hw_version = DRM_ROCKET_HW_RK3576,
++	.num_cores = 2,
+ 	.dma_bits = 40,
+ };
+ 
+ static const struct rocket_soc_data rk3588_soc_data = {
+ 	.hw_version = DRM_ROCKET_HW_RK3588,
++	.num_cores = 3,
+ 	.dma_bits = 40,
+ };
+ 
+-- 
+Armbian
+

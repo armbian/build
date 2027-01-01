@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ondrej Jirman <megi@xff.cz>
+Date: Fri, 30 Oct 2026 00:44:00 +0100
+Subject: ARM: sunxi: sun5i: Keep the handoff in the AXP209 bytes that hold
+
+On the PocketBook Touch Lux 3 only 0x04-0x09 of the AXP209's data
+buffer keep what is written: 0x0a-0x0f take a write and read back
+something else. Keep the magic, the ZQ result and the DRAM geometry
+there, and the cpu_resume address with its complement in DRAM, at
+DRAM + 0x1000, for the bootloader to read once the DRAM is back. The
+two words are saved and restored around the suspend.
+
+Signed-off-by: Ondrej Jirman <megi@xff.cz>
+---
+ arch/arm/mach-sunxi/pm-sun5i.c | 47 ++++++----
+ 1 file changed, 29 insertions(+), 18 deletions(-)
+
+diff --git a/arch/arm/mach-sunxi/pm-sun5i.c b/arch/arm/mach-sunxi/pm-sun5i.c
+index 111111111111..222222222222 100644
+--- a/arch/arm/mach-sunxi/pm-sun5i.c
++++ b/arch/arm/mach-sunxi/pm-sun5i.c
+@@ -21,12 +21,14 @@
+  *
+  * The A13 has no battery backed register of its own, so the handoff to
+  * the SPL lives in the AXP209's data buffer, which stays powered while
+- * the SoC is off (the vendor BSP keeps its ZQ value there too). All
+- * values are little endian:
+- *   0x04-0x05: "SP" while a resume is armed
+- *   0x06-0x08: DRAM ZQ calibration result (SDR_ZQSR & 0xfffff)
+- *   0x09-0x0c: physical address of cpu_resume
+- *   0x0d-0x0e: SDR_DCR bits 0-13 (DRAM geometry)
++ * the SoC is off (the vendor BSP keeps its ZQ value there too). Only
++ * 0x04-0x09 of it keep what is written on the PocketBook Touch Lux 3.
++ * All values are little endian:
++ *   0x04:      0xa5 while a resume is armed
++ *   0x05-0x07: DRAM ZQ calibration result (SDR_ZQSR & 0xfffff)
++ *   0x08-0x09: SDR_DCR bits 0-13 (DRAM geometry)
++ * The physical address of cpu_resume is in DRAM, which the SPL reads
++ * once the DRAM is back: at DRAM + 0x1000, followed by its complement.
+  */
+ 
+ #include <linux/cpu_pm.h>
+@@ -90,10 +92,13 @@
+ 
+ /* the SPL handoff in the AXP209 data buffer */
+ #define SUN5I_HANDOFF_MAGIC		AXP209_DATA_BUF(0)
+-#define SUN5I_HANDOFF_ZQ		AXP209_DATA_BUF(2)
+-#define SUN5I_HANDOFF_RESUME		AXP209_DATA_BUF(5)
+-#define SUN5I_HANDOFF_DCR		AXP209_DATA_BUF(9)
+-#define SUN5I_HANDOFF_MAGIC_VAL		0x5053		/* "SP" */
++#define SUN5I_HANDOFF_ZQ		AXP209_DATA_BUF(1)
++#define SUN5I_HANDOFF_DCR		AXP209_DATA_BUF(4)
++#define SUN5I_HANDOFF_MAGIC_VAL		0xa5
++
++/* ... and the cpu_resume address and its complement in DRAM */
++#define SUN5I_RESUME_SLOT		0x1000
++#define SUN5I_DRAM_MAP_SIZE		(SUN5I_RESUME_SLOT + 8)
+ /* rails cut for sleep: EXTEN, DCDC3, LDO4, DCDC2, LDO3 (LDO2/avcc stays) */
+ #define AXP209_SLEEP_OFF_MASK		0x5b
+ 
+@@ -116,6 +121,7 @@ struct sun5i_pm {
+ 	u32 sramc_save[SUN5I_SRAMC_WORDS];
+ 	u32 hstimer_save[SUN5I_HSTIMER_WORDS];
+ 	u32 training_save[SUN5I_TRAINING_WORDS];
++	u32 slot_save[2];
+ 
+ 	u32 axp_sleep_val;
+ 	u8 axp_dcdc2;
+@@ -273,13 +279,10 @@ static int sun5i_axp_prepare(void)
+ 	pm.axp_sleep_val = val & ~AXP209_SLEEP_OFF_MASK;
+ 
+ 	/* the handoff, still disarmed: the magic goes last */
+-	ret = sun5i_axp_write_le(SUN5I_HANDOFF_MAGIC, 0, 2);
++	ret = sun5i_axp_write_le(SUN5I_HANDOFF_MAGIC, 0, 1);
+ 	if (!ret)
+ 		ret = sun5i_axp_write_le(SUN5I_HANDOFF_ZQ,
+ 				readl(pm.dramc + SUN5I_DRAMC_SDR_ZQSR) & 0xfffff, 3);
+-	if (!ret)
+-		ret = sun5i_axp_write_le(SUN5I_HANDOFF_RESUME,
+-				virt_to_phys(cpu_resume), 4);
+ 	if (!ret)
+ 		ret = sun5i_axp_write_le(SUN5I_HANDOFF_DCR,
+ 				readl(pm.dramc + SUN5I_DRAMC_SDR_DCR) & 0x3fff, 2);
+@@ -290,7 +293,7 @@ static int sun5i_axp_prepare(void)
+ static void sun5i_axp_disarm(void)
+ {
+ 	sun5i_twi_setup();
+-	if (sun5i_axp_write_le(SUN5I_HANDOFF_MAGIC, 0, 2))
++	if (sun5i_axp_write_le(SUN5I_HANDOFF_MAGIC, 0, 1))
+ 		pr_warn("sun5i-pm: resume handoff not cleared\n");
+ }
+ 
+@@ -423,7 +426,7 @@ static void sun5i_hstimer_restore(void)
+ static int sun5i_pm_finish(unsigned long arg)
+ {
+ 	/* mark the resume image as armed */
+-	if (sun5i_axp_write_le(SUN5I_HANDOFF_MAGIC, SUN5I_HANDOFF_MAGIC_VAL, 2))
++	if (sun5i_axp_write_le(SUN5I_HANDOFF_MAGIC, SUN5I_HANDOFF_MAGIC_VAL, 1))
+ 		return -EIO;
+ 
+ 	flush_cache_all();
+@@ -453,6 +456,11 @@ static int sun5i_pm_enter(suspend_state_t state)
+ 		return ret;
+ 	}
+ 
++	memcpy(pm.slot_save, pm.dram_start + SUN5I_RESUME_SLOT / 4,
++	       sizeof(pm.slot_save));
++	pm.dram_start[SUN5I_RESUME_SLOT / 4] = virt_to_phys(cpu_resume);
++	pm.dram_start[SUN5I_RESUME_SLOT / 4 + 1] = ~virt_to_phys(cpu_resume);
++
+ 	pm.standby = fncpy(pm.sram, &sun5i_standby_blob,
+ 			   sun5i_standby_blob_sz);
+ 
+@@ -481,6 +489,9 @@ static int sun5i_pm_enter(suspend_state_t state)
+ 		ret = -EIO;
+ 	}
+ 
++	memcpy(pm.dram_start + SUN5I_RESUME_SLOT / 4, pm.slot_save,
++	       sizeof(pm.slot_save));
++
+ 	return ret;
+ }
+ 
+@@ -516,8 +527,8 @@ static int __init sun5i_pm_init(void)
+ 	pm.sramc = ioremap(SUN5I_SRAMC_BASE, SZ_1K);
+ 	pm.twi = ioremap(SUN5I_TWI0_BASE, SZ_1K);
+ 	pm.hstimer = ioremap(SUN5I_HSTIMER_BASE, SZ_4K);
+-	pm.dram_start = memremap(SUN5I_DRAM_BASE,
+-				 sizeof(pm.training_save), MEMREMAP_WB);
++	pm.dram_start = memremap(SUN5I_DRAM_BASE, SUN5I_DRAM_MAP_SIZE,
++				 MEMREMAP_WB);
+ 
+ 	if (!pm.sram || !pm.dramc || !pm.ccu || !pm.intc || !pm.pio ||
+ 	    !pm.timer || !pm.sramc || !pm.twi || !pm.hstimer ||
+-- 
+Armbian
+

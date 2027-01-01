@@ -4,7 +4,7 @@
 function post_armbian_repo_customize_image__install_armbian_firstrun_gui() {
 	[[ "${PACKAGE_LIST_RM}" == *armbian-firstrun-gui* ]] && return 0
 	declare candidate
-	candidate=$(chroot "${SDCARD}" apt-cache policy armbian-firstrun-gui 2> /dev/null | sed -n 's/^ *Candidate: //p')
+	candidate=$(LC_ALL=C chroot "${SDCARD}" apt-cache policy armbian-firstrun-gui 2> /dev/null | sed -n 's/^ *Candidate: //p')
 	if [[ -z "${candidate}" || "${candidate}" == "(none)" ]]; then
 		display_alert "armbian-firstrun-gui" "not in the repository for ${RELEASE}/${ARCH}: armbian-firstlogin keeps its prompts" "info"
 		return 0
@@ -14,7 +14,7 @@ function post_armbian_repo_customize_image__install_armbian_firstrun_gui() {
 		return 0
 	fi
 	chroot_sdcard_apt_get_install armbian-firstrun-gui
-	# INSTALL_CLONE_SUPPORTED (family config): the wizard can copy the system to another drive.
+	# INSTALL_CLONE_SUPPORTED (default "yes", main-config.sh): the wizard can copy the system to another drive.
 	# Elsewhere the resize runs at boot, as before.
 	if [[ "${INSTALL_CLONE_SUPPORTED:-no}" != "yes" ]]; then
 		display_alert "armbian-firstrun-gui" "no copy to another drive on ${BOARD}: resize at boot" "info"

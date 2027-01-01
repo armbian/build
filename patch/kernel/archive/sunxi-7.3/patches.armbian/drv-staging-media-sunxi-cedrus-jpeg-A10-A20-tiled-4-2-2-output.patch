@@ -1,0 +1,263 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "D.R.racer" <drracer@seznam.cz>
+Date: Wed, 23 Dec 2026 23:02:18 +0100
+Subject: [PATCH 1/2] media: cedrus: decode 4:2:2 JPEGs on the A10/A20 into
+ tiled 4:2:2
+
+The A10/A20 VE ignores VE_DEC_MPEG_CTRL_JPEG_FORCE_420. It writes 4:2:2
+and 4:4:4 JPEGs as tiled 4:2:2, with twice the chroma that NV12_32L32
+has room for, so the driver refuses these JPEGs today. But 4:2:2 is
+what UVC cameras send.
+
+Add V4L2_PIX_FMT_CEDRUS_NV16_32L32 ('ST16', uapi/cedrus-dec.h), a
+CAPTURE format for the JPEG decoder of the A10/A20: the luma plane as
+in NV12_32L32, followed by an interleaved CbCr plane of the same height
+and tiling. V4L2 has no tiled 4:2:2 format. The format is private to
+the driver, because only this VE writes it: a generic format in
+videodev2.h needs agreement upstream first.
+
+With this CAPTURE format, the decoder takes 4:2:2 and 4:4:4 JPEGs (the
+VE averages the chroma of 4:4:4 horizontally) and refuses 4:2:0. With
+NV12_32L32, which stays the first and default format, it takes 4:2:0
+only, as before. A JPEG that does not fit the CAPTURE format completes
+with V4L2_BUF_FLAG_ERROR before the VE is programmed; the client of a
+4:2:2 source selects ST16. The format is listed only while the OUTPUT
+format is JPEG, and the other SoCs do not change.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/staging/media/sunxi/cedrus/cedrus.c   |  2 ++
+ drivers/staging/media/sunxi/cedrus/cedrus.h   |  8 +++---
+ .../staging/media/sunxi/cedrus/cedrus_hw.c    |  4 +++
+ .../staging/media/sunxi/cedrus/cedrus_jpeg.c  | 27 ++++++++++++++-----
+ .../staging/media/sunxi/cedrus/cedrus_video.c | 27 +++++++++++++++++--
+ .../media/sunxi/cedrus/uapi/cedrus-dec.h      | 27 +++++++++++++++++++
+ 6 files changed, 84 insertions(+), 11 deletions(-)
+ create mode 100644 drivers/staging/media/sunxi/cedrus/uapi/cedrus-dec.h
+
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.c b/drivers/staging/media/sunxi/cedrus/cedrus.c
+index bf912ff..c02bd43 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.c
+@@ -710,6 +710,7 @@ static void cedrus_remove(struct platform_device *pdev)
+ static const struct cedrus_variant sun4i_a10_cedrus_variant = {
+ 	.capabilities	= CEDRUS_CAPABILITY_MPEG2_DEC |
+ 			  CEDRUS_CAPABILITY_JPEG_DEC |
++			  CEDRUS_CAPABILITY_JPEG_422_TILED |
+ 			  CEDRUS_CAPABILITY_H264_DEC |
+ 			  CEDRUS_CAPABILITY_VP8_DEC |
+ 			  CEDRUS_CAPABILITY_H264_ENC,
+@@ -730,6 +731,7 @@ static const struct cedrus_variant sun5i_a13_cedrus_variant = {
+ static const struct cedrus_variant sun7i_a20_cedrus_variant = {
+ 	.capabilities	= CEDRUS_CAPABILITY_MPEG2_DEC |
+ 			  CEDRUS_CAPABILITY_JPEG_DEC |
++			  CEDRUS_CAPABILITY_JPEG_422_TILED |
+ 			  CEDRUS_CAPABILITY_H264_DEC |
+ 			  CEDRUS_CAPABILITY_VP8_DEC |
+ 			  CEDRUS_CAPABILITY_H264_ENC,
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.h b/drivers/staging/media/sunxi/cedrus/cedrus.h
+index 552e691..7bdefc7 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
+@@ -37,6 +37,7 @@
+ #define CEDRUS_CAPABILITY_H264_ENC	BIT(6)
+ #define CEDRUS_CAPABILITY_CACHE_HINTS	BIT(7)
+ #define CEDRUS_CAPABILITY_JPEG_DEC	BIT(8)
++#define CEDRUS_CAPABILITY_JPEG_422_TILED	BIT(9)
+ 
+ /* Largest JPEG frame the decoder accepts (limit from the original RFC). */
+ #define CEDRUS_JPEG_MAX_WIDTH		2048U
+@@ -206,9 +207,10 @@ struct cedrus_variant {
+ 	/* A10/A20 encoder: mode 0xb, blob register layouts, no VE_RESET. */
+ 	bool		enc_a20;
+ 	/*
+-	 * The A10/A20 VE ignores VE_DEC_MPEG_CTRL_JPEG_FORCE_420 and writes 4:2:2
+-	 * and 4:4:4 JPEGs as tiled 4:2:2, twice the chroma that NV12_32L32 has
+-	 * room for, past the end of the CAPTURE buffer.
++	 * The A10/A20 VE ignores VE_DEC_MPEG_CTRL_JPEG_FORCE_420 (measured on the
++	 * A20) and writes 4:2:2 and 4:4:4 JPEGs as tiled 4:2:2, twice the chroma
++	 * that NV12_32L32 has room for, past the end of the CAPTURE buffer. These
++	 * JPEGs need the V4L2_PIX_FMT_CEDRUS_NV16_32L32 CAPTURE format.
+ 	 */
+ 	bool		jpeg_420_only;
+ 	/*
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+index 315bbe3..16c517d 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+@@ -34,6 +34,8 @@
+ #include "cedrus_hw.h"
+ #include "cedrus_regs.h"
+ 
++#include "uapi/cedrus-dec.h"
++
+ int cedrus_engine_enable(struct cedrus_ctx *ctx)
+ {
+ 	u32 reg = 0;
+@@ -149,6 +151,8 @@ void cedrus_dst_format_set(struct cedrus_dev *dev,
+ 
+ 		break;
+ 	case V4L2_PIX_FMT_NV12_32L32:
++	/* JPEG only: the VE takes the chroma layout from the subsampling. */
++	case V4L2_PIX_FMT_CEDRUS_NV16_32L32:
+ 	default:
+ 		reg = VE_PRIMARY_OUT_FMT_TILED_32_NV12;
+ 		cedrus_write(dev, VE_PRIMARY_OUT_FMT, reg);
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c b/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
+index d950d4e..8f5fba4 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
+@@ -16,6 +16,8 @@
+ #include "cedrus_hw.h"
+ #include "cedrus_regs.h"
+ 
++#include "uapi/cedrus-dec.h"
++
+ static enum cedrus_irq_status cedrus_jpeg_irq_status(struct cedrus_ctx *ctx)
+ {
+ 	struct cedrus_dev *dev = ctx->dev;
+@@ -188,9 +190,21 @@ static int cedrus_jpeg_check_header(struct cedrus_ctx *ctx,
+ 		return -EINVAL;
+ 	}
+ 
+-	if (ctx->dev->jpeg_420_only &&
+-	    *subsampling != VE_DEC_MPEG_TRIGGER_CHROMA_FMT_420) {
+-		dev_err_ratelimited(dev, "JPEG: subsampling %06x not supported, only 4:2:0\n",
++	/*
++	 * The A10/A20 VE writes 4:2:0 JPEGs as NV12_32L32, and 4:2:2 and 4:4:4
++	 * JPEGs as V4L2_PIX_FMT_CEDRUS_NV16_32L32, whatever the CAPTURE format:
++	 * only accept the JPEGs that fit it.
++	 */
++	if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_CEDRUS_NV16_32L32) {
++		if (*subsampling != VE_DEC_MPEG_TRIGGER_CHROMA_FMT_422 &&
++		    *subsampling != VE_DEC_MPEG_TRIGGER_CHROMA_FMT_444) {
++			dev_err_ratelimited(dev, "JPEG: subsampling %06x does not fit the 4:2:2 CAPTURE format\n",
++					    index);
++			return -EINVAL;
++		}
++	} else if (ctx->dev->jpeg_420_only &&
++		   *subsampling != VE_DEC_MPEG_TRIGGER_CHROMA_FMT_420) {
++		dev_err_ratelimited(dev, "JPEG: subsampling %06x needs the 4:2:2 CAPTURE format\n",
+ 				    index);
+ 		return -EINVAL;
+ 	}
+@@ -436,9 +450,10 @@ static int cedrus_jpeg_program(struct cedrus_ctx *ctx, struct cedrus_run *run,
+ 	/* Enable appropriate interrupts and components. */
+ 
+ 	reg = VE_DEC_MPEG_CTRL_IRQ_MASK;
+-	if (subsampling == VE_DEC_MPEG_TRIGGER_CHROMA_FMT_422 ||
+-	    subsampling == VE_DEC_MPEG_TRIGGER_CHROMA_FMT_422T ||
+-	    subsampling == VE_DEC_MPEG_TRIGGER_CHROMA_FMT_444)
++	if (ctx->dst_fmt.pixelformat != V4L2_PIX_FMT_CEDRUS_NV16_32L32 &&
++	    (subsampling == VE_DEC_MPEG_TRIGGER_CHROMA_FMT_422 ||
++	     subsampling == VE_DEC_MPEG_TRIGGER_CHROMA_FMT_422T ||
++	     subsampling == VE_DEC_MPEG_TRIGGER_CHROMA_FMT_444))
+ 		reg |= VE_DEC_MPEG_CTRL_JPEG_FORCE_420;
+ 
+ 	cedrus_write(dev, VE_DEC_MPEG_CTRL, reg);
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_video.c b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
+index d9a5385..e9010e9 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_video.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
+@@ -26,6 +26,8 @@
+ #include "cedrus_dec.h"
+ #include "cedrus_hw.h"
+ 
++#include "uapi/cedrus-dec.h"
++
+ #define CEDRUS_DECODE_SRC	BIT(0)
+ #define CEDRUS_DECODE_DST	BIT(1)
+ 
+@@ -85,6 +87,11 @@ static struct cedrus_format cedrus_formats[] = {
+ 		.pixelformat	= V4L2_PIX_FMT_NV12_32L32,
+ 		.directions	= CEDRUS_DECODE_DST,
+ 	},
++	{
++		.pixelformat	= V4L2_PIX_FMT_CEDRUS_NV16_32L32,
++		.directions	= CEDRUS_DECODE_DST,
++		.capabilities	= CEDRUS_CAPABILITY_JPEG_422_TILED,
++	},
+ 	{
+ 		.pixelformat	= V4L2_PIX_FMT_NV21,
+ 		.directions	= CEDRUS_DECODE_DST,
+@@ -106,12 +113,15 @@ static struct cedrus_format cedrus_formats[] = {
+ 
+ /*
+  * The JPEG engine writes its output through the secondary (rotation/scale)
+- * output, which is only set up for NV12, and for the tiled format on the
+- * variants without untiled output.
++ * output, which is only set up for NV12, and for the tiled formats on the
++ * variants without untiled output. The tiled 4:2:2 format is for JPEG only.
+  */
+ static bool cedrus_check_jpeg_dst_format(struct cedrus_ctx *ctx,
+ 					 u32 pixelformat)
+ {
++	if (pixelformat == V4L2_PIX_FMT_CEDRUS_NV16_32L32)
++		return ctx->src_fmt.pixelformat == V4L2_PIX_FMT_JPEG;
++
+ 	if (ctx->src_fmt.pixelformat != V4L2_PIX_FMT_JPEG)
+ 		return true;
+ 
+@@ -199,6 +209,14 @@ void cedrus_prepare_format(struct v4l2_pix_format *pix_fmt)
+ 
+ 		break;
+ 
++	case V4L2_PIX_FMT_CEDRUS_NV16_32L32:
++		/* As NV12_32L32, with a chroma plane of the full height. */
++		bytesperline = ALIGN(width, 32);
++		height = ALIGN(height, 32);
++		sizeimage = 2 * bytesperline * height;
++
++		break;
++
+ 	case V4L2_PIX_FMT_NV12:
+ 	case V4L2_PIX_FMT_NV21:
+ 	case V4L2_PIX_FMT_YUV420:
+@@ -287,6 +305,11 @@ static int cedrus_enum_fmt(struct file *file, struct v4l2_fmtdesc *f,
+ 	if (i < CEDRUS_FORMATS_COUNT) {
+ 		f->pixelformat = cedrus_formats[i].pixelformat;
+ 
++		/* The V4L2 core has no description of driver-private formats. */
++		if (f->pixelformat == V4L2_PIX_FMT_CEDRUS_NV16_32L32)
++			strscpy(f->description, "Y/UV 4:2:2 (32x32 Linear)",
++				sizeof(f->description));
++
+ 		return 0;
+ 	}
+ 
+diff --git a/drivers/staging/media/sunxi/cedrus/uapi/cedrus-dec.h b/drivers/staging/media/sunxi/cedrus/uapi/cedrus-dec.h
+new file mode 100644
+index 0000000..d242912
+--- /dev/null
++++ b/drivers/staging/media/sunxi/cedrus/uapi/cedrus-dec.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * Cedrus Video Engine Driver: decoder uAPI.
++ *
++ * Driver-private pixel formats of the decoded pictures.
++ */
++
++#ifndef _UAPI_CEDRUS_DEC_H_
++#define _UAPI_CEDRUS_DEC_H_
++
++#include <linux/videodev2.h>
++
++/*
++ * Y/CbCr 4:2:2 in 32x32 tiles: the luma plane as in V4L2_PIX_FMT_NV12_32L32,
++ * followed by an interleaved CbCr plane of the same height and tiling (one
++ * chroma row per luma row). Width and height are multiples of 32; the plane
++ * stride is bytesperline. Output of the A10/A20 JPEG decoder for 4:2:2 and
++ * 4:4:4 JPEGs (the VE averages the chroma of 4:4:4 horizontally).
++ *
++ * The A10/A20 JPEG decoder lists this format after V4L2_PIX_FMT_NV12_32L32,
++ * which takes 4:2:0 JPEGs only. A JPEG whose subsampling does not fit the
++ * CAPTURE format completes with V4L2_BUF_FLAG_ERROR, without a source change
++ * event. A client of a 4:2:2 source, such as a UVC camera, selects this format.
++ */
++#define V4L2_PIX_FMT_CEDRUS_NV16_32L32	v4l2_fourcc('S', 'T', '1', '6')
++
++#endif
+-- 
+2.55.0
+

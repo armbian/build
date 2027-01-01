@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Tanix TX6s (Allwinner H616, AXP305): Fast Ethernet through the co-packaged AC200.
+ *
+ * The stock "tanix-tx6s" device tree describes a plain external RMII PHY at MDIO
+ * address 1 and the cable never comes up ("cannot attach to PHY (error: -EINVAL)").
+ * On these boxes the PHY is the EPHY inside the AC200 (Android: node "ac200", I2C3 @0x10,
+ * PWM channel 5, EMAC1 in rmii mode, no PHY reset GPIO). The AC200 acts as an *external*
+ * RMII PHY (it provides the 50 MHz reference clock) that is controlled over I2C, so EMAC1
+ * keeps its normal compatible and no mdio-mux is used (that is the AC300 / H618 scheme).
+ *
+ * Clock: the AC200 needs exactly 24 MHz on its CLK_IN. In the Allwinner PWM driver used by
+ * Armbian a period <= 334 ns selects the 100 MHz source (with clk_bypass_output the pin then
+ * carries 100 MHz and the PHY answers 0x3100 to every MDIO read), while a period > 334 ns
+ * selects the 24 MHz source. pwm-clock insists that clock-frequency == 1e9 / period, so a
+ * 500 ns / 2 MHz pwm-clock is chained to a x12 fixed-factor-clock that makes the AC200 drivers
+ * see 24 MHz (ac200-ephy-ctl sets CLK_SEL when the parent clock is 24 MHz).
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "tanix,tx6s", "allwinner,sun50i-h616";
+
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			ac200_pwm_clk: ac200-clk {
+				compatible = "pwm-clock";
+				#clock-cells = <0>;
+				clock-frequency = <2000000>;
+				pwms = <&pwm 5 500 0>;
+			};
+
+			ac200_clk24: ac200-clk24 {
+				compatible = "fixed-factor-clock";
+				#clock-cells = <0>;
+				clocks = <&ac200_pwm_clk>;
+				clock-mult = <12>;
+				clock-div = <1>;
+			};
+		};
+	};
+
+	fragment@1 {
+		target = <&sid>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			ephy_calib: ephy_calib@2c {
+				reg = <0x2c 0x2>;
+			};
+
+			ac200_bg: ac200_bg@30 {
+				reg = <0x30 0x2>;
+			};
+		};
+	};
+
+	fragment@2 {
+		target = <&pwm>;
+		__overlay__ {
+			status = "okay";
+		};
+	};
+
+	fragment@3 {
+		target = <&pwm5>;
+		__overlay__ {
+			pinctrl-names = "default";
+			pinctrl-0 = <&pwm5_pin>;
+			clk_bypass_output = <0x1>;
+			status = "okay";
+		};
+	};
+
+	fragment@4 {
+		target = <&i2c3>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&i2c3_pa_pins>;
+			status = "okay";
+
+			ac200: mfd@10 {
+				compatible = "x-powers,ac200";
+				reg = <0x10>;
+				clocks = <&ac200_clk24>;
+				nvmem-cells = <&ac200_bg>;
+				nvmem-cell-names = "bandgap";
+
+				ac200_ephy_ctl: syscon {
+					compatible = "x-powers,ac200-ephy-ctl";
+					nvmem-cells = <&ephy_calib>;
+					nvmem-cell-names = "calibration";
+					#clock-cells = <0>;
+					#reset-cells = <0>;
+					phy-mode = "rmii";
+					phy-address = <1>;
+					x-powers,led-polarity = <1>;
+					status = "okay";
+				};
+			};
+		};
+	};
+
+	/* Re-use the PHY node of the base DT (rmii_phy = ethernet-phy@1); do not disable it. */
+	fragment@5 {
+		target = <&rmii_phy>;
+		__overlay__ {
+			compatible = "ethernet-phy-id0044.1400",
+				     "ethernet-phy-ieee802.3-c22";
+			clocks = <&ac200_ephy_ctl>;
+			resets = <&ac200_ephy_ctl>;
+			reset-names = "phy";
+		};
+	};
+};

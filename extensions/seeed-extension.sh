@@ -41,7 +41,7 @@ fi
 # inventory runs many config dumps in parallel; a real git fetch here has no tree
 # to feed yet and races on the global git config (`git config --global --add
 # safe.directory ...` -> exit 128), which then breaks the whole inventory -- the
-# same reason other extensions (e.g. sophgo-sg200x-aic8800, gateway-dk-ask) skip
+# same reason other extensions (e.g. sophgo-sg200x-camera, gateway-dk-ask) skip
 # fetching in this mode. Reuse the cached clone if one is present so the config
 # dump still sees the extension; with no cache yet, skip it for the dump. The
 # repo is fetched for real on an actual build.

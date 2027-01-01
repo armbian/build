@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liuyuxuan <1753913274@qq.com>
+Date: Thu, 31 Dec 2026 16:50:07 +0800
+Subject: pinctrl: nexell: serialize GPIO IRQ bank register RMW with raw
+ spinlock
+
+On Nexell S5P6818 / S5P4418, each 32-pin GPIO bank shares plain read-write
+interrupt registers (GPIO_INT_ENB at +0x10, GPIO_INT_DET at +0x3c,
+GPIO_INT_OUT at +0x04, GPIO_INT_MODE0/1, GPIO_INT_ALT) with no atomic
+set/clear registers.
+
+All GPIO lines are mapped via handle_level_irq(), so every threaded IRQ on
+a bank invokes irq_gpio_mask() in hardirq and irq_gpio_unmask() when the
+IRQ thread finishes. Because distinct pins in the same bank have separate
+irq_desc locks, irq_gpio_mask(), irq_gpio_unmask(), irq_gpio_enable(),
+irq_gpio_disable(), and irq_gpio_set_type() currently perform unlocked
+read-modify-write sequences against the same bank registers across SMP
+cores.
+
+This was observed on NanoPi M3 (8-core S5P6818) when a GPIO edge IRQ on
+GPIOC14 ran concurrently with on-board Wi-Fi brcmf_oob_intr on GPIOC17:
+after ~3000 edges, GPIOC+0x10 (INTENB) still had bit 14 set (0x00024000)
+while GPIOC+0x3c (DETENB) lost bit 14 (0x00020000), permanently silencing
+the GPIOC14 interrupt until re-requested.
+
+struct nexell_pin_bank already defines a per-bank lock (slock) that was
+initialized in nexell_pinctrl_get_soc_data() but never acquired. Convert
+bank->slock to raw_spinlock_t (required inside irq_chip callbacks under
+desc->lock) and guard the shared bank register RMW sequences with
+raw_spin_lock_irqsave() / raw_spin_unlock_irqrestore().
+
+Signed-off-by: liuyuxuan <1753913274@qq.com>
+---
+ drivers/pinctrl/nexell/pinctrl-nexell.c  |  2 +-
+ drivers/pinctrl/nexell/pinctrl-nexell.h  |  2 +-
+ drivers/pinctrl/nexell/pinctrl-s5pxx18.c | 18 ++++++++++++++++++
+ 3 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/pinctrl/nexell/pinctrl-nexell.c b/drivers/pinctrl/nexell/pinctrl-nexell.c
+index f210836..ceea1c8 100644
+--- a/drivers/pinctrl/nexell/pinctrl-nexell.c
++++ b/drivers/pinctrl/nexell/pinctrl-nexell.c
+@@ -980,7 +980,7 @@ nexell_pinctrl_get_soc_data(struct nexell_pinctrl_drv_data *d,
+ 
+ 	bank = ctrl->pin_banks;
+ 	for (i = 0; i < ctrl->nr_banks; ++i, ++bank) {
+-		spin_lock_init(&bank->slock);
++		raw_spin_lock_init(&bank->slock);
+ 		bank->drvdata = d;
+ 		bank->pin_base = ctrl->nr_pins;
+ 		ctrl->nr_pins += bank->nr_pins;
+diff --git a/drivers/pinctrl/nexell/pinctrl-nexell.h b/drivers/pinctrl/nexell/pinctrl-nexell.h
+index 9c8dc4e..2aa9716 100644
+--- a/drivers/pinctrl/nexell/pinctrl-nexell.h
++++ b/drivers/pinctrl/nexell/pinctrl-nexell.h
+@@ -130,7 +130,7 @@ struct nexell_pin_bank {
+ 	struct gpio_chip gpio_chip;
+ 	struct pinctrl_gpio_range grange;
+ 	struct nexell_irq_chip *irq_chip;
+-	spinlock_t slock;
++	raw_spinlock_t slock;
+ };
+ 
+ /**
+diff --git a/drivers/pinctrl/nexell/pinctrl-s5pxx18.c b/drivers/pinctrl/nexell/pinctrl-s5pxx18.c
+index e9e2d3f..b5c6791 100644
+--- a/drivers/pinctrl/nexell/pinctrl-s5pxx18.c
++++ b/drivers/pinctrl/nexell/pinctrl-s5pxx18.c
+@@ -1528,13 +1528,16 @@ static void irq_gpio_mask(struct irq_data *irqd)
+ 	struct nexell_pin_bank *bank = irq_data_get_irq_chip_data(irqd);
+ 	int bit = (int)(irqd->hwirq);
+ 	void __iomem *base = bank->virt_base;
++	unsigned long flags;
+ 
+ 	pr_debug("%s: gpio irq=%d, %s.%d\n", __func__, bank->irq, bank->name,
+ 		 bit);
+ 
+ 	/* mask:irq disable */
++	raw_spin_lock_irqsave(&bank->slock, flags);
+ 	writel(readl(base + GPIO_INT_ENB) & ~(1 << bit), base + GPIO_INT_ENB);
+ 	writel(readl(base + GPIO_INT_DET) & ~(1 << bit), base + GPIO_INT_DET);
++	raw_spin_unlock_irqrestore(&bank->slock, flags);
+ }
+ 
+ static void irq_gpio_unmask(struct irq_data *irqd)
+@@ -1542,14 +1545,17 @@ static void irq_gpio_unmask(struct irq_data *irqd)
+ 	struct nexell_pin_bank *bank = irq_data_get_irq_chip_data(irqd);
+ 	int bit = (int)(irqd->hwirq);
+ 	void __iomem *base = bank->virt_base;
++	unsigned long flags;
+ 
+ 	pr_debug("%s: gpio irq=%d, %s.%d\n", __func__, bank->irq, bank->name,
+ 		 bit);
+ 
+ 	/* unmask:irq enable */
++	raw_spin_lock_irqsave(&bank->slock, flags);
+ 	writel(readl(base + GPIO_INT_ENB) | (1 << bit), base + GPIO_INT_ENB);
+ 	writel(readl(base + GPIO_INT_DET) | (1 << bit), base + GPIO_INT_DET);
+ 	ARM_DMB();
++	raw_spin_unlock_irqrestore(&bank->slock, flags);
+ }
+ 
+ static int irq_gpio_set_type(struct irq_data *irqd, unsigned int type)
+@@ -1557,6 +1563,7 @@ static int irq_gpio_set_type(struct irq_data *irqd, unsigned int type)
+ 	struct nexell_pin_bank *bank = irq_data_get_irq_chip_data(irqd);
+ 	int bit = (int)(irqd->hwirq);
+ 	void __iomem *base = bank->virt_base;
++	unsigned long flags;
+ 	u32 val, alt;
+ 	ulong reg;
+ 
+@@ -1593,6 +1600,8 @@ static int irq_gpio_set_type(struct irq_data *irqd, unsigned int type)
+ 	 * must change mode to gpio to use gpio interrupt
+ 	 */
+ 
++	raw_spin_lock_irqsave(&bank->slock, flags);
++
+ 	/* gpio out : output disable */
+ 	writel(readl(base + GPIO_INT_OUT) & ~(1 << bit), base + GPIO_INT_OUT);
+ 
+@@ -1612,6 +1621,9 @@ static int irq_gpio_set_type(struct irq_data *irqd, unsigned int type)
+ 	alt = nx_soc_gpio_get_altnum(bank->grange.pin_base + bit);
+ 	val |= alt << ((bit & 0xf) * 2);
+ 	writel(val, (void *)reg);
++
++	raw_spin_unlock_irqrestore(&bank->slock, flags);
++
+ 	pr_debug("%s: set func to gpio. alt:%d, base:%d, bit:%d\n", __func__,
+ 		 alt, bank->grange.pin_base, bit);
+ 
+@@ -1623,13 +1635,16 @@ static void irq_gpio_enable(struct irq_data *irqd)
+ 	struct nexell_pin_bank *bank = irq_data_get_irq_chip_data(irqd);
+ 	int bit = (int)(irqd->hwirq);
+ 	void __iomem *base = bank->virt_base;
++	unsigned long flags;
+ 
+ 	pr_debug("%s: gpio irq=%d, %s.%d\n", __func__, bank->irq, bank->name,
+ 		 bit);
+ 
+ 	/* unmask:irq enable */
++	raw_spin_lock_irqsave(&bank->slock, flags);
+ 	writel(readl(base + GPIO_INT_ENB) | (1 << bit), base + GPIO_INT_ENB);
+ 	writel(readl(base + GPIO_INT_DET) | (1 << bit), base + GPIO_INT_DET);
++	raw_spin_unlock_irqrestore(&bank->slock, flags);
+ }
+ 
+ static void irq_gpio_disable(struct irq_data *irqd)
+@@ -1637,13 +1652,16 @@ static void irq_gpio_disable(struct irq_data *irqd)
+ 	struct nexell_pin_bank *bank = irq_data_get_irq_chip_data(irqd);
+ 	int bit = (int)(irqd->hwirq);
+ 	void __iomem *base = bank->virt_base;
++	unsigned long flags;
+ 
+ 	pr_debug("%s: gpio irq=%d, %s.%d\n", __func__, bank->irq, bank->name,
+ 		 bit);
+ 
+ 	/* mask:irq disable */
++	raw_spin_lock_irqsave(&bank->slock, flags);
+ 	writel(readl(base + GPIO_INT_ENB) & ~(1 << bit), base + GPIO_INT_ENB);
+ 	writel(readl(base + GPIO_INT_DET) & ~(1 << bit), base + GPIO_INT_DET);
++	raw_spin_unlock_irqrestore(&bank->slock, flags);
+ }
+ 
+ /*

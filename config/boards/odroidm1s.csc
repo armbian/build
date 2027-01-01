@@ -11,8 +11,6 @@ BOOT_FDT_FILE="rockchip/rk3566-odroid-m1s.dtb"
 SRC_EXTLINUX="no"
 ASOUND_STATE="asound.state.station-m2"
 IMAGE_PARTITION_TABLE="gpt"
-FULL_DESKTOP="yes"
-BOOT_LOGO="desktop"
 
 # Mainline U-Boot
 function post_family_config__odroid_m1s_use_mainline_uboot() {

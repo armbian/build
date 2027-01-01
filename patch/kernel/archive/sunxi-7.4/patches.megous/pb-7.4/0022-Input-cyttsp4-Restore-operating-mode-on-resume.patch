@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ondrej Jirman <megi@xff.cz>
+Date: Fri, 30 Oct 2026 11:11:00 +0100
+Subject: Input: cyttsp4 - Restore operating mode on resume
+
+After the hard reset the application firmware comes up in sysinfo
+mode (HST_MODE 0x94), and resume left it there, so the touchscreen
+reported nothing after a suspend to RAM.  Switch it to operating
+mode as probe does after reading sysinfo.
+
+The IRQ that fires while the chip is still in its internal reset
+NAKs the HST_MODE read; treat that as cyttsp4_wait_for_fw() does
+rather than as an error.
+
+Signed-off-by: Ondrej Jirman <megi@xff.cz>
+---
+ drivers/input/touchscreen/cyttsp4.c | 24 +++++++++-
+ 1 file changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/input/touchscreen/cyttsp4.c b/drivers/input/touchscreen/cyttsp4.c
+index 111111111111..222222222222 100644
+--- a/drivers/input/touchscreen/cyttsp4.c
++++ b/drivers/input/touchscreen/cyttsp4.c
+@@ -135,6 +135,12 @@ struct cyttsp4 {
+ 	 */
+ 	bool ready;
+ 
++	/*
++	 * Set across a hard reset and the wait for the application
++	 * firmware, when the chip NAKs while it is in its internal reset.
++	 */
++	bool booting;
++
+ 	u32 max_x;
+ 	u32 max_y;
+ 	u32 max_p;
+@@ -682,8 +688,15 @@ static irqreturn_t cyttsp4_irq(int irq, void *dev_id)
+ 	ret = cyttsp4_read(ts, CY_REG_HST_MODE, &hst_mode, 1);
+ 	if (ret) {
+ 		mutex_unlock(&ts->hst_lock);
+-		dev_err_ratelimited(&ts->client->dev,
+-				    "IRQ: HST_MODE read failed: %d\n", ret);
++		/* Not ready yet, as for cyttsp4_wait_for_fw(). */
++		if (READ_ONCE(ts->booting))
++			dev_dbg(&ts->client->dev,
++				"IRQ: HST_MODE read failed: %d (booting)\n",
++				ret);
++		else
++			dev_err_ratelimited(&ts->client->dev,
++					    "IRQ: HST_MODE read failed: %d\n",
++					    ret);
+ 		return IRQ_HANDLED;
+ 	}
+ 	if (!(hst_mode & CY_HST_MODE_CHANGE)) {
+@@ -892,9 +905,11 @@ static int cyttsp4_power_on(struct cyttsp4 *ts)
+ 		}
+ 		msleep(10);
+ 	}
++	WRITE_ONCE(ts->booting, true);
+ 	cyttsp4_hard_reset(ts);
+ 
+ 	ret = cyttsp4_wait_for_fw(ts);
++	WRITE_ONCE(ts->booting, false);
+ 	if (ret) {
+ 		dev_err(dev,
+ 			"timeout waiting for application firmware (%d)\n", ret);
+@@ -948,8 +963,13 @@ static int cyttsp4_resume(struct device *dev)
+ 	dev_dbg(dev, "resume\n");
+ 	mutex_lock(&ts->lock);
+ 	enable_irq(ts->client->irq);
++	WRITE_ONCE(ts->booting, true);
+ 	cyttsp4_hard_reset(ts);
+ 	ret = cyttsp4_wait_for_fw(ts);
++	WRITE_ONCE(ts->booting, false);
++	/* The application firmware starts in sysinfo mode. */
++	if (!ret)
++		ret = cyttsp4_switch_mode(ts, CY_HST_OPERATE);
+ 	if (ret)
+ 		dev_warn(dev, "firmware not ready after resume: %d\n", ret);
+ 	ts->suspended = false;
+-- 
+Armbian
+

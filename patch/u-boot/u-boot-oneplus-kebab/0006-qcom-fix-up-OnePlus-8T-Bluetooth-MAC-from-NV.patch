@@ -1,0 +1,115 @@
+Subject: [PATCH] arm: qcom: fix up the OnePlus 8T Bluetooth MAC from modem NV
+
+Read the per-device Bluetooth device address (NV item 447) from the
+mdm_oem_dycnvbk partition on UFS and pass it to Linux as local-bd-address
+in the qcom,qca6390-bt node. The QCA6390 NVM reports a placeholder
+address, so without this property the controller stays unconfigured and
+BlueZ cannot use it. A missing or invalid address must not block boot.
+
+diff --git a/arch/arm/mach-snapdragon/of_fixup.c b/arch/arm/mach-snapdragon/of_fixup.c
+--- a/arch/arm/mach-snapdragon/of_fixup.c
++++ b/arch/arm/mach-snapdragon/of_fixup.c
+@@ -346,6 +346,94 @@
+ 	return -ENOENT;
+ }
+ 
++static int kebab_read_bt_mac(u8 *mac)
++{
++	ALLOC_CACHE_ALIGN_BUFFER(u8, buf, SZ_4K);
++	struct blk_desc *desc, *nv = NULL;
++	struct disk_partition info = {};
++	struct udevice *dev;
++	unsigned long count;
++	unsigned int blocks, i;
++	u8 mac_be[ETH_ALEN];
++	int index, part = 0, ret;
++	size_t p;
++
++	/* The board's preboot already scanned the UFS LUNs. */
++	for (ret = blk_first_device(UCLASS_SCSI, &dev); !ret;
++	     ret = blk_next_device(&dev)) {
++		if (!dev->parent->parent ||
++		    device_get_uclass_id(dev->parent->parent) != UCLASS_UFS)
++			continue;
++		desc = dev_get_uclass_plat(dev);
++		/*
++		 * The modem NV backup is a raw OEMNVBK partition, not a
++		 * filesystem.  Item 447 is the Bluetooth device address.
++		 */
++		index = part_get_info_by_name(desc, "mdm_oem_dycnvbk", &info);
++		if (index < 1)
++			continue;
++		if (nv)
++			return -EINVAL;
++		nv = desc;
++		part = index;
++	}
++	if (!nv)
++		return -ENOENT;
++	/* Scanning other UFS LUNs overwrites the partition info. */
++	ret = part_get_info(nv, part, &info);
++	if (ret)
++		return ret;
++	if (!info.blksz || info.blksz > SZ_4K || SZ_4K % info.blksz)
++		return -ENOENT;
++
++	blocks = SZ_4K / info.blksz;
++	count = blk_dread(nv, info.start, blocks, buf);
++	if (count != blocks)
++		return -EIO;
++
++	/* Each record has a 4-byte length, prefix, ID, length and data. */
++	for (p = 8; p + 10 <= SZ_4K; p++) {
++		u16 id = buf[p] | buf[p + 1] << 8;
++		u16 len = buf[p + 2] | buf[p + 3] << 8;
++		u32 rec_len;
++
++		if (id != 447 || len != ETH_ALEN)
++			continue;
++		rec_len = buf[p - 8] | buf[p - 7] << 8 |
++			  buf[p - 6] << 16 | buf[p - 5] << 24;
++		if (rec_len != 12 + ETH_ALEN)
++			continue;
++		memcpy(mac, buf + p + 4, ETH_ALEN);
++		for (i = 0; i < ETH_ALEN; i++)
++			mac_be[i] = mac[ETH_ALEN - 1 - i];
++		if (!is_valid_ethaddr(mac_be))
++			return -EINVAL;
++		return 0;
++	}
++	return -ENOENT;
++}
++
++static void kebab_fixup_bt_mac(void *blob)
++{
++	const u8 *prop;
++	u8 bdaddr[ETH_ALEN];
++	int bt_node, prop_len, ret;
++
++	bt_node = fdt_node_offset_by_compatible(blob, -1, "qcom,qca6390-bt");
++	if (bt_node < 0)
++		return;
++	prop = fdt_getprop(blob, bt_node, "local-bd-address", &prop_len);
++	if (prop && prop_len == ETH_ALEN)
++		return;
++
++	ret = kebab_read_bt_mac(bdaddr);
++	if (!ret)
++		ret = fdt_setprop(blob, bt_node, "local-bd-address", bdaddr,
++				  sizeof(bdaddr));
++	if (ret)
++		debug("Kebab: could not provide Bluetooth MAC (%d)\n", ret);
++}
++
+ int ft_board_setup(void *blob, struct bd_info __maybe_unused *bd)
+ {
+ 	const u8 *addr;
+@@ -355,6 +443,8 @@
+ 	if (!IS_ENABLED(CONFIG_SCSI) || !IS_ENABLED(CONFIG_FS_EXT4) ||
+ 	    fdt_node_check_compatible(blob, 0, "oneplus,kebab"))
+ 		return 0;
++
++	kebab_fixup_bt_mac(blob);
+ 
+ 	node = fdt_node_offset_by_compatible(blob, -1, "pci17cb,1101");
+ 	if (node < 0)

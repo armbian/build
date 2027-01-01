@@ -15,14 +15,8 @@ function check_and_install_docker_daemon() {
 	if [[ "${1}" == docker && -f /etc/debian_version && -z "$(command -v docker)" ]]; then
 		DOCKER_BINARY="docker-ce"
 
-		# add exception for Ubuntu Focal until Docker provides dedicated binary
 		codename=$(cat /etc/os-release | grep VERSION_CODENAME | cut -d"=" -f2)
 		codeid=$(cat /etc/os-release | grep ^NAME | cut -d"=" -f2 | awk '{print tolower($0)}' | tr -d '"' | awk '{print $1}')
-		[[ "${codename}" == "debbie" ]] && codename="buster" && codeid="debian"
-		[[ "${codename}" == "ulyana" || "${codename}" == "jammy" ]] && codename="focal" && codeid="ubuntu"
-
-		# different binaries for some. TBD. Need to check for all others
-		[[ "${codename}" =~ focal|hirsute ]] && DOCKER_BINARY="docker containerd docker.io"
 
 		display_alert "Docker not installed." "Installing" "Info"
 		sudo bash -c "echo \"deb [arch=$(dpkg --print-architecture)] https://download.docker.com/linux/${codeid} ${codename} stable\" > /etc/apt/sources.list.d/docker.list"
@@ -587,6 +581,16 @@ function docker_cli_prepare_launch() {
 		"--env" "OCI_PATH=${OCI_PATH:-}"
 		"--env" "OCI_GIT_PATH=${OCI_GIT_PATH:-}"
 	)
+
+	# The git proxy also serves the github.com URLs that are written out in full.
+	# The host does this in ~/.gitconfig, which the container does not see.
+	if [[ -n "${GITPROXY_ADDRESS:-}" ]]; then
+		DOCKER_ARGS+=(
+			"--env" "GIT_CONFIG_COUNT=1"
+			"--env" "GIT_CONFIG_KEY_0=url.${GITPROXY_ADDRESS%/}/.insteadOf"
+			"--env" "GIT_CONFIG_VALUE_0=https://github.com/"
+		)
+	fi
 
 	# Pass in host DNS server so container can resolve hostnames on proxy
 	declare _dns_resolv_file="/etc/resolv.conf"

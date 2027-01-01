@@ -69,22 +69,35 @@ function post_family_tweaks__lenovo-y700-gen4_packages() {
 	esac
 
 	local version="0.5.2"
+	# SHA-256 of the SHA256SUMS file of that release; it covers the packages.
+	local sums_sha256="45d747cc9aaa8b762d68826eade8355cc78d48851cb511849ff196298700f2a2"
 	local base_url="${GITHUB_SOURCE}/retro98boy/lenovo-elden-sensors/releases/download/v${version}"
 	local cache_dir="${SRC}/cache/download/lenovo-elden-sensors"
 	local -a pkgs=(lenovo-elden-sensors lenovo-elden-charge lenovo-elden-tools)
+	# GITHUB_SOURCE may be http: what arrives is checked against sums_sha256.
+	local -a fetch=(curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 --proto-redir '=https')
 
 	mkdir -p "${cache_dir}"
-	local pkg filename url deb
+	local sums
+	sums="$(mktemp "${cache_dir}/SHA256SUMS.XXXXXX")"
+	run_host_command_logged "${fetch[@]}" --output "${sums}" "${base_url}/SHA256SUMS"
+	echo "${sums_sha256}  ${sums}" | sha256sum -c --status ||
+		exit_with_error "Checksum mismatch" "${base_url}/SHA256SUMS"
+
+	local pkg filename url deb digest
 	for pkg in "${pkgs[@]}"; do
 		filename="${pkg}_${version}.${RELEASE}_arm64.deb"
 		url="${base_url}/${filename}"
 		deb="$(mktemp "${cache_dir}/${pkg}.XXXXXX.deb")"
-		run_host_command_logged curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 \
-			--proto '=https' --proto-redir '=https' \
-			--output "${deb}" "${url}"
+		run_host_command_logged "${fetch[@]}" --output "${deb}" "${url}"
+		# GitHub has a "." in the file name where SHA256SUMS has the "~" of the version.
+		digest="$(awk -v name="${pkg}_${version}~${RELEASE}_arm64.deb" '$2 == name { print $1 }' "${sums}")"
+		echo "${digest}  ${deb}" | sha256sum -c --status ||
+			exit_with_error "Checksum mismatch" "${url}"
 		install_deb_chroot "${deb}"
 		rm -f "${deb}" "${SDCARD}/root/$(basename "${deb}")"
 	done
+	rm -f "${sums}"
 	do_with_retries 3 chroot_sdcard_apt_get_install fonts-noto-cjk
 }
 

@@ -1,0 +1,272 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gahingwoo <gahing@gahingwoo.com>
+Date: Thu, 24 Dec 2026 10:00:00 +1300
+Subject: input: joystick: gameforce-joypad: fix settings and input handling
+
+- Refuse a deadzone at or above the axis maximum. The scaling divides by
+  the difference, so it could divide by zero.
+- Refuse a poll interval of 0. It would run the poll work without a pause.
+- Make fuzz, flat and scale read only. They are only used when the device
+  is registered, so writing them had no effect.
+- Report every button once after open. A button released while the device
+  was closed stayed pressed.
+- Tell an ADC error from a reading of 0. A reading of 0 at the end of a
+  stick froze both of its axes.
+- Apply the deadzone to each trigger alone. They were handled as the two
+  axes of one stick, so one trigger changed the value of the other.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+ drivers/input/joystick/gameforce-joypad.c | 141 +++++-----
+ 1 file changed, 55 insertions(+), 86 deletions(-)
+
+diff --git a/drivers/input/joystick/gameforce-joypad.c b/drivers/input/joystick/gameforce-joypad.c
+index 111111111111..222222222222 100644
+--- a/drivers/input/joystick/gameforce-joypad.c
++++ b/drivers/input/joystick/gameforce-joypad.c
+@@ -73,12 +73,14 @@
+ 
+ static int joypad_adc_read(struct joypad *joypad, struct bt_adc *adc)
+ {
+-	int value;
++	int value, ret;
+ 
+-	if (iio_read_channel_processed(joypad->adc_ch[adc->channel], &value) < 0)
+-		return 0;
++	ret = iio_read_channel_processed(joypad->adc_ch[adc->channel], &value);
++	if (ret < 0)
++		return ret;
+ 
+-	return value * adc->scale;
++	adc->value = value * adc->scale;
++	return 0;
+ }
+ 
+ /* SYSFS ATTRIBUTES */
+@@ -94,6 +96,9 @@
+ 	ret = kstrtouint(buf, 10, &val);
+ 	if (ret)
+ 		return ret;
++	/* 0 would run the poll work without a pause */
++	if (!val)
++		return -EINVAL;
+ 
+ 	mutex_lock(&joypad->lock);
+ 	joypad->poll_interval = val;
+@@ -113,26 +118,6 @@
+ }
+ static DEVICE_ATTR(poll_interval, 0644, joypad_show_poll_interval, joypad_store_poll_interval);
+ 
+-static ssize_t joypad_store_adc_fuzz(struct device *dev,
+-				     struct device_attribute *attr,
+-				     const char *buf, size_t count)
+-{
+-	struct joypad *joypad = dev_get_drvdata(dev);
+-	int val, ret;
+-
+-	ret = kstrtoint(buf, 10, &val);
+-	if (ret)
+-		return ret;
+-	if (val < 0 || val >= 1800)
+-		return -EINVAL;
+-
+-	mutex_lock(&joypad->lock);
+-	joypad->bt_adc_fuzz = val;
+-	mutex_unlock(&joypad->lock);
+-
+-	return count;
+-}
+-
+ static ssize_t joypad_show_adc_fuzz(struct device *dev,
+ 				    struct device_attribute *attr, char *buf)
+ {
+@@ -140,25 +125,7 @@
+ 
+ 	return sysfs_emit(buf, "%d\n", joypad->bt_adc_fuzz);
+ }
+-static DEVICE_ATTR(adc_fuzz, 0644, joypad_show_adc_fuzz, joypad_store_adc_fuzz);
+-
+-static ssize_t joypad_store_adc_flat(struct device *dev,
+-				     struct device_attribute *attr,
+-				     const char *buf, size_t count)
+-{
+-	struct joypad *joypad = dev_get_drvdata(dev);
+-	int val, ret;
+-
+-	ret = kstrtoint(buf, 10, &val);
+-	if (ret)
+-		return ret;
+-
+-	mutex_lock(&joypad->lock);
+-	joypad->bt_adc_flat = val;
+-	mutex_unlock(&joypad->lock);
+-
+-	return count;
+-}
++static DEVICE_ATTR(adc_fuzz, 0444, joypad_show_adc_fuzz, NULL);
+ 
+ static ssize_t joypad_show_adc_flat(struct device *dev,
+ 				    struct device_attribute *attr, char *buf)
+@@ -167,25 +134,7 @@
+ 
+ 	return sysfs_emit(buf, "%d\n", joypad->bt_adc_flat);
+ }
+-static DEVICE_ATTR(adc_flat, 0644, joypad_show_adc_flat, joypad_store_adc_flat);
+-
+-static ssize_t joypad_store_adc_scale(struct device *dev,
+-				      struct device_attribute *attr,
+-				      const char *buf, size_t count)
+-{
+-	struct joypad *joypad = dev_get_drvdata(dev);
+-	int val, ret;
+-
+-	ret = kstrtoint(buf, 10, &val);
+-	if (ret)
+-		return ret;
+-
+-	mutex_lock(&joypad->lock);
+-	joypad->bt_adc_scale = val;
+-	mutex_unlock(&joypad->lock);
+-
+-	return count;
+-}
++static DEVICE_ATTR(adc_flat, 0444, joypad_show_adc_flat, NULL);
+ 
+ static ssize_t joypad_show_adc_scale(struct device *dev,
+ 				     struct device_attribute *attr, char *buf)
+@@ -194,7 +143,13 @@
+ 
+ 	return sysfs_emit(buf, "%d\n", joypad->bt_adc_scale);
+ }
+-static DEVICE_ATTR(adc_scale, 0644, joypad_show_adc_scale, joypad_store_adc_scale);
++static DEVICE_ATTR(adc_scale, 0444, joypad_show_adc_scale, NULL);
++
++/* The deadzone scaling divides by (axis maximum - deadzone) */
++static bool joypad_deadzone_valid(struct joypad *joypad, int deadzone)
++{
++	return deadzone >= 0 && deadzone < joypad->adcs[0].max;
++}
+ 
+ static ssize_t joypad_store_adc_deadzone(struct device *dev,
+ 					 struct device_attribute *attr,
+@@ -207,6 +162,9 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (!joypad_deadzone_valid(joypad, val))
++		return -EINVAL;
++
+ 	mutex_lock(&joypad->lock);
+ 	joypad->bt_adc_deadzone = val;
+ 	mutex_unlock(&joypad->lock);
+@@ -270,8 +228,7 @@
+ 		for (nbtn = 0; nbtn < joypad->chan_count; nbtn++) {
+ 			struct bt_adc *adc = &joypad->adcs[nbtn];
+ 
+-			adc->value = joypad_adc_read(joypad, adc);
+-			if (!adc->value) {
++			if (joypad_adc_read(joypad, adc)) {
+ 				dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
+ 					__func__, nbtn);
+ 				continue;
+@@ -315,6 +272,19 @@
+ 
+ /* INPUT POLLING CALLBACKS */
+ 
++static int joypad_apply_deadzone(struct joypad *joypad, struct bt_adc *adc, int mag)
++{
++	int deadzone = joypad->bt_adc_deadzone;
++
++	if (!deadzone)
++		return adc->value;
++	if (mag <= deadzone)
++		return 0;
++
++	return (((adc->max * adc->value) / mag) * (mag - deadzone)) /
++	       (adc->max - deadzone);
++}
++
+ static void joypad_gpio_check(struct input_dev *input)
+ {
+ 	struct joypad *joypad = input_get_drvdata(input);
+@@ -347,36 +317,30 @@
+ 		struct bt_adc *adcy = &joypad->adcs[nbtn + 1];
+ 		int valx, valy;
+ 
+-		adcx->value = joypad_adc_read(joypad, adcx);
+-		if (!adcx->value) {
++		if (joypad_adc_read(joypad, adcx)) {
+ 			dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
+ 					    __func__, nbtn);
+ 			continue;
+ 		}
+ 		adcx->value -= adcx->cal;
+ 
+-		adcy->value = joypad_adc_read(joypad, adcy);
+-		if (!adcy->value) {
++		if (joypad_adc_read(joypad, adcy)) {
+ 			dev_err_ratelimited(joypad->dev, "%s : saradc channels[%d]!\n",
+ 					    __func__, nbtn + 1);
+ 			continue;
+ 		}
+ 		adcy->value -= adcy->cal;
+ 
+-		/* Scaled Radial Deadzone */
+-		mag = int_sqrt((adcx->value * adcx->value) + (adcy->value * adcy->value));
+-		if (joypad->bt_adc_deadzone) {
+-			if (mag <= joypad->bt_adc_deadzone) {
+-				adcx->value = 0;
+-				adcy->value = 0;
+-			} else {
+-				adcx->value = (((adcx->max * adcx->value) / mag) *
+-					       (mag - joypad->bt_adc_deadzone)) /
+-					      (adcx->max - joypad->bt_adc_deadzone);
+-				adcy->value = (((adcy->max * adcy->value) / mag) *
+-					       (mag - joypad->bt_adc_deadzone)) /
+-					      (adcy->max - joypad->bt_adc_deadzone);
+-			}
++		if (adcx->report_type == ABS_Z) {
++			/* Two separate triggers, not the two axes of a stick */
++			adcx->value = joypad_apply_deadzone(joypad, adcx, abs(adcx->value));
++			adcy->value = joypad_apply_deadzone(joypad, adcy, abs(adcy->value));
++		} else {
++			/* Scaled Radial Deadzone */
++			mag = int_sqrt((adcx->value * adcx->value) +
++				       (adcy->value * adcy->value));
++			adcx->value = joypad_apply_deadzone(joypad, adcx, mag);
++			adcy->value = joypad_apply_deadzone(joypad, adcy, mag);
+ 		}
+ 
+ 		/* ADC data tuning */
+@@ -424,13 +388,13 @@
+ 
+ 	for (nbtn = 0; nbtn < joypad->bt_gpio_count; nbtn++) {
+ 		struct bt_gpio *gpio = &joypad->gpios[nbtn];
+-		gpio->old_value = 0;
++		/* Report the level once, a button may have changed while closed */
++		gpio->old_value = -1;
+ 	}
+ 	for (nbtn = 0; nbtn < joypad->chan_count; nbtn++) {
+ 		struct bt_adc *adc = &joypad->adcs[nbtn];
+ 
+-		adc->value = joypad_adc_read(joypad, adc);
+-		if (!adc->value) {
++		if (joypad_adc_read(joypad, adc)) {
+ 			dev_err(joypad->dev, "%s : saradc channels[%d]!\n",
+ 				__func__, nbtn);
+ 			continue;
+@@ -723,6 +687,11 @@
+ 	if (error)
+ 		return error;
+ 
++	if (!joypad_deadzone_valid(joypad, joypad->bt_adc_deadzone)) {
++		dev_err(dev, "invalid deadzone %d\n", joypad->bt_adc_deadzone);
++		return -EINVAL;
++	}
++
+ 	error = joypad_iochannel_setup(dev, joypad);
+ 	if (error)
+ 		return error;
+-- 
+Armbian
+

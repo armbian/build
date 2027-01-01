@@ -7,9 +7,7 @@ INTRODUCED="2018"
 BOOTCONFIG="nanopi-m4-rk3399_defconfig"
 KERNEL_TARGET="current,edge"
 KERNEL_TEST_TARGET="current"
-FULL_DESKTOP="yes"
 ASOUND_STATE="asound.state.rt5651"
-BOOT_LOGO="desktop"
 BOOTBRANCH_BOARD="tag:v2026.10"
 BOOTPATCHDIR="v2026.10"
 BOOT_SCENARIO="binman-atf-mainline"
@@ -17,7 +15,7 @@ BOOT_SCENARIO="binman-atf-mainline"
 
 function post_family_config__nanopim4_atf() {
 	display_alert "$BOARD" "u-boot: TF-A lts-v2.14.11" "info"
-	declare -g ATFSOURCE="https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git"
+	declare -g ATFSOURCE="https://github.com/ARM-software/arm-trusted-firmware"
 	declare -g ATFBRANCH="tag:lts-v2.14.11"
 	declare -g ATFPATCHDIR="atf-rockchip64/v2.14"
 }

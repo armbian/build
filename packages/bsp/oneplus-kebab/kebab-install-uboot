@@ -1,0 +1,56 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+set -euo pipefail
+
+fail() {
+	printf 'kebab-install-uboot: %s\n' "$*" >&2
+	exit 1
+}
+
+dry_run=no
+case "${1:-}" in
+	--help | -h)
+		printf 'Usage: kebab-install-uboot [--dry-run] [--] [u-boot-oneplus-kebab.img]\n'
+		exit 0
+		;;
+	--dry-run) dry_run=yes; shift ;;
+esac
+if [[ ${1:-} == -- ]]; then
+	shift
+fi
+[[ $# -le 1 ]] || fail "Expected at most one image path"
+[[ $(id -u) == 0 ]] || fail "Run as root"
+tr '\0' '\n' < /proc/device-tree/compatible | grep -Fx oneplus,kebab > /dev/null ||
+	fail "This device is not OnePlus 8T"
+if [[ $# == 0 ]]; then
+	DIR=
+	# shellcheck source=/dev/null
+	source /usr/lib/u-boot/platform_install.sh
+	[[ "$DIR" == /* ]] || fail "Invalid U-Boot directory in platform_install.sh"
+	image="$DIR/u-boot-oneplus-kebab.img"
+else
+	image="$1"
+fi
+[[ -f "$image" && -s "$image" ]] || fail "Image is missing or empty: $image"
+
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+staged="$work/u-boot.img"
+image_tool=/usr/lib/u-boot/kebab-bundle-uboot.py
+if [[ $# == 0 ]]; then
+	recovery=/usr/lib/armbian-kebab-recovery/recovery.efi
+	# Older recovery packages installed the UKI alongside U-Boot.
+	[[ -e "$recovery" ]] || recovery="$DIR/recovery.efi"
+	if [[ -s "$recovery" ]]; then
+		python3 "$image_tool" --uki "$image" "$recovery" "$staged"
+	else
+		fail "Installed recovery payload is missing. Specify a bare OnePlus 8T image to install it without recovery."
+	fi
+else
+	cp -- "$image" "$staged"
+fi
+python3 "$image_tool" --verify -- "$staged"
+
+# shellcheck source=packages/bsp/qcom-uefi-phone/write-boot-slot.sh
+source /usr/lib/u-boot/qcom-write-boot-slot.sh
+qcom_write_boot_slot "$staged" "$image" "$dry_run"

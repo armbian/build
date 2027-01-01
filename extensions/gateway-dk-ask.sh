@@ -80,14 +80,23 @@ function post_family_config__ask_fetch_repo() {
 	}
 	# For local file:// repos in Docker, safe.directory is needed (container runs as root)
 	# Use env vars instead of git config --global to avoid persistent side effects
+	# Add the entries after the existing ones: docker.sh sets the git proxy rewrite there.
+	local git_config_count="${GIT_CONFIG_COUNT:-}" n="${GIT_CONFIG_COUNT:-0}"
 	if [[ "${ASK_REPO}" == file://* ]]; then
 		local local_path="${ASK_REPO#file://}"
-		export GIT_CONFIG_COUNT=2
-		export GIT_CONFIG_KEY_0="safe.directory" GIT_CONFIG_VALUE_0="${local_path}"
-		export GIT_CONFIG_KEY_1="safe.directory" GIT_CONFIG_VALUE_1="${local_path}/.git"
+		export "GIT_CONFIG_KEY_${n}=safe.directory" "GIT_CONFIG_VALUE_${n}=${local_path}"
+		export "GIT_CONFIG_KEY_$((n + 1))=safe.directory" "GIT_CONFIG_VALUE_$((n + 1))=${local_path}/.git"
+		export GIT_CONFIG_COUNT=$((n + 2))
 	fi
 	fetch_from_repo "${ASK_REPO}" "ask-repo" "${ASK_BRANCH}"
-	unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1 2> /dev/null
+	if [[ "${ASK_REPO}" == file://* ]]; then
+		unset "GIT_CONFIG_KEY_${n}" "GIT_CONFIG_VALUE_${n}" "GIT_CONFIG_KEY_$((n + 1))" "GIT_CONFIG_VALUE_$((n + 1))"
+		if [[ -n "${git_config_count}" ]]; then
+			export GIT_CONFIG_COUNT="${git_config_count}"
+		else
+			unset GIT_CONFIG_COUNT
+		fi
+	fi
 	declare -g ASK_CACHE_DIR="${SRC}/cache/sources/ask-repo"
 }
 
@@ -103,7 +112,7 @@ function extension_finish_config__ask_setup() {
 # but BEFORE olddefconfig parses Kconfig. kernel_copy_extra_sources runs too early
 # (files get wiped by git clean from CLEAN_LEVEL=make-kernel).
 function custom_kernel_config__ask_modules() {
-	# Invalidate kernel cache when ASK source changes (same pattern as Khadas meson-s4t7)
+	# Invalidate kernel cache when ASK source changes
 	kernel_config_modifying_hashes+=("ask_modules=${ASK_BRANCH}")
 	# This function is not in artifact-kernel.sh's extension_hooks_to_hash, so its non-opts wiring
 	# below (module-source copy, Kconfig/Makefile stitching) would not invalidate the cached kernel

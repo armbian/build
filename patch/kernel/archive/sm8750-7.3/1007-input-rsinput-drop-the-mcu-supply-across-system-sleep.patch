@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: virtudude <virtudude@protonmail.com>
+Date: Fri, 25 Sep 2026 03:40:30 +0000
+Subject: input: rsinput: drop the MCU supply across system sleep
+
+The MCU is already quiesced across suspend, but its 3.3 V supply stays on
+because rsinput is its last consumer. Disable it at suspend and enable it
+again before the resume re-initialisation. Track whether the supply is
+off so a failed resume enable does not leave remove with an unbalanced
+disable.
+
+Source: https://github.com/armada-os/armada/commit/431bf573af
+Signed-off-by: Chris Riccomini <criccomini@users.noreply.github.com>
+---
+ drivers/input/joystick/rsinput.c | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/input/joystick/rsinput.c b/drivers/input/joystick/rsinput.c
+index 111111111111..222222222222 100644
+--- a/drivers/input/joystick/rsinput.c
++++ b/drivers/input/joystick/rsinput.c
+@@ -128,6 +128,7 @@ struct rsinput_driver {
+     struct serdev_device *serdev;
+     struct input_dev *input;
+     struct regulator *vdd;
++    bool vdd_off;
+     struct gpio_desc *boot_gpio;
+     struct gpio_desc *enable_gpio;
+     struct gpio_desc *reset_gpio;
+@@ -635,12 +636,14 @@ static void rsinput_remove(struct serdev_device *serdev) {
+     if (drv->reset_gpio)
+         gpiod_set_value_cansleep(drv->reset_gpio, 0);
+ 
+-    regulator_disable(drv->vdd);
++    if (!drv->vdd_off)
++        regulator_disable(drv->vdd);
+ }
+ 
+ static int rsinput_suspend(struct device *dev)
+ {
+     struct rsinput_driver *drv = dev_get_drvdata(dev);
++    int error;
+ 
+     /*
+      * Stop continuous MCU reports before the UART suspends; otherwise the
+@@ -653,13 +656,33 @@ static int rsinput_suspend(struct device *dev)
+     if (drv->reset_gpio)
+         gpiod_set_value_cansleep(drv->reset_gpio, 0);
+ 
++    if (!drv->vdd_off) {
++        error = regulator_disable(drv->vdd);
++        if (error) {
++            dev_err(dev, "Failed to disable MCU supply: %d\n", error);
++            rsinput_init_commands(drv);
++            return error;
++        }
++        drv->vdd_off = true;
++    }
++
+     return 0;
+ }
+ 
+ static int rsinput_resume(struct device *dev)
+ {
+     struct rsinput_driver *drv = dev_get_drvdata(dev);
++    int error;
++
++    if (drv->vdd_off) {
++        error = regulator_enable(drv->vdd);
++        if (error) {
++            dev_err(dev, "Failed to enable MCU supply: %d\n", error);
++            return error;
++        }
++        drv->vdd_off = false;
++    }
+ 
+     return rsinput_init_commands(drv);
+ }
+ 
+-- 
+Armbian

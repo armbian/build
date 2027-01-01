@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ankit Pant <ankit.pant@mediatek.com>
+Date: Thu, 9 Jul 2026 18:21:28 +0800
+Subject: [PATCH 29/34] NVIDIA: SAUCE: pinctrl: mt8901: Enable ACPI wake-event
+ EINT support
+
+BugLink: https://bugs.launchpad.net/bugs/2167299
+
+On MT8901-based ACPI platforms some EINT wake sources belong to pins
+that are owned by firmware and have no Linux consumer driver. Two
+things are missing for such a pin to wake the SoC from system sleep.
+
+First, the EINT block only forwards a wake event to the SPM when the
+pin's bit in the EINT event mask is cleared. Nothing in the driver
+programs that register, so the event never reaches the SPM.
+
+Second, the ACPI GPIO interrupts declared in the controller's _AEI
+are never requested after the pinctrl driver probes. Without that
+request there is no IRQ consumer for the pin, so nothing calls
+enable_irq_wake() on it, its bit in wake_mask stays clear, and
+mtk_eint_do_suspend() masks the interrupt for the duration of
+suspend. The SPM cannot see the event from a masked EINT.
+
+Add a wake-event pin list to mtk_eint so the SoC driver can declare
+the pins whose event mask must be cleared, and clear it on init and
+on resume so the setting survives suspend/resume. Declare EINT 20 for
+MT8901. Call acpi_gpiochip_request_interrupts() once the GPIO chip has
+been added so gpiolib-acpi requests the _AEI interrupts and, for the
+wake-capable ones, calls enable_irq_wake(). That sets the pin's bit
+in wake_mask through the normal irq_set_wake path, so the EINT stays
+unmasked across suspend without any driver touching wake_mask directly.
+
+Signed-off-by: Ankit Pant <ankit.pant@mediatek.com>
+Signed-off-by: Kiran Maddaraki <kmaddaraki@nvidia.com>
+Acked-by: Jamie Nguyen <jamien@nvidia.com>
+Acked-by: Carol L Soto <csoto@nvidia.com>
+Signed-off-by: Brad Figg <bfigg@nvidia.com>
+(cherry picked from commit 2b5846e74c20c05dbdb391a926a0a2185817b71e resolute:linux-nvidia-bos)
+Signed-off-by: Jacob Martin <jacob.martin@canonical.com>
+(cherry picked from commit d28b8a2ed79f030af185122939dd13b72427a2f9)
+---
+ drivers/gpio/gpiolib-acpi.h                   |  9 ----
+ drivers/pinctrl/mediatek/mtk-eint.c           | 50 +++++++++++++++++++
+ drivers/pinctrl/mediatek/mtk-eint.h           |  9 ++++
+ drivers/pinctrl/mediatek/pinctrl-mt8901.c     |  4 ++
+ .../pinctrl/mediatek/pinctrl-mtk-common-v2.c  |  2 +
+ .../pinctrl/mediatek/pinctrl-mtk-common-v2.h  |  4 +-
+ drivers/pinctrl/mediatek/pinctrl-paris.c      | 20 ++++++++
+ include/linux/gpio/driver.h                   |  8 +++
+ 8 files changed, 96 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/gpio/gpiolib-acpi.h b/drivers/gpio/gpiolib-acpi.h
+index a90267470a4e..e4c18cbc86c4 100644
+--- a/drivers/gpio/gpiolib-acpi.h
++++ b/drivers/gpio/gpiolib-acpi.h
+@@ -24,9 +24,6 @@ struct gpio_device;
+ void acpi_gpiochip_add(struct gpio_chip *chip);
+ void acpi_gpiochip_remove(struct gpio_chip *chip);
+ 
+-void acpi_gpiochip_request_interrupts(struct gpio_chip *chip);
+-void acpi_gpiochip_free_interrupts(struct gpio_chip *chip);
+-
+ struct gpio_desc *acpi_find_gpio(struct fwnode_handle *fwnode,
+ 				 const char *con_id,
+ 				 unsigned int idx,
+@@ -38,12 +35,6 @@ int acpi_gpio_count(const struct fwnode_handle *fwnode, const char *con_id);
+ static inline void acpi_gpiochip_add(struct gpio_chip *chip) { }
+ static inline void acpi_gpiochip_remove(struct gpio_chip *chip) { }
+ 
+-static inline void
+-acpi_gpiochip_request_interrupts(struct gpio_chip *chip) { }
+-
+-static inline void
+-acpi_gpiochip_free_interrupts(struct gpio_chip *chip) { }
+-
+ static inline struct gpio_desc *
+ acpi_find_gpio(struct fwnode_handle *fwnode, const char *con_id,
+ 	       unsigned int idx, enum gpiod_flags *dflags,
+diff --git a/drivers/pinctrl/mediatek/mtk-eint.c b/drivers/pinctrl/mediatek/mtk-eint.c
+index 6bff2d57aeb9..795e8089e6ea 100644
+--- a/drivers/pinctrl/mediatek/mtk-eint.c
++++ b/drivers/pinctrl/mediatek/mtk-eint.c
+@@ -51,6 +51,9 @@ static const struct mtk_eint_regs mtk_generic_eint_regs = {
+ 	.dbnc_ctrl = 0x500,
+ 	.dbnc_set  = 0x600,
+ 	.dbnc_clr  = 0x700,
++	.event     = 0x800,
++	.event_set = 0x840,
++	.event_clr = 0x880,
+ };
+ 
+ const unsigned int debounce_time_mt2701[] = {
+@@ -165,6 +168,47 @@ static void mtk_eint_unmask(struct irq_data *d)
+ 		mtk_eint_flip_edge(eint, d->hwirq);
+ }
+ 
++/*
++ * Clear the event_clr bit for a single EINT so its wake-event is not
++ * suppressed. Mirrors mtk_eint_unmask() addressing: register is banked
++ * per instance and word-indexed by (idx / 32).
++ */
++static void mtk_eint_event_unmask_one(struct mtk_eint *eint,
++				      unsigned int eint_num)
++{
++	unsigned int idx, inst;
++	unsigned int mask;
++	void __iomem *reg;
++
++	if (eint_num >= eint->hw->ap_num)
++		return;
++
++	idx  = eint->pins[eint_num].index;
++	inst = eint->pins[eint_num].instance;
++
++	if (inst >= eint->nbase)
++		return;
++
++	mask = BIT(idx & 0x1f);
++	reg = mtk_eint_get_offset(eint, eint_num, eint->regs->event_clr);
++	writel(mask, reg);
++}
++
++/*
++ * Clear the event mask of every pin in the SoC's eint_event_unmask list so
++ * their wake events reach the SPM after init and resume.
++ */
++static void mtk_eint_apply_event_unmask(struct mtk_eint *eint)
++{
++	unsigned int i;
++
++	if (!eint->event_pins || !eint->num_event_pins)
++		return;
++
++	for (i = 0; i < eint->num_event_pins; i++)
++		mtk_eint_event_unmask_one(eint, eint->event_pins[i]);
++}
++
+ static unsigned int mtk_eint_get_mask(struct mtk_eint *eint,
+ 				      unsigned int eint_num)
+ {
+@@ -440,6 +484,7 @@ EXPORT_SYMBOL_GPL(mtk_eint_do_suspend);
+ int mtk_eint_do_resume(struct mtk_eint *eint)
+ {
+ 	mtk_eint_chip_write_mask(eint, eint->cur_mask);
++	mtk_eint_apply_event_unmask(eint);
+ 
+ 	return 0;
+ }
+@@ -628,6 +673,11 @@ int mtk_eint_do_init(struct mtk_eint *eint, struct mtk_eint_pin *eint_pin)
+ 	irq_set_chained_handler_and_data(eint->irq, mtk_eint_irq_handler,
+ 					 eint);
+ 
++	mtk_eint_apply_event_unmask(eint);
++
++	dev_dbg(eint->dev, "%s completed, %u EINTs registered\n",
++		__func__, eint->hw->ap_num);
++
+ 	return devm_add_action_or_reset(eint->dev, mtk_eint_teardown, eint);
+ 
+ err_eint:
+diff --git a/drivers/pinctrl/mediatek/mtk-eint.h b/drivers/pinctrl/mediatek/mtk-eint.h
+index 1b185f660aff..cbcca28308f8 100644
+--- a/drivers/pinctrl/mediatek/mtk-eint.h
++++ b/drivers/pinctrl/mediatek/mtk-eint.h
+@@ -31,6 +31,9 @@ struct mtk_eint_regs {
+ 	unsigned int	dbnc_ctrl;
+ 	unsigned int	dbnc_set;
+ 	unsigned int	dbnc_clr;
++	unsigned int	event;
++	unsigned int	event_set;
++	unsigned int	event_clr;
+ };
+ 
+ struct mtk_eint_hw {
+@@ -84,6 +87,12 @@ struct mtk_eint {
+ 	struct mtk_eint_pin *pins;
+ 	u16 num_db_time;
+ 
++	/* Wake-event pin list: bits to clear in event_clr after init/resume
++	 * so wake sources are not suppressed.
++	 */
++	const unsigned int *event_pins;
++	unsigned int num_event_pins;
++
+ 	/* Used to fit into various pinctrl device */
+ 	void *pctl;
+ 	const struct mtk_eint_xt *gpio_xlate;
+diff --git a/drivers/pinctrl/mediatek/pinctrl-mt8901.c b/drivers/pinctrl/mediatek/pinctrl-mt8901.c
+index 623cd0cd58f0..09f3ec336138 100644
+--- a/drivers/pinctrl/mediatek/pinctrl-mt8901.c
++++ b/drivers/pinctrl/mediatek/pinctrl-mt8901.c
+@@ -1412,6 +1412,8 @@ static const struct mtk_eint_hw mt8901_eint_hw = {
+ 	.db_time   = debounce_time_mt8901,
+ };
+ 
++static const unsigned int mt8901_eint_event_unmask[] = {20};
++
+ static const struct mtk_pin_soc mt8901_data = {
+ 	.reg_cal = mt8901_reg_cals,
+ 	.pins = mtk_pins_mt8901,
+@@ -1432,6 +1434,8 @@ static const struct mtk_pin_soc mt8901_data = {
+ 	.drive_get = mtk_pinconf_drive_get_rev1,
+ 	.adv_drive_set = mtk_pinconf_adv_drive_set_raw,
+ 	.adv_drive_get = mtk_pinconf_adv_drive_get_raw,
++	.eint_event_unmask = mt8901_eint_event_unmask,
++	.num_eint_event_unmask = ARRAY_SIZE(mt8901_eint_event_unmask),
+ };
+ 
+ static const struct acpi_device_id mt8901_pinctrl_acpi_match[] = {
+diff --git a/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c b/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c
+index 33daea3fd1ad..bf654e5d1083 100644
+--- a/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c
++++ b/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c
+@@ -435,6 +435,8 @@ int mtk_build_eint(struct mtk_pinctrl *hw, struct platform_device *pdev)
+ 	hw->eint->hw = hw->soc->eint_hw;
+ 	hw->eint->pctl = hw;
+ 	hw->eint->gpio_xlate = &mtk_eint_xt;
++	hw->eint->event_pins = hw->soc->eint_event_unmask;
++	hw->eint->num_event_pins = hw->soc->num_eint_event_unmask;
+ 
+ 	ret = mtk_eint_do_init(hw->eint, hw->soc->eint_pin);
+ 	if (ret)
+diff --git a/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.h b/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.h
+index df8dce14744f..bf71a12b8a70 100644
+--- a/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.h
++++ b/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.h
+@@ -283,7 +283,9 @@ struct mtk_pin_soc {
+ 			     const struct mtk_pin_desc *desc, u32 arg);
+ 	int (*adv_drive_get)(struct mtk_pinctrl *hw,
+ 			     const struct mtk_pin_desc *desc, u32 *val);
+-
++	/* EINTs whose event mask must be cleared so they can wake the SPM */
++	const unsigned int *eint_event_unmask;
++	const unsigned int num_eint_event_unmask;
+ 	/* Specific driver data */
+ 	void				*driver_data;
+ };
+diff --git a/drivers/pinctrl/mediatek/pinctrl-paris.c b/drivers/pinctrl/mediatek/pinctrl-paris.c
+index 517801d4f9e9..7da602170449 100644
+--- a/drivers/pinctrl/mediatek/pinctrl-paris.c
++++ b/drivers/pinctrl/mediatek/pinctrl-paris.c
+@@ -975,6 +975,13 @@ static int mtk_build_gpiochip(struct mtk_pinctrl *hw)
+ 	return 0;
+ }
+ 
++static void mtk_pinctrl_acpi_free_interrupts(void *data)
++{
++	struct gpio_chip *chip = data;
++
++	acpi_gpiochip_free_interrupts(chip);
++}
++
+ static int mtk_pctrl_build_state(struct platform_device *pdev)
+ {
+ 	struct mtk_pinctrl *hw = platform_get_drvdata(pdev);
+@@ -1096,6 +1103,19 @@ int mtk_paris_pinctrl_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, err, "Failed to add gpio_chip\n");
+ 
+ 	pinctrl_add_gpio_range(hw->pctrl, &hw->range);
++	if (hw->eint) {
++		acpi_gpiochip_request_interrupts(&hw->chip);
++
++		err = devm_add_action_or_reset(dev,
++					       mtk_pinctrl_acpi_free_interrupts,
++					       &hw->chip);
++		if (err) {
++			pinctrl_remove_gpio_range(hw->pctrl, &hw->range);
++			gpiochip_remove(&hw->chip);
++			return dev_err_probe(dev, err,
++					     "Failed to add ACPI GPIO cleanup\n");
++		}
++	}
+ 
+ 	platform_set_drvdata(pdev, hw);
+ 
+diff --git a/include/linux/gpio/driver.h b/include/linux/gpio/driver.h
+index 07a8eaf8600f..e4050b098be5 100644
+--- a/include/linux/gpio/driver.h
++++ b/include/linux/gpio/driver.h
+@@ -630,6 +630,14 @@ int devm_gpiochip_add_data_with_key(struct device *dev, struct gpio_chip *gc,
+ 				    void *data, struct lock_class_key *lock_key,
+ 				    struct lock_class_key *request_key);
+ 
++#ifdef CONFIG_GPIO_ACPI
++void acpi_gpiochip_request_interrupts(struct gpio_chip *chip);
++void acpi_gpiochip_free_interrupts(struct gpio_chip *chip);
++#else
++static inline void acpi_gpiochip_request_interrupts(struct gpio_chip *chip) { }
++static inline void acpi_gpiochip_free_interrupts(struct gpio_chip *chip) { }
++#endif
++
+ struct gpio_device *gpio_device_find(const void *data,
+ 				int (*match)(struct gpio_chip *gc,
+ 					     const void *data));

@@ -1,4 +1,4 @@
-# @description Clones and builds Rockchip `rkusbboot` from `RadxaNaoki/rkusbboot`, adding host deps like `libusb`/`libudev` and enabling `rkbin-tools` for the loader blobs. After the build it RAMBoots the fresh image over USB into a Maskrom-mode device, enabling `CONFIG_ROCKCHIP_MASKROM_IMAGE` in mainline u-boot. Cannot run under Docker.
+# @description Clones and builds Rockchip `rkusbboot` from `rpardini/rkusbboot` (a fork of `RadxaNaoki/rkusbboot`; override with `RKUSBBOOT_GIT_URL`/`RKUSBBOOT_GIT_BRANCH`), adding host deps like `libusb`/`libudev` and enabling `rkbin-tools` for the loader blobs. After the build it RAMBoots the fresh image over USB into a Maskrom-mode device, enabling `CONFIG_ROCKCHIP_MASKROM_IMAGE` in mainline u-boot. Boards can set `RKUSBBOOT_LOADER_BLOB` to a Rockchip loader file built in the u-boot tree (boot_merger output, eg. RK3538 dboot + DDR), sent instead of the usb471/usb472 images. Cannot run under Docker.
 
 #
 # SPDX-License-Identifier: GPL-2.0
@@ -37,10 +37,8 @@ function extension_finish_config__900_rkusbboot() {
 function host_dependencies_ready__rkusbboot() {
 	display_alert "Preparing rkusbboot for usage" "${EXTENSION}" "info"
 
-	if [[ ! -f "${rkusbboot_bin_path}" ]]; then
-		display_alert "rkusbboot not found, building it" "${EXTENSION}" "info"
-		build_rkusbboot
-	fi
+	# Always fetch & build (make is incremental), so changes to the rkusbboot source are picked up
+	build_rkusbboot
 
 	check_rkusbboot
 
@@ -83,8 +81,17 @@ function flash_image_rkusbboot() {
 	declare rkusbboot_is_device_connected="no" rkusbboot_device_number="undetermined" rkusbboot_device_pid="not_present"
 	wait_for_connected_device_rkusbboot
 
-	display_alert "Executing RAMBoot" "${EXTENSION} -- NOW!" "info"
-	"${rkusbboot_bin_path}" "${rkusbboot_ramboot_blob_tpl}" "${rkusbboot_ramboot_blob_spl}"
+	# Some SoCs (eg. RK3538/RK3539) need a Rockchip loader (boot_merger output: RKNS header + dboot + DDR blob as usb471
+	# stages, then usb472), like 'rkdeveloptool db'. The board sets RKUSBBOOT_LOADER_BLOB to its file name in the u-boot tree.
+	if [[ -n "${RKUSBBOOT_LOADER_BLOB}" ]]; then
+		declare rkusbboot_loader="${SRC}/cache/sources/${BOOTSOURCEDIR}/${RKUSBBOOT_LOADER_BLOB}"
+		[[ -f "${rkusbboot_loader}" ]] || exit_with_error "rkusbboot: loader not found: '${rkusbboot_loader}'"
+		display_alert "Executing RAMBoot" "${EXTENSION} -- NOW! loader: '${rkusbboot_loader}'" "info"
+		"${rkusbboot_bin_path}" "${rkusbboot_loader}"
+	else
+		display_alert "Executing RAMBoot" "${EXTENSION} -- NOW!" "info"
+		"${rkusbboot_bin_path}" "${rkusbboot_ramboot_blob_tpl}" "${rkusbboot_ramboot_blob_spl}"
+	fi
 
 	return 0
 }
@@ -124,7 +131,8 @@ function list_devices_rkusbboot() {
 
 function build_rkusbboot() {
 	# Clone rkusbboot
-	fetch_from_repo "https://github.com/RadxaNaoki/rkusbboot.git" "rkusbboot" "branch:main"
+	# rpardini's fork can boot from a Rockchip loader file (boot_merger output), needed for RK3538/RK3539
+	fetch_from_repo "${RKUSBBOOT_GIT_URL:-"https://github.com/rpardini/rkusbboot.git"}" "rkusbboot" "branch:${RKUSBBOOT_GIT_BRANCH:-"main"}"
 
 	# Build rkusbboot
 	pushd "${rkusbboot_dir}" &> /dev/null || exit_with_error "Fail to cd to rkusbboot: ${rkusbboot_dir}"

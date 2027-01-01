@@ -1,0 +1,120 @@
+From: ijiki16 <ijiki16@freeuni.edu.ge>
+Date: Mon, 21 Dec 2026 10:45:00 +0400
+Subject: drm: sunxi: edp: restore DP output after reconnect
+
+DP unplug stops the link while the DRM CRTC stays active. The vendor
+fbdev client has no hotplug callback. On a text console, no modeset
+follows a reconnect. The screen stays black and DP audio stays silent.
+
+Commit the active configuration again after a reconnect. Skip the commit
+if a compositor already restored the link.
+
+Link training can also fail at boot while the sink sleeps. The driver
+already reports the sink as connected, so the later connect event does
+not start a new training. Force a full reconnect in that case.
+
+Based on the HDMI fix: radxa/allwinner-bsp 4c66e0a
+---
+diff --git a/bsp/drivers/drm/sunxi_drm_edp.c b/bsp/drivers/drm/sunxi_drm_edp.c
+--- a/bsp/drivers/drm/sunxi_drm_edp.c
++++ b/bsp/drivers/drm/sunxi_drm_edp.c
+@@ -26,7 +26,9 @@
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/reset.h>
+ #include <linux/pm_runtime.h>
++#include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
++#include <drm/drm_modeset_lock.h>
+ #include <drm/drm_of.h>
+ #include <drm/drm_plane_helper.h>
+ #include <drm/drm_print.h>
+@@ -483,6 +485,10 @@
+ 	/* Preserve a low pulse even if HPD rises before the next poll. */
+ 	if (!state && drm_edp->desc->connector_type == DRM_MODE_CONNECTOR_DisplayPort)
+ 		atomic_set_release(&drm_edp->hpd_disconnect_pending, 1);
++	/* The link failed before this connect event. Force a full reconnect. */
++	if (state_inner && READ_ONCE(drm_edp->link_retrain_pending) &&
++	    drm_edp->desc->connector_type == DRM_MODE_CONNECTOR_DisplayPort)
++		atomic_set_release(&drm_edp->hpd_disconnect_pending, 1);
+ 	mutex_unlock(&drm_edp->typec_dp_lock);
+ 
+ 	return NOTIFY_OK;
+@@ -788,6 +794,69 @@
+ 
+ }
+ 
++/* Restore an active DRM output after a DP unplug stopped the link. */
++static void edp_restore_output(struct sunxi_drm_edp *drm_edp)
++{
++	struct drm_device *dev = drm_edp->sdrm.drm_dev;
++	struct drm_connector *connector = &drm_edp->sdrm.connector;
++	struct drm_modeset_acquire_ctx ctx;
++	struct drm_connector_state *conn_state;
++	struct drm_crtc_state *crtc_state;
++	struct drm_atomic_state *state;
++	struct sunxi_bridge_priv *priv;
++	int ret;
++
++	if (drm_edp->desc->connector_type != DRM_MODE_CONNECTOR_DisplayPort ||
++	    IS_ERR_OR_NULL(dev))
++		return;
++
++	/* This thread starts before the DRM state exists. */
++	if (!READ_ONCE(dev->registered))
++		return;
++
++	if (drm_edp->sdrm.bridge) {
++		priv = (struct sunxi_bridge_priv *)drm_edp->sdrm.bridge->driver_private;
++		connector = &priv->connector;
++	}
++
++	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
++	/* A compositor can restore the link first. */
++	if (!READ_ONCE(drm_edp->link_retrain_pending))
++		goto out_unlock;
++
++	state = drm_atomic_state_alloc(dev);
++	if (!state) {
++		ret = -ENOMEM;
++		goto out_unlock;
++	}
++	state->acquire_ctx = &ctx;
++
++	conn_state = drm_atomic_get_connector_state(state, connector);
++	if (IS_ERR(conn_state)) {
++		ret = PTR_ERR(conn_state);
++		goto out_state;
++	}
++	if (!conn_state->crtc)
++		goto out_state;
++
++	crtc_state = drm_atomic_get_crtc_state(state, conn_state->crtc);
++	if (IS_ERR(crtc_state)) {
++		ret = PTR_ERR(crtc_state);
++		goto out_state;
++	}
++	if (!crtc_state->enable || !crtc_state->active)
++		goto out_state;
++
++	crtc_state->mode_changed = true;
++	ret = drm_atomic_commit(state);
++out_state:
++	drm_atomic_state_put(state);
++out_unlock:
++	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
++	if (ret)
++		EDP_ERR("restore output after reconnect failed: %d\n", ret);
++}
++
+ static s32 edp_running_thread(void *parg)
+ {
+ 	struct sunxi_drm_edp *drm_edp = NULL;
+@@ -848,6 +917,8 @@
+ 				edp_report_hpd_work(drm_edp, hpd);
+ 				drm_edp->hpd_state = hpd;
+ 				EDP_DRV_DBG("hpd = %d\n", hpd);
++				if (hpd)
++					edp_restore_output(drm_edp);
+ 			}
+ 		}
+ 	}

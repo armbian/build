@@ -19,6 +19,9 @@ setenv bootlogo "false"
 setenv rootfstype "ext4"
 setenv docker_optimizations "on"
 setenv earlycon "on"
+# Keep an explicit rootdev override across MMC boot attempts; each attempt
+# may set its own rootdev, which must not leak into the next medium.
+if test -z "${user_rootdev}"; then setenv user_rootdev "${rootdev}"; fi
 
 echo "Boot script loaded from ${devtype} ${devnum}"
 
@@ -67,7 +70,7 @@ fi
 
 part uuid ${devtype} ${devnum}:1 partuuid
 
-if test -z "${rootdev}"; then rootdev=PARTUUID="${partuuid}"; fi
+if test -z "${rootdev}"; then setenv rootdev "PARTUUID=${partuuid}"; fi
 
 setenv bootargs "root=${rootdev} rootwait rootfstype=${rootfstype} ${consoleargs} consoleblank=0 loglevel=${verbosity} clk_ignore_unused swiotlb=65536 usb-storage.quirks=${usbstoragequirks} ${extraargs} ${extraboardargs}"
 
@@ -78,7 +81,7 @@ load ${devtype} ${devspec} ${kernel_addr_r} ${prefix}Image || exit 1
 
 load ${devtype} ${devspec} ${fdt_addr_r} ${prefix}dtb/${fdtfile} || exit 1
 fdt addr ${fdt_addr_r} || exit 1
-fdt resize 65536 || exit 1
+fdt resize 0x10000 || exit 1
 # overlay_prefix holds one or more prefixes. The first match wins. Full overlay names also work.
 for overlay_file in ${overlays}; do
 	setenv overlay_found "false"

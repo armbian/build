@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Stephen Chen <stephen@radxa.com>
+Date: Tue, 1 Dec 2026 13:58:51 +0800
+Subject: [PATCH] hwmon: (emc2305) Support independent PWM control via
+ devicetree
+
+DT-configured devices always use common PWM mode, so writing one PWM
+channel also changes the others when thermal support is enabled.
+
+Read microchip,pwm-separate to enable the existing independent control
+paths. Retain the reg-based cooling-device mapping, shutdown PWM settings,
+and platform-data configuration. Keep common PWM mode as the DT default.
+
+Propagate child parsing errors, including invalid channel numbers, out of
+probe. Use a scoped child iterator to release node references on errors.
+Document channel numbering and the per-channel thermal minimum behavior.
+
+Signed-off-by: Stephen Chen <stephen@radxa.com>
+(cherry picked from commit d4a0e47431cd3948bb80528f533a77a81c254550)
+---
+ Documentation/hwmon/emc2305.rst | 17 +++++++++++++++++
+ drivers/hwmon/emc2305.c         | 20 ++++++++++++--------
+ 2 files changed, 29 insertions(+), 8 deletions(-)
+
+diff --git a/Documentation/hwmon/emc2305.rst b/Documentation/hwmon/emc2305.rst
+index d0bfffe46358..5515603e0fc3 100644
+--- a/Documentation/hwmon/emc2305.rst
++++ b/Documentation/hwmon/emc2305.rst
+@@ -34,3 +34,20 @@ sysfs interfaces in thermal subsystem:
+ cur_state         RW file for the current cooling state of the cooling device (0..max_state)
+ max_state         RO file for the maximum cooling state of the cooling device
+ ================= == ========================================================================
++
++Independent PWM control with Device Tree
++---------------------------------------
++
++Set ``microchip,pwm-separate`` on the fan controller node to control each PWM
++channel independently. Each fan child's zero-based ``reg`` value selects its
++hardware channel, regardless of the order of the child nodes. For example,
++``reg = <0>`` corresponds to ``pwm1`` and ``reg = <2>`` corresponds to ``pwm3``.
++Channel numbers must be within the range supported by the detected chip.
++
++When thermal support is enabled, writes to ``pwmN`` set a minimum cooling level
++for that channel. The thermal subsystem can still request a higher level on
++the same channel. Without ``microchip,pwm-separate``, the existing common PWM
++behavior is retained when thermal support is enabled.
++
++See ``Documentation/devicetree/bindings/hwmon/microchip,emc2305.yaml`` for a
++complete example.
+diff --git a/drivers/hwmon/emc2305.c b/drivers/hwmon/emc2305.c
+index 82efb75dc988..137a9c12467e 100644
+--- a/drivers/hwmon/emc2305.c
++++ b/drivers/hwmon/emc2305.c
+@@ -543,7 +543,8 @@ static int emc2305_identify(struct device *dev)
+ static int emc2305_of_parse_pwm_child(struct device *dev,
+ 				      struct device_node *child,
+ 				      struct emc2305_data *data)
+-{	u32 ch;
++{
++	u32 ch;
+ 	u32 pwm_shutdown_percent;
+ 	int ret;
+ 	struct of_phandle_args args;
+@@ -607,17 +608,16 @@ static int emc2305_of_parse_pwm_child(struct device *dev,
+ static int emc2305_probe_childs_from_dt(struct device *dev)
+ {
+ 	struct emc2305_data *data = dev_get_drvdata(dev);
+-	struct device_node *child;
+ 	int ret, count = 0;
+ 
+ 	data->pwm_output_mask = 0x0;
+ 	data->pwm_polarity_mask = 0x0;
+ 
+-	for_each_child_of_node(dev->of_node, child) {
++	for_each_child_of_node_scoped(dev->of_node, child) {
+ 		if (of_property_present(child, "reg")) {
+ 			ret = emc2305_of_parse_pwm_child(dev, child, data);
+ 			if (ret)
+-				continue;
++				return ret;
+ 			count++;
+ 		}
+ 	}
+@@ -657,7 +657,11 @@ static int emc2305_probe(struct i2c_client *client)
+ 	for (i = 0; i < EMC2305_PWM_MAX; i++)
+ 		data->pwm_shutdown[i] = EMC2305_PWM_SHUTDOWN_UNSET;
+ 
++	data->pwm_separate = of_property_read_bool(dev->of_node, "microchip,pwm-separate");
++
+ 	pwm_childs = emc2305_probe_childs_from_dt(dev);
++	if (pwm_childs < 0)
++		return pwm_childs;
+ 
+ 	pdata = dev_get_platdata(&client->dev);
+ 
+@@ -683,7 +687,6 @@ static int emc2305_probe(struct i2c_client *client)
+ 			}
+ 		} else {
+ 			data->max_state = EMC2305_FAN_MAX_STATE;
+-			data->pwm_separate = false;
+ 			data->pwm_output_mask = EMC2305_DEFAULT_OUTPUT;
+ 			data->pwm_polarity_mask = EMC2305_DEFAULT_POLARITY;
+ 			for (i = 0; i < EMC2305_PWM_MAX; i++) {
+@@ -693,7 +696,6 @@ static int emc2305_probe(struct i2c_client *client)
+ 		}
+ 	} else {
+ 		data->max_state = EMC2305_FAN_MAX_STATE;
+-		data->pwm_separate = false;
+ 		for (i = 0; i < EMC2305_PWM_MAX; i++)
+ 			data->pwm_min[i] = EMC2305_FAN_MIN;
+ 	}
+@@ -707,9 +709,11 @@ static int emc2305_probe(struct i2c_client *client)
+ 		/* Parse and check for the available PWM child nodes */
+ 		if (pwm_childs > 0) {
+ 			for_each_child_of_node_scoped(dev->of_node, child) {
+-				ret = of_property_read_u32(child, "reg", &ch);
+-				if (ret || ch >= data->pwm_num)
++				if (!of_property_present(child, "reg"))
+ 					continue;
++				ret = of_property_read_u32(child, "reg", &ch);
++				if (ret)
++					return ret;
+ 
+ 				/*
+ 				 * emc2305_set_single_tz() uses 0 for the common cooling
