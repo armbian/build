@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ondrej Jirman <megi@xff.cz>
+Date: Fri, 30 Oct 2026 00:11:56 +0100
+Subject: ARM: sunxi: sun5i: Keep the resume handoff in the AXP209 data buffer
+
+The A13 has no RTC, and the general purpose registers at 0x01c20d20
+read back as zero whatever is written to them, so the handoff to the
+bootloader never survived. Keep it in the AXP209's data buffer, which
+stays powered while the SoC is off, as the vendor BSP does with its ZQ
+value: the magic, the ZQ result, the cpu_resume address and the DRAM
+geometry, with the magic written last, right before the power-down.
+
+Signed-off-by: Ondrej Jirman <megi@xff.cz>
+---
+ arch/arm/mach-sunxi/pm-sun5i.c | 78 +++++++---
+ 1 file changed, 55 insertions(+), 23 deletions(-)
+
+diff --git a/arch/arm/mach-sunxi/pm-sun5i.c b/arch/arm/mach-sunxi/pm-sun5i.c
+index 111111111111..222222222222 100644
+--- a/arch/arm/mach-sunxi/pm-sun5i.c
++++ b/arch/arm/mach-sunxi/pm-sun5i.c
+@@ -19,12 +19,14 @@
+  * here. Peripherals are expected to reinitialize their hardware in their
+  * driver resume callbacks.
+  *
+- * The handoff protocol with the SPL uses the battery backed RTC general
+- * purpose registers:
+- *   GP0: DRAM ZQ calibration result (SDR_ZQSR & 0xfffff)
+- *   GP1: physical address of cpu_resume
+- *   GP2: 0x53555350 ("SUSP") when a resume image is armed
+- *   GP3: SDR_DCR value (DRAM geometry)
++ * The A13 has no battery backed register of its own, so the handoff to
++ * the SPL lives in the AXP209's data buffer, which stays powered while
++ * the SoC is off (the vendor BSP keeps its ZQ value there too). All
++ * values are little endian:
++ *   0x04-0x05: "SP" while a resume is armed
++ *   0x06-0x08: DRAM ZQ calibration result (SDR_ZQSR & 0xfffff)
++ *   0x09-0x0c: physical address of cpu_resume
++ *   0x0d-0x0e: SDR_DCR bits 0-13 (DRAM geometry)
+  */
+ 
+ #include <linux/cpu_pm.h>
+@@ -51,14 +53,6 @@
+ #define SUN5I_HSTIMER_BASE		0x01c60000
+ #define SUN5I_DRAM_BASE			0x40000000
+ 
+-/* battery backed general purpose registers in the RTC block */
+-#define SUN5I_RTC_GP_REG(n)		(0x120 + 4 * (n))
+-#define SUN5I_STANDBY_GP_ZQ		SUN5I_RTC_GP_REG(0)
+-#define SUN5I_STANDBY_GP_RESUME		SUN5I_RTC_GP_REG(1)
+-#define SUN5I_STANDBY_GP_MAGIC		SUN5I_RTC_GP_REG(2)
+-#define SUN5I_STANDBY_GP_DCR		SUN5I_RTC_GP_REG(3)
+-#define SUN5I_STANDBY_MAGIC		0x53555350
+-
+ #define SUN5I_DRAMC_SDR_DCR		0x004
+ #define SUN5I_DRAMC_SDR_ZQSR		0x0b0
+ 
+@@ -92,6 +86,14 @@
+ #define AXP209_DCDC2_V_OUT		0x23
+ #define AXP209_VOFF_CTRL		0x31
+ #define AXP209_VOFF_SLEEP_ARM		BIT(3)
++#define AXP209_DATA_BUF(n)		(0x04 + (n))
++
++/* the SPL handoff in the AXP209 data buffer */
++#define SUN5I_HANDOFF_MAGIC		AXP209_DATA_BUF(0)
++#define SUN5I_HANDOFF_ZQ		AXP209_DATA_BUF(2)
++#define SUN5I_HANDOFF_RESUME		AXP209_DATA_BUF(5)
++#define SUN5I_HANDOFF_DCR		AXP209_DATA_BUF(9)
++#define SUN5I_HANDOFF_MAGIC_VAL		0x5053		/* "SP" */
+ /* rails cut for sleep: EXTEN, DCDC3, LDO4, DCDC2, LDO3 (LDO2/avcc stays) */
+ #define AXP209_SLEEP_OFF_MASK		0x5b
+ 
+@@ -214,6 +216,22 @@ static int sun5i_twi_xfer(u8 reg, u8 *val, bool write)
+ 	return ret;
+ }
+ 
++/* write the low n bytes of val to consecutive AXP registers */
++static int sun5i_axp_write_le(u8 reg, u32 val, int n)
++{
++	u8 byte;
++	int i, ret;
++
++	for (i = 0; i < n; i++) {
++		byte = val >> (8 * i);
++		ret = sun5i_twi_xfer(reg + i, &byte, true);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
+ static void sun5i_twi_setup(void)
+ {
+ 	/* APB1 to OSC24M and TWI0 clocked, to get a known 400kHz setup */
+@@ -253,7 +271,26 @@ static int sun5i_axp_prepare(void)
+ 		return ret;
+ 	pm.axp_sleep_val = val & ~AXP209_SLEEP_OFF_MASK;
+ 
+-	return 0;
++	/* the handoff, still disarmed: the magic goes last */
++	ret = sun5i_axp_write_le(SUN5I_HANDOFF_MAGIC, 0, 2);
++	if (!ret)
++		ret = sun5i_axp_write_le(SUN5I_HANDOFF_ZQ,
++				readl(pm.dramc + SUN5I_DRAMC_SDR_ZQSR) & 0xfffff, 3);
++	if (!ret)
++		ret = sun5i_axp_write_le(SUN5I_HANDOFF_RESUME,
++				virt_to_phys(cpu_resume), 4);
++	if (!ret)
++		ret = sun5i_axp_write_le(SUN5I_HANDOFF_DCR,
++				readl(pm.dramc + SUN5I_DRAMC_SDR_DCR) & 0x3fff, 2);
++
++	return ret;
++}
++
++static void sun5i_axp_disarm(void)
++{
++	sun5i_twi_setup();
++	if (sun5i_axp_write_le(SUN5I_HANDOFF_MAGIC, 0, 2))
++		pr_warn("sun5i-pm: resume handoff not cleared\n");
+ }
+ 
+ /*
+@@ -385,7 +422,8 @@ static void sun5i_hstimer_restore(void)
+ static int sun5i_pm_finish(unsigned long arg)
+ {
+ 	/* mark the resume image as armed */
+-	writel(SUN5I_STANDBY_MAGIC, pm.timer + SUN5I_STANDBY_GP_MAGIC);
++	if (sun5i_axp_write_le(SUN5I_HANDOFF_MAGIC, SUN5I_HANDOFF_MAGIC_VAL, 2))
++		return -EIO;
+ 
+ 	flush_cache_all();
+ 
+@@ -408,12 +446,6 @@ static int sun5i_pm_enter(suspend_state_t state)
+ 	save_regs(pm.hstimer, pm.hstimer_save, SUN5I_HSTIMER_WORDS);
+ 	memcpy(pm.training_save, pm.dram_start, sizeof(pm.training_save));
+ 
+-	writel(readl(pm.dramc + SUN5I_DRAMC_SDR_ZQSR) & 0xfffff,
+-	       pm.timer + SUN5I_STANDBY_GP_ZQ);
+-	writel(virt_to_phys(cpu_resume), pm.timer + SUN5I_STANDBY_GP_RESUME);
+-	writel(readl(pm.dramc + SUN5I_DRAMC_SDR_DCR),
+-	       pm.timer + SUN5I_STANDBY_GP_DCR);
+-
+ 	ret = sun5i_axp_prepare();
+ 	if (ret) {
+ 		pr_err("sun5i-pm: PMIC not reachable (%d)\n", ret);
+@@ -428,7 +460,7 @@ static int sun5i_pm_enter(suspend_state_t state)
+ 	cpu_pm_exit();
+ 
+ 	/* back from the SPL (or a failed power-down) */
+-	writel(0, pm.timer + SUN5I_STANDBY_GP_MAGIC);
++	sun5i_axp_disarm();
+ 
+ 	if (!ret) {
+ 		/* stop the rescue watchdog armed by the SPL */
+-- 
+Armbian
+

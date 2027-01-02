@@ -11,10 +11,6 @@ KERNEL_TEST_TARGET="current"
 BOOT_FDT_FILE="rockchip/rk3566-quartz64-zero.dtb"
 IMAGE_PARTITION_TABLE="gpt"
 
-# Onboard AIC8800DC Wi-Fi on SDIO, as on the Rock 3C.
-enable_extension "radxa-aic8800"
-AIC8800_TYPE="sdio"
-
 # Onboard AIC8800DC Bluetooth: UART HCI on ttyS1 (uart1, RTS/CTS).
 # i2c-tools: for rk817-input-limit.service (below).
 PACKAGE_LIST_BOARD="rfkill bluetooth bluez bluez-tools i2c-tools"

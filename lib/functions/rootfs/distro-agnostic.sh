@@ -501,6 +501,8 @@ function install_distribution_agnostic() {
 		display_alert "Done with family_tweaks" "$BOARD :: $LINUXFAMILY" "debug"
 	fi
 
+	[[ "${IMAGE_ONLINE_LOOKUPS}" == "no" ]] && disable_image_online_lookups
+
 	call_extension_method "post_family_tweaks" <<- 'FAMILY_TWEAKS'
 		*customize the tweaks made by $LINUXFAMILY-specific family_tweaks*
 		It is run after packages are installed in the rootfs, but before enabling additional services.
@@ -679,4 +681,26 @@ install_rclocal() {
 		exit 0
 	EOF
 	chmod +x "${SDCARD}"/etc/rc.local
+}
+
+# IMAGE_ONLINE_LOOKUPS=no: in the image, Armbian's own scripts send no request to external servers without being asked.
+# Not affected: APT, NTP, the connectivity check of NetworkManager, and everything the user starts.
+# In the image, not in the BSP package: the setting is not part of the BSP version, so a cached package could have another one.
+function disable_image_online_lookups() {
+	display_alert "Turning off online lookups in the image" "IMAGE_ONLINE_LOOKUPS=${IMAGE_ONLINE_LOOKUPS}" "info"
+	cat <<- 'EOD' > "${SDCARD}"/etc/default/armbian-online-lookups
+		# no: Armbian scripts send no request to external servers on their own.
+		# This turns off the WAN address in the login message, the featured feed, and the
+		# location lookup and public address check at the first login. Default: yes.
+		ONLINE_LOOKUPS=no
+	EOD
+
+	# armbian-firstrun-gui up to 0.1.39 does not read that file, only this preset. An answer in userpatches/firstboot.conf wins.
+	declare preset="${SDCARD}/root/.not_logged_in_yet"
+	if ! grep -qE '^[[:space:]]*(export[[:space:]]+)?SET_LANG_BASED_ON_LOCATION=' "${preset}"; then
+		# firstboot.conf can end without a newline.
+		if [[ -n "$(tail -c1 "${preset}")" ]]; then echo >> "${preset}"; fi
+		echo "SET_LANG_BASED_ON_LOCATION=n" >> "${preset}"
+	fi
+	return 0
 }

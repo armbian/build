@@ -8,8 +8,6 @@ BOOTCONFIG="huidu-hd3576v-rk3576_defconfig"
 # vendor 6.1 only: RK628 (HDMI-IN + LVDS/GVI bridge), NPU, MPP, Mali need the Rockchip BSP kernel
 KERNEL_TARGET="vendor"
 KERNEL_TEST_TARGET="vendor"
-FULL_DESKTOP="yes"
-BOOT_LOGO="desktop"
 BOOT_FDT_FILE="rockchip/rk3576-huidu-hd3576v.dtb"
 # overlays=panel-vbo-4k | uart7-rs485  (in /boot/armbianEnv.txt)
 OVERLAY_PREFIX_BOARD="huidu-hd3576v"
@@ -17,11 +15,8 @@ BOOT_SCENARIO="spl-blobs"
 IMAGE_PARTITION_TABLE="gpt"
 
 # WiFi6/BT: AIC8800D80 on SDIO (vendor 0xc8a1, device 0x0082/0x0182), BT over UART
-enable_extension "radxa-aic8800"
-AIC8800_TYPE="sdio"
-AIC8800_SDIO_BT="yes"
 AIC8800_BT_UART="/dev/ttyS4"
-PACKAGE_LIST_BOARD="rfkill bluetooth bluez bluez-tools"
+enable_extension "aic8800-bluetooth"
 
 # Audio naming: on-board ES8388 codec (headphone/speaker), RK628 HDMI-IN capture.
 # The SoC HDMI TX only feeds the RK628 LVDS/V-by-One bridge, so there is no HDMI audio card.

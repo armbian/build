@@ -30,7 +30,7 @@ function pre_customize_image__500_npu_teflon() {
 	# Use the `-` form: an explicit NPU_MESA_COMMIT= (empty) selects the
 	# branch head, as the pin error message says. Unset keeps the pin.
 	local mesa_commit="${NPU_MESA_COMMIT-71c0f9dcb1bb683fbcd8f47ac2df9b7d5f9236e6}"
-	local pip_packages="${NPU_TEFLON_PIP_PACKAGES:-tensorflow ai-edge-litert}"
+	local pip_packages="${NPU_TEFLON_PIP_PACKAGES:-tensorflow ai-edge-litert 'numpy<2.6'}"
 	local ninja_jobs="${NPU_TEFLON_NINJA_JOBS:-2}"
 	local mesa_cache="${NPU_MESA_CACHE:-${SRC}/cache/sources/npu-mesa}"
 

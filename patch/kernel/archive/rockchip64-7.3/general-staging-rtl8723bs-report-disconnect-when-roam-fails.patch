@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sascha Feig <feig@feignet.de>
+Date: Fri, 1 Jan 2027 01:30:00 +0100
+Subject: staging: rtl8723bs: report disconnect when a roam attempt fails
+
+cfg80211_rtw_connect() sets mlmepriv.not_indic_disco while it runs, so
+when wpa_supplicant issues a connect while associated (roam to another
+BSS of the same ESS), the driver drops the current link without telling
+cfg80211. If the join to the new BSS then fails, _FW_LINKED is already
+cleared and rtw_cfg80211_indicate_disconnect() only calls
+cfg80211_connect_result() with a failure status. That path in
+__cfg80211_connect_result() resets ssid_len but leaves wdev->connected
+set, so cfg80211 keeps believing the interface is connected to the old
+BSS and rejects every further connect request in cfg80211_connect():
+
+  nl80211: MLME connect failed: ret=-114 (Operation already in progress)
+  wlan0: Association request to the driver failed
+
+"iw dev wlan0 link" reports "Not connected", and neither "iw disconnect",
+ip link down/up nor restarting wpa_supplicant recovers the interface;
+only reloading the module does. Easy to hit on networks with several
+access points, where join attempts to some of them time out.
+
+Commit f7d120d9e0b9 ("staging: rtl8723bs: indicate disconnection when
+disconnecting") fixed the same symptom for the disconnect and leave_ibss
+paths, but left the connect path alone.
+
+Report a disconnect instead of a failed connect result whenever cfg80211
+still has the interface marked as connected.
+
+Tested on an RTL8723BS (SDIO, RK3328) with 7.3.11: eight forced roams
+between five access points, each followed by failed joins. Without the
+patch the interface is stuck after the first one, with it wpa_supplicant
+reconnects every time. 7.4 dropped the staging driver in favour of rtw88,
+so there is no upstream target for this fix.
+
+Signed-off-by: Sascha Feig <feig@feignet.de>
+---
+ drivers/staging/rtl8723bs/os_dep/ioctl_cfg80211.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/staging/rtl8723bs/os_dep/ioctl_cfg80211.c b/drivers/staging/rtl8723bs/os_dep/ioctl_cfg80211.c
+index 3468d41..1fb9753 100644
+--- a/drivers/staging/rtl8723bs/os_dep/ioctl_cfg80211.c
++++ b/drivers/staging/rtl8723bs/os_dep/ioctl_cfg80211.c
+@@ -476,7 +476,15 @@ void rtw_cfg80211_indicate_disconnect(struct adapter *padapter)
+ 		return;
+ 
+ 	if (!padapter->mlmepriv.not_indic_disco) {
+-		if (check_fwstate(&padapter->mlmepriv, _FW_LINKED)) {
++		/*
++		 * cfg80211 may still consider us connected: a connect request
++		 * issued while associated (roam) tears down the old link with
++		 * the indication suppressed. If the new join fails, report the
++		 * disconnect, a failed connect result does not clear the
++		 * connected state in cfg80211.
++		 */
++		if (check_fwstate(&padapter->mlmepriv, _FW_LINKED) ||
++		    pwdev->connected) {
+ 			cfg80211_disconnected(padapter->pnetdev, 0,
+ 					      NULL, 0, true, GFP_ATOMIC);
+ 		} else {

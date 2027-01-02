@@ -9,9 +9,7 @@ BOOT_FDT_FILE="amlogic/meson-sm1-bananapi-m2-pro.dtb"
 KERNEL_TARGET="current,edge"
 KERNEL_TEST_TARGET="current"
 MODULES_BLACKLIST="simpledrm" # SimpleDRM conflicts with Panfrost
-FULL_DESKTOP="yes"
 SERIALCON="ttyAML0"
-BOOT_LOGO="desktop"
 BOOTBRANCH_BOARD="tag:v2024.07"
 BOOTPATCHDIR="v2024.07"
 

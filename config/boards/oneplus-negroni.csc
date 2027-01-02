@@ -3,16 +3,17 @@
 declare -g BOARD_NAME="Negroni"
 declare -g BOARD_VENDOR="oneplus"
 declare -g BOARD_MAINTAINER=""
-declare -g BOARDFAMILY="sm8450-negroni"
+declare -g BOARDFAMILY="sm8450"
 declare -g INTRODUCED="2022"
 declare -g KERNEL_TARGET="edge"
 declare -g KERNEL_TEST_TARGET="edge"
 declare -g BOOTCONFIG="none"
 declare -g BOOT_FDT_FILE="qcom/sm8450-oneplus-negroni.dtb"
 declare -g IMAGE_PARTITION_TABLE="gpt"
-declare -g HAS_VIDEO_OUTPUT="no"
+declare -g DESKTOP_SUPPORT="no"
 declare -g EXTRAWIFI="no"
 declare -g INSTALL_ARMBIAN_FIRMWARE="no"
+declare -g INSTALL_CLONE_SUPPORTED="no" # ABL starts only boot_b
 declare -g SERIALCON="ttyGS0"
 
 # Needed after installation to rebuild and flash boot_b when the initramfs changes.
@@ -20,7 +21,7 @@ declare -g EXTRA_BSPDEPS="busybox-static, lz4, mkbootimg, python3"
 
 # Stock ABL does not accept an appended DTB. The kernel replaces the ABL device tree
 # with its built-in Negroni DTB, which also carries the command line (see the
-# sm8450-negroni kernel patches), so there is no armbianEnv.txt.
+# sm8450 kernel patches), so there is no armbianEnv.txt.
 
 function oneplus-negroni_is_userspace_supported() {
 	[[ "${RELEASE}" == "trixie" ]] && return 0

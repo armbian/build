@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Sat, 12 Dec 2026 16:00:37 +0000
+Subject: media: rockchip: rkcif: write the MIPI interrupt enable mask
+
+rkcif_mipi_start_streaming() ORs the frame end bits of a stream into
+the interrupt enable register and keeps every other bit it holds. The
+register comes out of the block reset and out of a power domain cycle
+as 0x07ffffff, all 27 sources enabled, but the handler claims the
+interrupt only for a frame end. On an RV1126 at 30 frames per second
+the line counter interrupt alone then raises about a thousand
+interrupts per second, 97 percent of them returned as unhandled. Write
+FIFO overflows on top of that made the kernel disable the interrupt,
+after which frames completed only from the spurious interrupt poll.
+
+Keep the sources enabled by the streams of an interface in a mask
+under the register lock, write the register from it at stream start
+and stop, and claim the interrupt whenever the handler has read and
+cleared a status bit.
+
+Fixes: 1f2353f5a1af ("media: rockchip: rkcif: add support for rk3568 vicap mipi capture")
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+Link: https://lore.kernel.org/all/4dab5e29db1e91c4cbba988e373711ba943216e9.1797085955.git.daniel@makrotopia.org/
+---
+ drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c | 14 ++++++----
+ drivers/media/platform/rockchip/rkcif/rkcif-common.h       |  1 +
+ 2 files changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c b/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
+@@ -743,9 +743,9 @@ static int rkcif_mipi_start_streaming(struct rkcif_stream *stream)
+ 	int_mask |= RKCIF_MIPI_INT_FRAME1_END(stream->id);
+ 
+ 	scoped_guard(spinlock_irqsave, &interface->irq_reg_lock) {
+-		int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTEN);
+-		int_temp |= int_mask;
+-		rkcif_mipi_write(interface, RKCIF_MIPI_INTEN, int_temp);
++		interface->irq_en |= int_mask;
++		rkcif_mipi_write(interface, RKCIF_MIPI_INTEN,
++				 interface->irq_en);
+ 
+ 		int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTSTAT);
+ 		int_temp &= ~int_mask;
+@@ -781,9 +781,9 @@ static void rkcif_mipi_stop_streaming(struct rkcif_stream *stream)
+ 	int_mask |= RKCIF_MIPI_INT_FRAME1_END(stream->id);
+ 
+ 	scoped_guard(spinlock_irqsave, &interface->irq_reg_lock) {
+-		int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTEN);
+-		int_temp &= ~int_mask;
+-		rkcif_mipi_write(interface, RKCIF_MIPI_INTEN, int_temp);
++		interface->irq_en &= ~int_mask;
++		rkcif_mipi_write(interface, RKCIF_MIPI_INTEN,
++				 interface->irq_en);
+ 
+ 		int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTSTAT);
+ 		int_temp &= ~int_mask;
+@@ -814,6 +814,8 @@ irqreturn_t rkcif_mipi_isr(int irq, void *ctx)
+ 
+ 		intstat = rkcif_mipi_read(interface, RKCIF_MIPI_INTSTAT);
+ 		rkcif_mipi_write(interface, RKCIF_MIPI_INTSTAT, intstat);
++		if (intstat)
++			ret = IRQ_HANDLED;
+ 
+ 		for (unsigned int j = 0; j < interface->streams_num; j++) {
+ 			struct rkcif_stream *stream = &interface->streams[j];
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-common.h b/drivers/media/platform/rockchip/rkcif/rkcif-common.h
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-common.h
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-common.h
+@@ -200,6 +200,7 @@ struct rkcif_interface {
+ 
+ 	/* interrupt enable and status are shared by the streams of a block */
+ 	spinlock_t irq_reg_lock;
++	u32 irq_en;
+ 
+ 	void (*set_crop)(struct rkcif_stream *stream, u16 left, u16 top);
+ };
+-- 
+Armbian

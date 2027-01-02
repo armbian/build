@@ -16,6 +16,11 @@ setenv earlycon "off"
 
 test -n "${distro_bootpart}" || distro_bootpart=1
 
+# If armbianEnv.txt cannot be read, use the partition the boot script was loaded from
+if part uuid ${devtype} ${devnum}:${distro_bootpart} root_partuuid; then
+	if test -n "${root_partuuid}"; then setenv rootdev "PARTUUID=${root_partuuid}"; fi
+fi
+
 echo "Boot script loaded from ${devtype} ${devnum}:${distro_bootpart}"
 
 if test -e ${devtype} ${devnum}:${distro_bootpart} ${prefix}armbianEnv.txt; then

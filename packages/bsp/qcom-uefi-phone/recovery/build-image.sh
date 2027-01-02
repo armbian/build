@@ -15,8 +15,8 @@ function qcom_uefi_phone_build_recovery_image() {
 		exit_with_error "Recovery requires one installed kernel" "${IMAGE_INSTALLED_KERNEL_VERSION}"
 
 	local recovery_version="${recovery_modules[0]##*/}"
-	local recovery_lib="/usr/lib/linux-u-boot-${BRANCH}-${BOARD}"
-	local recovery_work recovery_chroot recovery_package recovery_deb recovery_hash package_version
+	local uboot_dir="/usr/lib/linux-u-boot-${BRANCH}-${BOARD}"
+	local recovery_work recovery_chroot
 	deploy_qemu_binary_to_chroot "${MOUNT}" "${recovery_name}"
 	mount_chroot "${MOUNT}/"
 	recovery_work=$(mktemp -d "${MOUNT}/tmp/${recovery_name}.XXXXXX")
@@ -32,28 +32,37 @@ function qcom_uefi_phone_build_recovery_image() {
 	)
 	run_host_command_logged ukify "${ukify_args[*]@Q}"
 	run_host_command_logged python3 "${recovery_src}/bundle-uboot.py" --uki \
-		"${MOUNT}${recovery_lib}/u-boot-${BOARD}.img" "${recovery_work}/recovery.efi" \
+		"${MOUNT}${uboot_dir}/u-boot-${BOARD}.img" "${recovery_work}/recovery.efi" \
 		"${DESTIMG}/${version}.u-boot.img"
 
-	# Keep the UKI next to the loader for subsequent explicit installs.
-	recovery_hash=$(sha256sum "${recovery_work}/recovery.efi" | cut -c1-12)
-	package_version="${REVISION}+${recovery_version}.$(date -u +%Y%m%d%H%M%S).${recovery_hash}"
-	recovery_package="${recovery_work}/package"
-	mkdir -p "${recovery_package}/DEBIAN"
-	install -Dm644 "${recovery_work}/recovery.efi" "${recovery_package}${recovery_lib}/recovery.efi"
-	cat > "${recovery_package}/DEBIAN/control" <<- EOF
-		Package: armbian-${recovery_name}
-		Version: ${package_version}
-		Architecture: arm64
-		Maintainer: Armbian Developers <info@armbian.com>
-		Depends: linux-u-boot-${BOARD}-${BRANCH}, python3
-		Description: Standalone ${QCOM_UEFI_MODEL} USB recovery snapshot
-	EOF
-	recovery_deb="armbian-${recovery_name}_${package_version}_arm64.deb"
-	run_host_command_logged dpkg-deb -Zxz --build --root-owner-group "${recovery_package}" "${DEB_STORAGE}/${recovery_deb}"
-	install -m644 "${DEB_STORAGE}/${recovery_deb}" "${recovery_work}/recovery.deb"
+	qcom_uefi_phone_package_recovery "${recovery_work}" "armbian-${recovery_name}"
 	chroot_custom "${MOUNT}" dpkg -i "${recovery_chroot}/recovery.deb"
 	rm -rf "${recovery_work}"
 	umount_chroot "${MOUNT}/"
 	undeploy_qemu_binary_from_chroot "${MOUNT}" "${recovery_name}"
+}
+
+function qcom_uefi_phone_package_recovery() {
+	local recovery_work="$1" virtual_package="$2"
+	local package_name="${virtual_package}-${BRANCH}"
+	local recovery_package recovery_deb recovery_hash package_version
+	recovery_hash=$(sha256sum "${recovery_work}/recovery.efi" | cut -c1-12)
+	# An explicit Debian revision keeps the timestamp in the upstream version after a hyphenated REVISION.
+	package_version="${REVISION}+$(date -u +%Y%m%d%H%M%S).${recovery_hash}-1"
+	recovery_package="${recovery_work}/package"
+	mkdir -p "${recovery_package}/DEBIAN"
+	install -Dm644 "${recovery_work}/recovery.efi" "${recovery_package}/usr/lib/${virtual_package}/recovery.efi"
+	cat > "${recovery_package}/DEBIAN/control" <<- EOF
+		Package: ${package_name}
+		Version: ${package_version}
+		Architecture: arm64
+		Provides: ${virtual_package}
+		Conflicts: ${virtual_package}
+		Replaces: ${virtual_package}
+		Maintainer: Armbian Developers <info@armbian.com>
+		Description: Standalone ${QCOM_UEFI_MODEL} USB recovery snapshot
+	EOF
+	recovery_deb="${package_name}_${package_version}_arm64.deb"
+	run_host_command_logged dpkg-deb -Zxz --build --root-owner-group "${recovery_package}" "${DEB_STORAGE}/${recovery_deb}"
+	install -m644 "${DEB_STORAGE}/${recovery_deb}" "${recovery_work}/recovery.deb"
 }

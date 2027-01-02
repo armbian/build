@@ -346,10 +346,10 @@ class PatchInPatchFile:
 		self.failed_to_parse: bool = False
 
 		# Basic parsing of properly mbox-formatted patches
-		self.desc: str = downgrade_to_ascii(desc) if desc is not None else None
+		self.desc: str = clean_broken_utf8(desc) if desc is not None else None
 		self.from_name, self.from_email = self.parse_from_name_email(from_hdr) if from_hdr is not None else (
 			None, None)
-		self.subject: str = downgrade_to_ascii(fix_patch_subject(sbj_hdr)) if sbj_hdr is not None else None
+		self.subject: str = clean_broken_utf8(fix_patch_subject(sbj_hdr)) if sbj_hdr is not None else None
 		self.date = email.utils.parsedate_to_datetime(date_hdr) if date_hdr is not None else None
 		self.message_id: str | None = None
 		if msgid_hdr is not None:
@@ -381,10 +381,10 @@ class PatchInPatchFile:
 			self.problems.append("invalid_author")
 			log.debug(
 				f"Failed to parse name and email from: '{from_str}' while parsing patch {self.counter} in file {self.parent.full_file_path()}")
-			return downgrade_to_ascii(remove_quotes(from_str)), "unknown-email@domain.tld"
+			return clean_broken_utf8(remove_quotes(from_str)), "unknown-email@domain.tld"
 		else:
 			# Return the name and email
-			return downgrade_to_ascii(remove_quotes(m.group("name"))), remove_quotes(m.group("email"))
+			return clean_broken_utf8(remove_quotes(m.group("name"))), remove_quotes(m.group("email"))
 
 	def one_line_patch_stats(self) -> str:
 		if (not self.failed_to_parse) and (not self.parent.patch_dir.is_autogen_dir):
@@ -884,7 +884,7 @@ def fix_patch_subject(subject):
 	# replace newlines with one space
 	subject = re.sub(r"\s+", " ", subject.strip())
 	# replace every non-printable character with a space
-	subject = re.sub(r"[^\x20-\x7e]", " ", subject)
+	subject = "".join(c if c.isprintable() else " " for c in subject)
 	# replace two consecutive spaces with one
 	subject = re.sub(r" {2}", " ", subject).strip()
 	# remove tags from the beginning of the subject
@@ -991,9 +991,13 @@ def header_to_str(value) -> "str | None":
 	return "".join(parts)
 
 
-# Hack
-def downgrade_to_ascii(utf8: str) -> str:
-	return unidecode(utf8)
+# What Python leaves in a string in place of bytes it could not decode.
+REGEX_BROKEN_UTF8 = re.compile("[\ufffd\ud800-\udfff]")
+
+
+# Convert text with undecodable bytes to ASCII; keep all other text as it is.
+def clean_broken_utf8(text: str) -> str:
+	return unidecode(text) if REGEX_BROKEN_UTF8.search(text) else text
 
 
 def remove_quotes(utf8: str) -> str:
@@ -1098,13 +1102,13 @@ def perform_git_archeology(
 			""
 		])
 
-	patch.desc = downgrade_to_ascii("\n".join([f"> X-Git-Archeology: {line}" for line in other_suspects_desc]))
+	patch.desc = clean_broken_utf8("\n".join([f"> X-Git-Archeology: {line}" for line in other_suspects_desc]))
 
 	if patch.subject is None:
-		patch.subject = downgrade_to_ascii("[ARCHEOLOGY] " + main_suspect_subject)
+		patch.subject = clean_broken_utf8("[ARCHEOLOGY] " + main_suspect_subject)
 	if patch.date is None:
 		patch.date = main_suspect.committed_datetime
 	if patch.from_name is None or patch.from_email is None:
-		patch.from_name, patch.from_email = downgrade_to_ascii(
+		patch.from_name, patch.from_email = clean_broken_utf8(
 			main_suspect.author.name), main_suspect.author.email
 	return True
