@@ -284,16 +284,16 @@ function install_distribution_agnostic() {
 					;;
 				*)
 					display_alert "Deploying boot script" "${bootscript_src_path}/${bootscript_src}" "info"
-					run_host_command_logged cp -pv "${bootscript_src_path}/${bootscript_src}" "${SDCARD}/boot/${bootscript_dst}"
+					run_host_command_logged cp -v --preserve=timestamps "${bootscript_src_path}/${bootscript_src}" "${SDCARD}/boot/${bootscript_dst}"
 					;;
 			esac
 		fi
 
 		if [[ -n $BOOTENV_FILE ]]; then
 			if [[ -f $USERPATCHES_PATH/bootenv/$BOOTENV_FILE ]]; then
-				run_host_command_logged cp -pv "$USERPATCHES_PATH/bootenv/${BOOTENV_FILE}" "${SDCARD}"/boot/armbianEnv.txt
+				run_host_command_logged cp -v --preserve=timestamps "$USERPATCHES_PATH/bootenv/${BOOTENV_FILE}" "${SDCARD}"/boot/armbianEnv.txt
 			elif [[ -f $SRC/config/bootenv/$BOOTENV_FILE ]]; then
-				run_host_command_logged cp -pv "${SRC}/config/bootenv/${BOOTENV_FILE}" "${SDCARD}"/boot/armbianEnv.txt
+				run_host_command_logged cp -v --preserve=timestamps "${SRC}/config/bootenv/${BOOTENV_FILE}" "${SDCARD}"/boot/armbianEnv.txt
 			fi
 		fi
 
@@ -302,9 +302,9 @@ function install_distribution_agnostic() {
 		if [[ $ROOTFS_TYPE == nfs ]]; then
 			display_alert "Copying NFS boot script template"
 			if [[ -f $USERPATCHES_PATH/nfs-boot.cmd ]]; then
-				run_host_command_logged cp -pv "$USERPATCHES_PATH"/nfs-boot.cmd "${SDCARD}"/boot/boot.cmd
+				run_host_command_logged cp -v --preserve=timestamps "$USERPATCHES_PATH"/nfs-boot.cmd "${SDCARD}"/boot/boot.cmd
 			else
-				run_host_command_logged cp -pv "${SRC}"/config/templates/nfs-boot.cmd.template "${SDCARD}"/boot/boot.cmd
+				run_host_command_logged cp -v --preserve=timestamps "${SRC}"/config/templates/nfs-boot.cmd.template "${SDCARD}"/boot/boot.cmd
 			fi
 		fi
 
