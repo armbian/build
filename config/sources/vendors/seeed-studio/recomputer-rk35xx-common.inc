@@ -90,21 +90,22 @@ function pre_install_distribution_specific__recomputer_install_seeed_packages() 
 	display_alert "Seeed packages installed successfully" "seeed-apt: ${pkgs[*]}" "info"
 }
 
-# USB gadget defaults (ACM + RNDIS, usb0 management link)
+# USB gadget defaults (ACM + NCM, usb0 management link)
 function post_family_tweaks__recomputer_enable_usb_gadget_defaults() {
 	if [[ "${SEEED_USB_GADGET_ENABLE:-"${SEEED_DEFAULT_ENABLE:-"yes"}"}" == "no" ]]; then
 		display_alert "$BOARD" "Skipping USB gadget defaults (SEEED_USB_GADGET_ENABLE=no)" "info"
 		return 0
 	fi
 
-	display_alert "$BOARD" "Configuring USB gadget defaults (ACM + RNDIS, usb0 management link)" "info"
+	# NCM has in-box drivers on Linux, macOS and Windows 10 1809+; RNDIS is not supported by macOS.
+	display_alert "$BOARD" "Configuring USB gadget defaults (ACM + NCM, usb0 management link)" "info"
 
 	do_with_retries 3 chroot_sdcard_apt_get_install dnsmasq
 
-	# USB gadget mode selection (ACM serial + RNDIS network)
+	# USB gadget mode selection (ACM serial + NCM network)
 	cat > "${SDCARD}/etc/init.d/.usb_config" <<- EOF
 		usb_acm_en
-		usb_rndis_en
+		usb_ncm_en
 	EOF
 
 	# NM static IP connection for usb0
