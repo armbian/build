@@ -1,0 +1,1168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shivam Maurya <54358380+shvmm@users.noreply.github.com>
+Date: Sat, 02 Jan 2027 00:00:00 +0000
+Subject: drm/sun4i: a523: skip legacy MMIO plane writes and add RCQ VI overlay support
+
+On Allwinner A523/A527 (DE33/v35x), legacy sun8i_ui_layer_atomic_update()
+programmed logical UI channel 1 directly at 0x5121000 (which is physical
+VI channel 1 in silicon expecting TOP_LADDR0 at +0x18 while the legacy UI
+path wrote +0x10, leaving +0x18 at 0x0 and triggering an L1 PageTable
+Invalid IOMMU fault at address 0x0).
+
+Fix the fault and implement full dedicated VI overlay/underlay support on
+VCH0 (phys 0) through the RCQ engine:
+
+- Add bool uses_rcq to struct sun8i_layer_cfg (enabled on
+  sun55i_a523_mixer0_cfg) and return early from
+  sun8i_{ui,vi}_layer_atomic_update() when uses_rcq is true so legacy MMIO
+  writes never touch DE33 datapath registers.
+- Enforce ASU scaler dimension bounds (8 <= w,h, src_w <= 4096) in
+  sun8i_vi_layer_atomic_check() when scaling, subsampled, or using a
+  fractional source origin.
+- Export sun8i_vi_scaler_get_asu_coeff() and sun8i_csc_get_de33_coeffs() to
+  reuse existing coefficient tables for the v35x ASU scaler and CCSC.
+- Add the 25 VCH0 RCQ blocks (OVL_V, ASU, CCSC, and bypass blocks including
+  CDC_GTM), route VCH0 -> disp 0 / port 0 in detop, extend RGB format
+  support, and implement sun55i_de_vi_layer_update() for RGB + YUV
+  (NV12/NV21/NV16/NV61/YUV420/YVU420/YUV422/YVU422/YUV411/YVU411/YUYV/UYVY/
+  YVYU/VYUY/P010/P210) with U/V swap, horizontal chroma phase divided by
+  format->hsub, ASU ED-scale, and BT.601/709/2020 CSC.
+- Guard sun55i_de_vi_disable() flag updates and shadow clears with
+  de->arm_lock so a pending arm cannot race with VI disable.
+- Rebuild blender pipes densely in ascending normalized_zpos order in
+  sun55i_de_commit() so VI can operate either as an overlay above the
+  primary plane or as an underlay beneath an ARGB8888 primary plane.
+- Set dma_set_mask_and_coherent(32-bit) and dma_set_max_seg_size(UINT_MAX)
+  on the mixer for IOMMU-backed scanout.
+
+Signed-off-by: Shivam Maurya <54358380+shvmm@users.noreply.github.com>
+
+---
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.h b/drivers/gpu/drm/sun4i/sun8i_mixer.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.h
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.h
+@@ -224,6 +224,7 @@
+ 	unsigned int	de_type;
+ 	unsigned int	scanline_yuv;
+ 	unsigned int	de2_fcc_alpha : 1;
++	bool		uses_rcq;
+ };
+ 
+ /**
+
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.c b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -751,11 +751,12 @@
+ 	 * Restrict the DMA mask so that the mixer won't be
+ 	 * allocated some memory that is too high.
+ 	 */
+-	ret = dma_set_mask(dev, DMA_BIT_MASK(32));
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+ 	if (ret) {
+ 		dev_err(dev, "Cannot do 32-bit DMA.\n");
+ 		return ret;
+ 	}
++	dma_set_max_seg_size(dev, UINT_MAX);
+ 
+ 	mixer = devm_kzalloc_obj(dev, *mixer);
+ 	if (!mixer)
+@@ -1228,6 +1229,7 @@
+ 		.de_type	= SUN8I_MIXER_DE33,
+ 		.scaler_mask	= 0xf,
+ 		.scanline_yuv	= 4096,
++		.uses_rcq	= true,
+ 	},
+ 	.de_type	= SUN8I_MIXER_DE33,
+ 	.mod_rate	= 600000000,
+
+diff --git a/drivers/gpu/drm/sun4i/sun8i_ui_layer.c b/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
+@@ -198,6 +198,10 @@
+ 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state,
+ 									   plane);
+ 	struct sun8i_layer *layer = plane_to_sun8i_layer(plane);
++
++	/* v35x DE commits planes exclusively through RCQ in mixer commit. */
++	if (layer->cfg->uses_rcq)
++		return;
+ 
+ 	if (!new_state->crtc || !new_state->visible) {
+ 		sun8i_ui_layer_disable(layer);
+
+diff --git a/drivers/gpu/drm/sun4i/sun8i_vi_layer.c b/drivers/gpu/drm/sun4i/sun8i_vi_layer.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_vi_layer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_vi_layer.c
+@@ -265,10 +265,28 @@
+ 		max_scale = SUN8I_VI_SCALER_SCALE_MAX;
+ 	}
+ 
+-	return drm_atomic_helper_check_plane_state(new_plane_state,
+-						   crtc_state,
+-						   min_scale, max_scale,
+-						   true, true);
++	ret = drm_atomic_helper_check_plane_state(new_plane_state,
++						  crtc_state,
++						  min_scale, max_scale,
++						  true, true);
++	if (ret || !new_plane_state->visible || !layer->cfg->uses_rcq)
++		return ret;
++
++	if (fmt->hsub > 1 || fmt->vsub > 1 ||
++	    (new_plane_state->src.x1 & 0xffff) ||
++	    (new_plane_state->src.y1 & 0xffff) ||
++	    (drm_rect_width(&new_plane_state->src) >> 16) != drm_rect_width(&new_plane_state->dst) ||
++	    (drm_rect_height(&new_plane_state->src) >> 16) != drm_rect_height(&new_plane_state->dst)) {
++		u32 src_w = drm_rect_width(&new_plane_state->src) >> 16;
++		u32 src_h = drm_rect_height(&new_plane_state->src) >> 16;
++		u32 dst_w = drm_rect_width(&new_plane_state->dst);
++		u32 dst_h = drm_rect_height(&new_plane_state->dst);
++
++		if (src_w < 8 || src_h < 8 || dst_w < 8 || dst_h < 8 || src_w > 4096)
++			return -EINVAL;
++	}
++
++	return 0;
+ }
+ 
+ static void sun8i_vi_layer_atomic_update(struct drm_plane *plane,
+@@ -277,6 +295,10 @@
+ 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state,
+ 									   plane);
+ 	struct sun8i_layer *layer = plane_to_sun8i_layer(plane);
++
++	/* v35x DE commits planes exclusively through RCQ in mixer commit. */
++	if (layer->cfg->uses_rcq)
++		return;
+ 
+ 	if (!new_state->crtc || !new_state->visible) {
+ 		sun8i_vi_layer_disable(layer);
+
+diff --git a/drivers/gpu/drm/sun4i/sun8i_vi_scaler.h b/drivers/gpu/drm/sun4i/sun8i_vi_scaler.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_vi_scaler.h
++++ b/drivers/gpu/drm/sun4i/sun8i_vi_scaler.h
+@@ -77,5 +77,11 @@
+ 			   u32 src_w, u32 src_h, u32 dst_w, u32 dst_h,
+ 			   u32 hscale, u32 vscale, u32 hphase, u32 vphase,
+ 			   const struct drm_format_info *format);
++void sun8i_vi_scaler_get_asu_coeff(u32 y_hstep, u32 y_vstep,
++				   u32 c_hstep, u32 c_vstep,
++				   const struct drm_format_info *format,
++				   const u32 **yh0, const u32 **yh1,
++				   const u32 **yv, const u32 **ch0,
++				   const u32 **ch1, const u32 **cv);
+ 
+ #endif
+
+diff --git a/drivers/gpu/drm/sun4i/sun8i_vi_scaler.c b/drivers/gpu/drm/sun4i/sun8i_vi_scaler.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_vi_scaler.c
++++ b/drivers/gpu/drm/sun4i/sun8i_vi_scaler.c
+@@ -1008,3 +1008,43 @@
+ 	sun8i_vi_scaler_set_coeff(layer->regs, base,
+ 				  hscale, vscale, format);
+ }
++
++/*
++ * Return pointers to the 32-phase polyphase coefficient sets for the v35x
++ * ASU scaler. Steps are in 19-bit fractional fixed-point (1.0 == 1 << 19);
++ * sun8i_vi_scaler_coef_index() expects 20-bit fractional fixed-point.
++ */
++void sun8i_vi_scaler_get_asu_coeff(u32 y_hstep, u32 y_vstep,
++				   u32 c_hstep, u32 c_vstep,
++				   const struct drm_format_info *format,
++				   const u32 **yh0, const u32 **yh1,
++				   const u32 **yv, const u32 **ch0,
++				   const u32 **ch1, const u32 **cv)
++{
++	const u32 *c_left, *c_right, *c_vert;
++	unsigned int off;
++
++	if (format->hsub == 1 && format->vsub == 1) {
++		c_left = lan3coefftab32_left;
++		c_right = lan3coefftab32_right;
++		c_vert = lan2coefftab32;
++	} else {
++		c_left = bicubic8coefftab32_left;
++		c_right = bicubic8coefftab32_right;
++		c_vert = bicubic4coefftab32;
++	}
++
++	off = sun8i_vi_scaler_coef_index(y_hstep << 1) * SUN8I_VI_SCALER_COEFF_COUNT;
++	*yh0 = &lan3coefftab32_left[off];
++	*yh1 = &lan3coefftab32_right[off];
++
++	off = sun8i_vi_scaler_coef_index(y_vstep << 1) * SUN8I_VI_SCALER_COEFF_COUNT;
++	*yv = &lan2coefftab32[off];
++
++	off = sun8i_vi_scaler_coef_index(c_hstep << 1) * SUN8I_VI_SCALER_COEFF_COUNT;
++	*ch0 = &c_left[off];
++	*ch1 = &c_right[off];
++
++	off = sun8i_vi_scaler_coef_index(c_vstep << 1) * SUN8I_VI_SCALER_COEFF_COUNT;
++	*cv = &c_vert[off];
++}
+
+diff --git a/drivers/gpu/drm/sun4i/sun8i_csc.h b/drivers/gpu/drm/sun4i/sun8i_csc.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_csc.h
++++ b/drivers/gpu/drm/sun4i/sun8i_csc.h
+@@ -30,5 +30,8 @@
+ 
+ void sun8i_csc_config(struct sun8i_layer *layer,
+ 		      struct drm_plane_state *state);
++void sun8i_csc_get_de33_coeffs(enum drm_color_encoding encoding,
++			       enum drm_color_range range,
++			       u32 csc[15]);
+ 
+ #endif
+
+diff --git a/drivers/gpu/drm/sun4i/sun8i_csc.c b/drivers/gpu/drm/sun4i/sun8i_csc.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_csc.c
++++ b/drivers/gpu/drm/sun4i/sun8i_csc.c
+@@ -216,6 +216,10 @@
+ 	return value;
+ }
+ 
++void sun8i_csc_get_de33_coeffs(enum drm_color_encoding encoding,
++			       enum drm_color_range range,
++			       u32 csc[15]);
++
+ static void sun8i_de33_convert_table(const u32 *src, u32 *dst)
+ {
+ 	dst[0] = sun8i_de33_ccsc_get_constant(src[3]);
+@@ -317,3 +321,15 @@
+ 			mode, state->color_encoding,
+ 			state->color_range);
+ }
++
++void sun8i_csc_get_de33_coeffs(enum drm_color_encoding encoding,
++			       enum drm_color_range range,
++			       u32 csc[15])
++{
++	if (encoding >= DRM_COLOR_ENCODING_MAX)
++		encoding = DRM_COLOR_YCBCR_BT709;
++	if (range >= DRM_COLOR_RANGE_MAX)
++		range = DRM_COLOR_YCBCR_LIMITED_RANGE;
++
++	sun8i_de33_convert_table(yuv2rgb_de3[range][encoding], csc);
++}
+
+diff --git a/drivers/gpu/drm/sun4i/sun55i_de.h b/drivers/gpu/drm/sun4i/sun55i_de.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun55i_de.h
++++ b/drivers/gpu/drm/sun4i/sun55i_de.h
+@@ -52,7 +52,9 @@
+  * the DRM primary plane, the last one carries the X hardware cursor.
+  */
+ #define SUN55I_DE_UI_CHANNELS		3
++#define SUN55I_DE_TOTAL_CHANNELS	4	/* 1 VI (phys 0) + 3 UI (phys 6..8) */
+ #define SUN55I_DE_OVL_UI_PHYS_CHN	6	/* first UI channel (phys) */
++#define SUN55I_DE_OVL_VI_PHYS_CHN	0	/* dedicated VI channel (VCH0) */
+ 
+ /* shared datapath blocks (one set per display pipe) */
+ enum {
+@@ -84,10 +86,55 @@
+ 	SUN55I_DE_BLKCH_CDC_CTL,	/* channel CDC colour ctl: zeroed */
+ };
+ 
++/* per-VI-channel (VCH0 / phys 0) RCQ block kinds */
++enum {
++	SUN55I_DE_BLKVI_OVL_LAY01,	/* +0x1000, size 0x60 (lay0 + lay1) */
++	SUN55I_DE_BLKVI_OVL_LAY23,	/* +0x1060, size 0x60 (lay2 + lay3) */
++	SUN55I_DE_BLKVI_OVL_PARA,	/* +0x10c0, size 0x40 (haddr/win/ds) */
++	SUN55I_DE_BLKVI_ASU_CTL,	/* +0x4000, size 0x14 (ctl/g_alpha/mode) */
++	SUN55I_DE_BLKVI_ASU_PEAK,	/* +0x4020, size 0x20 (diret_thr/peaking) */
++	SUN55I_DE_BLKVI_ASU_ATTR,	/* +0x4040, size 0x10 (out_size/crop/demo) */
++	SUN55I_DE_BLKVI_ASU_YPARA,	/* +0x4050, size 0x20 */
++	SUN55I_DE_BLKVI_ASU_CPARA,	/* +0x4070, size 0x20 */
++	SUN55I_DE_BLKVI_ASU_COEF0,	/* +0x4100, size 0x80 (y_hcoef0) */
++	SUN55I_DE_BLKVI_ASU_COEF1,	/* +0x4200, size 0x80 (y_hcoef1) */
++	SUN55I_DE_BLKVI_ASU_COEF2,	/* +0x4300, size 0x80 (y_vcoef) */
++	SUN55I_DE_BLKVI_ASU_COEF3,	/* +0x4400, size 0x80 (c_hcoef0) */
++	SUN55I_DE_BLKVI_ASU_COEF4,	/* +0x4500, size 0x80 (c_hcoef1) */
++	SUN55I_DE_BLKVI_ASU_COEF5,	/* +0x4600, size 0x80 (c_vcoef) */
++	SUN55I_DE_BLKVI_CCSC,		/* +0x0800, size 0x44 */
++	SUN55I_DE_BLKVI_FBD_CTL,	/* +0x5000, size 0x04 */
++	SUN55I_DE_BLKVI_ATW_CTL,	/* +0x5100, size 0x04 */
++	SUN55I_DE_BLKVI_TFBD_CTL,	/* +0x5400, size 0x04 */
++	SUN55I_DE_BLKVI_SHARP_CTL,	/* +0x6000, size 0x04 */
++	SUN55I_DE_BLKVI_SNR_CTL,	/* +0x6400, size 0x04 */
++	SUN55I_DE_BLKVI_CDC_CTL,	/* +0x8000, size 0x04 */
++	SUN55I_DE_BLKVI_CDC_GTM,	/* +0x8100, size 0x04 */
++	SUN55I_DE_BLKVI_DCI_CTL,	/* +0x10000, size 0x04 */
++	SUN55I_DE_BLKVI_FCM_CTL,	/* +0x11000, size 0x04 */
++	SUN55I_DE_BLKVI_FCM_CSC,	/* +0x14000, size 0x04 */
++	SUN55I_DE_BLK_PER_VI_CH,
++};
++
+ #define SUN55I_DE_BLK_CH(c, k)	(SUN55I_DE_BLK_UI_BASE_IDX + \
+ 				 (c) * SUN55I_DE_BLK_PER_UI_CH + (k))
+-#define SUN55I_DE_BLK_NUM	(SUN55I_DE_BLK_UI_BASE_IDX + \
+-				 SUN55I_DE_UI_CHANNELS * SUN55I_DE_BLK_PER_UI_CH)
++#define SUN55I_DE_BLK_VI_BASE_IDX (SUN55I_DE_BLK_UI_BASE_IDX + \
++				   SUN55I_DE_UI_CHANNELS * SUN55I_DE_BLK_PER_UI_CH)
++#define SUN55I_DE_BLK_VI(k)	(SUN55I_DE_BLK_VI_BASE_IDX + (k))
++#define SUN55I_DE_BLK_NUM	(SUN55I_DE_BLK_VI_BASE_IDX + \
++				 SUN55I_DE_BLK_PER_VI_CH)
++
++/* staged per-plane state used to build zpos-sorted blender pipes at commit */
++struct sun55i_de_chn_state {
++	bool		enabled;
++	unsigned int	zpos;
++	u32		rout_port;
++	u32		dst_x, dst_y, dst_w, dst_h;
++	bool		has_alpha;
++	u8		pixel_blend_mode;
++	u8		alpha;
++	u32		base_attctl;
++};
+ 
+ /**
+  * struct sun55i_de - v35x RCQ engine state (one display pipe)
+@@ -110,6 +157,8 @@
+ 	struct sun55i_de_block		blocks[SUN55I_DE_BLK_NUM];
+ 	unsigned int			tcon_id;
+ 	struct sun8i_mixer		*mixer;		/* back-ref for the timer */
++	struct sun55i_de_chn_state	chns[SUN55I_DE_TOTAL_CHANNELS];
++	bool				vi_dirty;	/* VI enable/disable needs RCQ flush */
+ 
+ 	/*
+ 	 * Beam-gated arm. The RCQ latches ~immediately when armed and is not
+
+diff --git a/drivers/gpu/drm/sun4i/sun55i_de.c b/drivers/gpu/drm/sun4i/sun55i_de.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/sun4i/sun55i_de.c
++++ b/drivers/gpu/drm/sun4i/sun55i_de.c
+@@ -30,7 +30,11 @@
+ #include <drm/drm_print.h>
+ #include <drm/drm_rect.h>
+ 
++#include <drm/drm_gem_dma_helper.h>
++
++#include "sun8i_csc.h"
+ #include "sun8i_mixer.h"
++#include "sun8i_vi_scaler.h"
+ #include "sun55i_de.h"
+ #include "sun55i_de_scaler.h"
+ 
+@@ -87,6 +91,57 @@
+  * logical channel 1 = phys channel 6. de_top.h: DE_CHN_OFFSET(phy) = 0x100000 +
+  * 0x20000*phy, CHN_OVL_OFFSET = 0x1000. So phys6 overlay base = 0x1c1000.
+  */
++/*
++ * OVL_V (de_ovl.c, struct ovl_v_reg) for dedicated VI channel 0 (phys 0).
++ * Base = DE_CHN_OFFSET(0) + CHN_OVL_OFFSET = 0x101000.
++ */
++#define SUN55I_DE_VI_CHN_BASE		0x100000
++#define SUN55I_DE_CCSC_VI_BASE		(SUN55I_DE_VI_CHN_BASE + 0x00800)
++#define SUN55I_DE_OVL_VI_BASE		(SUN55I_DE_VI_CHN_BASE + 0x01000)
++#define SUN55I_DE_ASU_VI_BASE		(SUN55I_DE_VI_CHN_BASE + 0x04000)
++#define SUN55I_DE_FBD_VI_BASE		(SUN55I_DE_VI_CHN_BASE + 0x05000)
++#define SUN55I_DE_ATW_VI_BASE		(SUN55I_DE_VI_CHN_BASE + 0x05100)
++#define SUN55I_DE_TFBD_VI_BASE		(SUN55I_DE_VI_CHN_BASE + 0x05400)
++#define SUN55I_DE_SHARP_VI_BASE		(SUN55I_DE_VI_CHN_BASE + 0x06000)
++#define SUN55I_DE_SNR_VI_BASE		(SUN55I_DE_VI_CHN_BASE + 0x06400)
++#define SUN55I_DE_CDC_VI_BASE		(SUN55I_DE_VI_CHN_BASE + 0x08000)
++#define SUN55I_DE_CDC_GTM_VI_BASE	(SUN55I_DE_VI_CHN_BASE + 0x08100)
++#define SUN55I_DE_DCI_VI_BASE		(SUN55I_DE_VI_CHN_BASE + 0x10000)
++#define SUN55I_DE_FCM_VI_BASE		(SUN55I_DE_VI_CHN_BASE + 0x11000)
++#define SUN55I_DE_FCM_CSC_VI_BASE	(SUN55I_DE_VI_CHN_BASE + 0x14000)
++
++/* OVL_V layer-0 field offsets (struct ovl_v_lay_reg) */
++#define SUN55I_OVLV_LAY_ATTCTL		0x00
++#define SUN55I_OVLV_LAY_MBSIZE		0x04
++#define SUN55I_OVLV_LAY_MBCOOR		0x08
++#define SUN55I_OVLV_LAY_PITCH(p)	(0x0c + (p) * 4)
++#define SUN55I_OVLV_LAY_TOP_LADDR(p)	(0x18 + (p) * 4)
++#define SUN55I_OVLV_LAY_BOT_LADDR(p)	(0x24 + (p) * 4)
++/* OVL_V PARA block offsets (relative to +0xc0) */
++#define SUN55I_OVLV_PARA_TOP_HADDR(p)	(0x10 + (p) * 4)	/* +0xd0..+0xd8 */
++#define SUN55I_OVLV_PARA_BOT_HADDR(p)	(0x1c + (p) * 4)	/* +0xdc..+0xe4 */
++#define SUN55I_OVLV_PARA_WIN_SIZE	0x28			/* +0xe8 */
++#define SUN55I_OVLV_PARA_HDS(i)		(0x30 + (i) * 4)	/* +0xf0..+0xf4 */
++#define SUN55I_OVLV_PARA_VDS(i)		(0x38 + (i) * 4)	/* +0xf8..+0xfc */
++#define SUN55I_OVL_ATTCTL_UI_SEL	BIT(15)			/* 1=RGB, 0=YUV */
++
++/* ASU scaler offsets (struct asu_reg, relative to each RCQ block) */
++#define SUN55I_ASU_CTL_EN_YC		(BIT(0) | BIT(4))	/* y_en | c_en */
++#define SUN55I_ASU_CTL_GALPHA		0x04
++#define SUN55I_ASU_CTL_FIELD		0x0c
++#define SUN55I_ASU_CTL_SCALE_MODE	0x10
++#define SUN55I_ASU_PEAK_DIRET_THR	0x00			/* +0x20 */
++#define SUN55I_ASU_PEAK_EN		0x10			/* +0x30 */
++#define SUN55I_ASU_PEAK_DIRET_DEF	0x00280414
++#define SUN55I_ASU_PEAK_BYPASS		0x80000000		/* local_clamp only */
++#define SUN55I_ASU_ATTR_OUT_SIZE	0x00			/* +0x40 */
++#define SUN55I_ASU_PARA_SIZE		0x00			/* +0x50 / +0x70 */
++#define SUN55I_ASU_PARA_HSTEP		0x04			/* +0x54 / +0x74 */
++#define SUN55I_ASU_PARA_VSTEP		0x08			/* +0x58 / +0x78 */
++#define SUN55I_ASU_PARA_HPHASE		0x10			/* +0x60 / +0x80 */
++#define SUN55I_ASU_PARA_VPHASE0		0x14			/* +0x64 / +0x84 */
++#define SUN55I_ASU_PARA_VPHASE1		0x18			/* +0x68 / +0x88 */
++
+ #define SUN55I_DE_OVL_UI_PHYS_CHN	6
+ 
+ /*
+@@ -350,18 +405,6 @@
+ 	__le32 *p = (__le32 *)((u8 *)blk->shadow + off);
+ 
+ 	*p = cpu_to_le32(val);
+-	blk->head->dirty = cpu_to_le32(1);
+-}
+-
+-/* read-modify-write a u32 in a block's shadow (shared registers) */
+-static void de_blk_update_bits(struct sun55i_de_block *blk, u32 off,
+-			       u32 mask, u32 val)
+-{
+-	__le32 *p = (__le32 *)((u8 *)blk->shadow + off);
+-	u32 v = le32_to_cpu(*p);
+-
+-	v = (v & ~mask) | (val & mask);
+-	*p = cpu_to_le32(v);
+ 	blk->head->dirty = cpu_to_le32(1);
+ }
+ 
+@@ -430,6 +473,35 @@
+ 		[SUN55I_DE_BLKCH_CCSC_CTL] = { 3, 0, 4 },
+ 		[SUN55I_DE_BLKCH_CDC_CTL]  = { 4, 0, 4 },
+ 	};
++	static const struct {
++		u32 reg_off, size;
++	} vi_layout[SUN55I_DE_BLK_PER_VI_CH] = {
++		[SUN55I_DE_BLKVI_OVL_LAY01] = { SUN55I_DE_OVL_VI_BASE + 0x00, 0x60 },
++		[SUN55I_DE_BLKVI_OVL_LAY23] = { SUN55I_DE_OVL_VI_BASE + 0x60, 0x60 },
++		[SUN55I_DE_BLKVI_OVL_PARA]  = { SUN55I_DE_OVL_VI_BASE + 0xc0, 0x40 },
++		[SUN55I_DE_BLKVI_ASU_CTL]   = { SUN55I_DE_ASU_VI_BASE + 0x00, 0x14 },
++		[SUN55I_DE_BLKVI_ASU_PEAK]  = { SUN55I_DE_ASU_VI_BASE + 0x20, 0x20 },
++		[SUN55I_DE_BLKVI_ASU_ATTR]  = { SUN55I_DE_ASU_VI_BASE + 0x40, 0x10 },
++		[SUN55I_DE_BLKVI_ASU_YPARA] = { SUN55I_DE_ASU_VI_BASE + 0x50, 0x20 },
++		[SUN55I_DE_BLKVI_ASU_CPARA] = { SUN55I_DE_ASU_VI_BASE + 0x70, 0x20 },
++		[SUN55I_DE_BLKVI_ASU_COEF0] = { SUN55I_DE_ASU_VI_BASE + 0x100, 0x80 },
++		[SUN55I_DE_BLKVI_ASU_COEF1] = { SUN55I_DE_ASU_VI_BASE + 0x200, 0x80 },
++		[SUN55I_DE_BLKVI_ASU_COEF2] = { SUN55I_DE_ASU_VI_BASE + 0x300, 0x80 },
++		[SUN55I_DE_BLKVI_ASU_COEF3] = { SUN55I_DE_ASU_VI_BASE + 0x400, 0x80 },
++		[SUN55I_DE_BLKVI_ASU_COEF4] = { SUN55I_DE_ASU_VI_BASE + 0x500, 0x80 },
++		[SUN55I_DE_BLKVI_ASU_COEF5] = { SUN55I_DE_ASU_VI_BASE + 0x600, 0x80 },
++		[SUN55I_DE_BLKVI_CCSC]      = { SUN55I_DE_CCSC_VI_BASE, 0x44 },
++		[SUN55I_DE_BLKVI_FBD_CTL]   = { SUN55I_DE_FBD_VI_BASE, 0x04 },
++		[SUN55I_DE_BLKVI_ATW_CTL]   = { SUN55I_DE_ATW_VI_BASE, 0x04 },
++		[SUN55I_DE_BLKVI_TFBD_CTL]  = { SUN55I_DE_TFBD_VI_BASE, 0x04 },
++		[SUN55I_DE_BLKVI_SHARP_CTL] = { SUN55I_DE_SHARP_VI_BASE, 0x04 },
++		[SUN55I_DE_BLKVI_SNR_CTL]   = { SUN55I_DE_SNR_VI_BASE, 0x04 },
++		[SUN55I_DE_BLKVI_CDC_CTL]   = { SUN55I_DE_CDC_VI_BASE, 0x04 },
++		[SUN55I_DE_BLKVI_CDC_GTM]   = { SUN55I_DE_CDC_GTM_VI_BASE, 0x04 },
++		[SUN55I_DE_BLKVI_DCI_CTL]   = { SUN55I_DE_DCI_VI_BASE, 0x04 },
++		[SUN55I_DE_BLKVI_FCM_CTL]   = { SUN55I_DE_FCM_VI_BASE, 0x04 },
++		[SUN55I_DE_BLKVI_FCM_CSC]   = { SUN55I_DE_FCM_CSC_VI_BASE, 0x04 },
++	};
+ 	struct sun55i_de *de;
+ 	size_t heads_sz, off;
+ 	unsigned int i;
+@@ -457,9 +529,11 @@
+ 	off = heads_sz;
+ 	for (i = 0; i < SUN55I_DE_BLK_UI_BASE_IDX; i++)
+ 		off += ALIGN(shared_layout[i].size, SUN55I_RCQ_ALIGN);
+-	for (i = 0; i < SUN55I_DE_BLK_NUM - SUN55I_DE_BLK_UI_BASE_IDX; i++)
++	for (i = 0; i < SUN55I_DE_UI_CHANNELS * SUN55I_DE_BLK_PER_UI_CH; i++)
+ 		off += ALIGN(ch_layout[i % SUN55I_DE_BLK_PER_UI_CH].size,
+ 			     SUN55I_RCQ_ALIGN);
++	for (i = 0; i < SUN55I_DE_BLK_PER_VI_CH; i++)
++		off += ALIGN(vi_layout[i].size, SUN55I_RCQ_ALIGN);
+ 	de->pool_size = off;
+ 
+ 	de->pool = dmam_alloc_coherent(mixer->dev, de->pool_size,
+@@ -482,7 +556,7 @@
+ 		de_blk_set_head(blk);
+ 		off += ALIGN(shared_layout[i].size, SUN55I_RCQ_ALIGN);
+ 	}
+-	for (i = 0; i < SUN55I_DE_BLK_NUM - SUN55I_DE_BLK_UI_BASE_IDX; i++) {
++	for (i = 0; i < SUN55I_DE_UI_CHANNELS * SUN55I_DE_BLK_PER_UI_CH; i++) {
+ 		struct sun55i_de_block *blk = &de->blocks[SUN55I_DE_BLK_UI_BASE_IDX + i];
+ 		const u8 which = ch_layout[i % SUN55I_DE_BLK_PER_UI_CH].which;
+ 		const u32 coff = ch_layout[i % SUN55I_DE_BLK_PER_UI_CH].off;
+@@ -505,6 +579,18 @@
+ 		blk->head = &de->heads[SUN55I_DE_BLK_UI_BASE_IDX + i];
+ 		de_blk_set_head(blk);
+ 		off += ALIGN(csize, SUN55I_RCQ_ALIGN);
++	}
++
++	for (i = 0; i < SUN55I_DE_BLK_PER_VI_CH; i++) {
++		struct sun55i_de_block *blk = &de->blocks[SUN55I_DE_BLK_VI(i)];
++
++		blk->reg_off = vi_layout[i].reg_off;
++		blk->size = vi_layout[i].size;
++		blk->shadow = (u8 *)de->pool + off;
++		blk->phys = de->pool_dma + off;
++		blk->head = &de->heads[SUN55I_DE_BLK_VI(i)];
++		de_blk_set_head(blk);
++		off += ALIGN(vi_layout[i].size, SUN55I_RCQ_ALIGN);
+ 	}
+ 
+ 	/* static output-formatter setup: RGB, 8-bit, full range */
+@@ -642,17 +728,24 @@
+ 	 *     4 bits per port, shift port<<2, value phys+2.
+ 	 */
+ 	regmap_read(mixer->detop_regs, SUN55I_DETOP_UCH2CORE_MUX, &mux);
++	/* VCH0 (phys 0) -> disp 0 (bits [1:0]) */
++	mux &= ~(0x3U << (SUN55I_DE_OVL_VI_PHYS_CHN << 1));
++	/* UCH0..2 (phys 6..8) -> disp 0 (bits [21:16]) */
+ 	for (i = 0; i < SUN55I_DE_UI_CHANNELS; i++)
+-		mux &= ~(0x3 << ((i << 1) + 16));
++		mux &= ~(0x3U << ((i << 1) + 16));
+ 	regmap_write(mixer->detop_regs, SUN55I_DETOP_UCH2CORE_MUX, mux);
+ 
+ 	regmap_read(mixer->detop_regs, SUN55I_DETOP_PORT2CHN_MUX, &mux);
++	/* port 0 -> VCH0 (phys 0) */
++	mux &= ~0xfU;
++	mux |= SUN55I_DE_OVL_VI_PHYS_CHN;
++	/* ports 1..3 -> UCH0..2 (phys+2 = 8, 9, 10) */
+ 	for (i = 0; i < SUN55I_DE_UI_CHANNELS; i++) {
+ 		unsigned int port = SUN55I_DE_OVL_UI_LOGIC_CHN(
+ 			SUN55I_DE_OVL_UI_PHYS_CHN + i);
+ 		unsigned int phys = SUN55I_DE_OVL_UI_PHYS_CHN + i;
+ 
+-		mux &= ~(0xf << (port << 2));
++		mux &= ~(0xfU << (port << 2));
+ 		mux |= (phys + 2) << (port << 2);
+ 	}
+ 	regmap_write(mixer->detop_regs, SUN55I_DETOP_PORT2CHN_MUX, mux);
+@@ -707,8 +800,28 @@
+ 	case DRM_FORMAT_BGRX8888: *fmt = 0x07; break;
+ 	case DRM_FORMAT_RGB888:   *fmt = 0x08; break;
+ 	case DRM_FORMAT_BGR888:   *fmt = 0x09; break;
+-	case DRM_FORMAT_RGB565:   *fmt = 0x0a; break;
+-	case DRM_FORMAT_BGR565:   *fmt = 0x0b; break;
++	case DRM_FORMAT_RGB565:      *fmt = 0x0a; break;
++	case DRM_FORMAT_BGR565:      *fmt = 0x0b; break;
++	case DRM_FORMAT_ARGB4444:
++	case DRM_FORMAT_XRGB4444:    *fmt = 0x0c; break;
++	case DRM_FORMAT_ABGR4444:
++	case DRM_FORMAT_XBGR4444:    *fmt = 0x0d; break;
++	case DRM_FORMAT_RGBA4444:
++	case DRM_FORMAT_RGBX4444:    *fmt = 0x0e; break;
++	case DRM_FORMAT_BGRA4444:
++	case DRM_FORMAT_BGRX4444:    *fmt = 0x0f; break;
++	case DRM_FORMAT_ARGB1555:
++	case DRM_FORMAT_XRGB1555:    *fmt = 0x10; break;
++	case DRM_FORMAT_ABGR1555:
++	case DRM_FORMAT_XBGR1555:    *fmt = 0x11; break;
++	case DRM_FORMAT_RGBA5551:
++	case DRM_FORMAT_RGBX5551:    *fmt = 0x12; break;
++	case DRM_FORMAT_BGRA5551:
++	case DRM_FORMAT_BGRX5551:    *fmt = 0x13; break;
++	case DRM_FORMAT_ARGB2101010: *fmt = 0x14; break;
++	case DRM_FORMAT_ABGR2101010: *fmt = 0x15; break;
++	case DRM_FORMAT_RGBA1010102: *fmt = 0x16; break;
++	case DRM_FORMAT_BGRA1010102: *fmt = 0x17; break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -796,80 +909,332 @@
+ 	}
+ }
+ 
++static void sun55i_de_vi_disable(struct sun8i_mixer *mixer)
++{
++	struct sun55i_de *de = mixer->de;
++	unsigned long flags;
++
++	spin_lock_irqsave(&de->arm_lock, flags);
++	if (de->chns[0].enabled)
++		de->vi_dirty = true;
++	de->chns[0].enabled = false;
++	de_blk_write(de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_OVL_LAY01)),
++		     SUN55I_OVLV_LAY_ATTCTL, 0);
++	de_blk_write(de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_ASU_CTL)),
++		     0, 0);
++	de_blk_write(de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_CCSC)),
++		     0, 0);
++	spin_unlock_irqrestore(&de->arm_lock, flags);
++}
++
++static void sun55i_de_asu_setup(struct sun8i_mixer *mixer,
++				u32 src_w, u32 src_h, u32 dst_w, u32 dst_h,
++				u32 hphase_16, u32 vphase_16,
++				const struct drm_format_info *format,
++				u8 glb_alpha)
++{
++	struct sun55i_de_block *ctl, *peak, *attr, *yp, *cp;
++	bool subsampled = format->hsub > 1 || format->vsub > 1;
++	const u32 *yh0, *yh1, *yv, *ch0, *ch1, *cv;
++	u32 yhstep, yvstep, chstep, cvstep;
++	u32 yhphase, yvphase, chphase;
++	u32 c_w, c_h, scale_mode = 0;
++	s32 cvphase;
++	unsigned int i;
++
++	ctl  = de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_ASU_CTL));
++	peak = de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_ASU_PEAK));
++	attr = de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_ASU_ATTR));
++	yp   = de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_ASU_YPARA));
++	cp   = de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_ASU_CPARA));
++
++	/* 1:1 non-subsampled (RGB / 4:4:4): bypass the ASU completely */
++	if (!subsampled && src_w == dst_w && src_h == dst_h &&
++	    !hphase_16 && !vphase_16) {
++		de_blk_write(ctl, 0, 0);
++		de_blk_write(ctl, SUN55I_ASU_CTL_GALPHA, glb_alpha);
++		de_blk_write(ctl, SUN55I_ASU_CTL_FIELD, 0);
++		de_blk_write(ctl, SUN55I_ASU_CTL_SCALE_MODE, 0);
++		return;
++	}
++
++	yhstep = sun55i_de_vsu_step(src_w, dst_w);
++	yvstep = sun55i_de_vsu_step(src_h, dst_h);
++	yhphase = hphase_16 << (SUN55I_VSU_PHASE_FRAC_BITS - 16);
++	yvphase = vphase_16 << (SUN55I_VSU_PHASE_FRAC_BITS - 16);
++
++	c_w = max(1U, src_w / format->hsub);
++	c_h = max(1U, src_h / format->vsub);
++	chstep = yhstep / format->hsub;
++	cvstep = yvstep / format->vsub;
++
++	chphase = yhphase / format->hsub;
++	if (format->hsub == 2 && format->vsub == 2)
++		cvphase = (s32)(yvphase >> 1) -
++			  (1 << (SUN55I_VSU_PHASE_FRAC_BITS - 2));
++	else
++		cvphase = (s32)yvphase;
++
++	if (format->is_yuv && subsampled) {
++		if (src_w <= 4096 &&
++		    yhstep < (1U << SUN55I_VSU_STEP_FRAC_BITS) &&
++		    yvstep < (1U << SUN55I_VSU_STEP_FRAC_BITS))
++			scale_mode = 2; /* ED scale on upscale */
++		else
++			scale_mode = 1; /* normal YUV scale */
++	}
++
++	de_blk_write(ctl, 0, SUN55I_ASU_CTL_EN_YC);
++	de_blk_write(ctl, SUN55I_ASU_CTL_GALPHA, glb_alpha);
++	de_blk_write(ctl, SUN55I_ASU_CTL_FIELD, 0);
++	de_blk_write(ctl, SUN55I_ASU_CTL_SCALE_MODE, scale_mode);
++
++	de_blk_write(peak, SUN55I_ASU_PEAK_DIRET_THR, SUN55I_ASU_PEAK_DIRET_DEF);
++	de_blk_write(peak, SUN55I_ASU_PEAK_EN, SUN55I_ASU_PEAK_BYPASS);
++
++	de_blk_write(attr, SUN55I_ASU_ATTR_OUT_SIZE, SUN55I_DE_OUT_SIZE(dst_w, dst_h));
++
++	de_blk_write(yp, SUN55I_ASU_PARA_SIZE, SUN55I_DE_OUT_SIZE(src_w, src_h));
++	de_blk_write(yp, SUN55I_ASU_PARA_HSTEP,
++		     yhstep << SUN55I_VSU_STEP_VALID_START_BIT);
++	de_blk_write(yp, SUN55I_ASU_PARA_VSTEP,
++		     yvstep << SUN55I_VSU_STEP_VALID_START_BIT);
++	de_blk_write(yp, SUN55I_ASU_PARA_HPHASE,
++		     yhphase << SUN55I_VSU_STEP_VALID_START_BIT);
++	de_blk_write(yp, SUN55I_ASU_PARA_VPHASE0,
++		     yvphase << SUN55I_VSU_STEP_VALID_START_BIT);
++	de_blk_write(yp, SUN55I_ASU_PARA_VPHASE1, 0);
++
++	de_blk_write(cp, SUN55I_ASU_PARA_SIZE, SUN55I_DE_OUT_SIZE(c_w, c_h));
++	de_blk_write(cp, SUN55I_ASU_PARA_HSTEP,
++		     chstep << SUN55I_VSU_STEP_VALID_START_BIT);
++	de_blk_write(cp, SUN55I_ASU_PARA_VSTEP,
++		     cvstep << SUN55I_VSU_STEP_VALID_START_BIT);
++	de_blk_write(cp, SUN55I_ASU_PARA_HPHASE,
++		     chphase << SUN55I_VSU_STEP_VALID_START_BIT);
++	de_blk_write(cp, SUN55I_ASU_PARA_VPHASE0,
++		     ((u32)cvphase << SUN55I_VSU_STEP_VALID_START_BIT) & 0xffffffU);
++	de_blk_write(cp, SUN55I_ASU_PARA_VPHASE1, 0);
++
++	sun8i_vi_scaler_get_asu_coeff(yhstep, yvstep, chstep, cvstep, format,
++				      &yh0, &yh1, &yv, &ch0, &ch1, &cv);
++
++	for (i = 0; i < SUN55I_VSU_PHASE_NUM; i++) {
++		u32 off = i * sizeof(u32);
++
++		de_blk_write(de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_ASU_COEF0)), off, yh0[i]);
++		de_blk_write(de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_ASU_COEF1)), off, yh1[i]);
++		de_blk_write(de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_ASU_COEF2)), off, yv[i]);
++		de_blk_write(de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_ASU_COEF3)), off, ch0[i]);
++		de_blk_write(de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_ASU_COEF4)), off, ch1[i]);
++		de_blk_write(de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_ASU_COEF5)), off, cv[i]);
++	}
++}
++
++static void sun55i_de_vi_ccsc_setup(struct sun8i_mixer *mixer,
++				    const struct drm_format_info *format,
++				    struct drm_plane_state *state)
++{
++	struct sun55i_de_block *ccsc = de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_CCSC));
++	u32 csc[15];
++	unsigned int i;
++
++	if (!format->is_yuv) {
++		de_blk_write(ccsc, 0, 0);
++		return;
++	}
++
++	sun8i_csc_get_de33_coeffs(state->color_encoding, state->color_range, csc);
++	de_blk_write(ccsc, 0, 1);
++	for (i = 0; i < 15; i++)
++		de_blk_write(ccsc, 4 + i * 4, csc[i]);
++	de_blk_write(ccsc, 0x40, 0);
++}
++
++static void sun55i_de_vi_layer_update(struct sun8i_mixer *mixer,
++				      struct drm_plane_state *state)
++{
++	struct sun55i_de *de = mixer->de;
++	struct drm_framebuffer *fb = state->fb;
++	const struct drm_format_info *format;
++	struct sun55i_de_block *lay, *para;
++	struct sun55i_de_chn_state *ch = &de->chns[0];
++	dma_addr_t paddr[3] = { 0, 0, 0 };
++	u32 pitch[3] = { 0, 0, 0 };
++	u32 src_w, src_h, x0, y0, x_rem = 0, y_rem = 0;
++	u32 hphase_16, vphase_16;
++	u32 dst_w, dst_h, hw_fmt, base_attctl;
++	bool swap_uv = false;
++	unsigned int i;
++
++	if (!state->crtc || !state->visible || !fb) {
++		sun55i_de_vi_disable(mixer);
++		return;
++	}
++
++	format = fb->format;
++	if (sun8i_mixer_drm_format_to_hw(format->format, &hw_fmt)) {
++		DRM_DEBUG_DRIVER("sun55i_de: unsupported VI format %p4cc\n",
++				 &format->format);
++		sun55i_de_vi_disable(mixer);
++		return;
++	}
++
++	src_w = drm_rect_width(&state->src) >> 16;
++	src_h = drm_rect_height(&state->src) >> 16;
++	dst_w = drm_rect_width(&state->dst);
++	dst_h = drm_rect_height(&state->dst);
++	x0 = state->src.x1 >> 16;
++	y0 = state->src.y1 >> 16;
++	hphase_16 = state->src.x1 & 0xffff;
++	vphase_16 = state->src.y1 & 0xffff;
++
++	if (format->hsub > 1) {
++		u32 mask = format->hsub - 1;
++
++		x_rem = x0 & mask;
++		x0 &= ~mask;
++		src_w = (src_w + x_rem) & ~mask;
++		hphase_16 += x_rem << 16;
++	}
++	if (format->vsub > 1) {
++		u32 mask = format->vsub - 1;
++
++		y_rem = y0 & mask;
++		y0 &= ~mask;
++		src_h = (src_h + y_rem) & ~mask;
++		vphase_16 += y_rem << 16;
++	}
++
++	for (i = 0; i < format->num_planes && i < 3; i++) {
++		struct drm_gem_dma_object *obj = drm_fb_dma_get_gem_obj(fb, i);
++		u32 px = i ? x0 / format->hsub : x0;
++		u32 py = i ? y0 / format->vsub : y0;
++
++		if (!obj) {
++			sun55i_de_vi_disable(mixer);
++			return;
++		}
++		paddr[i] = obj->dma_addr + fb->offsets[i] +
++			   (dma_addr_t)py * fb->pitches[i] +
++			   (dma_addr_t)px * format->cpp[i];
++		pitch[i] = fb->pitches[i];
++	}
++
++	/*
++	 * OVL_V uses identical fmt codes for YUV420/YVU420 (and 422/411);
++	 * swap U/V plane addresses & pitches so ASU and CCSC always see YUV.
++	 */
++	swap_uv = format->format == DRM_FORMAT_YVU420 ||
++		  format->format == DRM_FORMAT_YVU422 ||
++		  format->format == DRM_FORMAT_YVU411;
++	if (swap_uv && format->num_planes >= 3) {
++		swap(paddr[1], paddr[2]);
++		swap(pitch[1], pitch[2]);
++	}
++
++	sun55i_de_asu_setup(mixer, src_w, src_h, dst_w, dst_h,
++			    hphase_16, vphase_16, format, state->alpha >> 8);
++	sun55i_de_vi_ccsc_setup(mixer, format, state);
++
++	lay  = de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_OVL_LAY01));
++	para = de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_OVL_PARA));
++
++	base_attctl = SUN55I_OVL_ATTCTL_EN |
++		      SUN55I_OVL_ATTCTL_FMT(hw_fmt) |
++		      SUN55I_OVL_ATTCTL_ALPHA(state->alpha >> 8);
++	if (!format->is_yuv)
++		base_attctl |= SUN55I_OVL_ATTCTL_UI_SEL;
++
++	de_blk_write(lay, SUN55I_OVLV_LAY_ATTCTL, base_attctl);
++	de_blk_write(lay, SUN55I_OVLV_LAY_MBSIZE, SUN55I_DE_OUT_SIZE(src_w, src_h));
++	de_blk_write(lay, SUN55I_OVLV_LAY_MBCOOR, 0);
++	for (i = 0; i < 3; i++) {
++		de_blk_write(lay, SUN55I_OVLV_LAY_PITCH(i), pitch[i]);
++		de_blk_write(lay, SUN55I_OVLV_LAY_TOP_LADDR(i), lower_32_bits(paddr[i]));
++		de_blk_write(lay, SUN55I_OVLV_LAY_BOT_LADDR(i), 0);
++		de_blk_write(para, SUN55I_OVLV_PARA_TOP_HADDR(i),
++			     upper_32_bits(paddr[i]) & 0xff);
++		de_blk_write(para, SUN55I_OVLV_PARA_BOT_HADDR(i), 0);
++	}
++	de_blk_write(para, SUN55I_OVLV_PARA_WIN_SIZE, SUN55I_DE_OUT_SIZE(src_w, src_h));
++	de_blk_write(para, SUN55I_OVLV_PARA_HDS(0), 0);
++	de_blk_write(para, SUN55I_OVLV_PARA_HDS(1), 0);
++	de_blk_write(para, SUN55I_OVLV_PARA_VDS(0), 0);
++	de_blk_write(para, SUN55I_OVLV_PARA_VDS(1), 0);
++
++	ch->enabled = true;
++	ch->zpos = state->normalized_zpos;
++	ch->rout_port = SUN55I_DE_OVL_VI_PHYS_CHN;
++	ch->dst_x = state->dst.x1;
++	ch->dst_y = state->dst.y1;
++	ch->dst_w = dst_w;
++	ch->dst_h = dst_h;
++	ch->has_alpha = !format->is_yuv && format->has_alpha;
++	ch->pixel_blend_mode = state->pixel_blend_mode;
++	ch->alpha = state->alpha >> 8;
++	ch->base_attctl = base_attctl;
++	de->vi_dirty = true;
++}
++
+ /* turn a UI channel off (its blender pipe falls back to the background) */
+-static void sun55i_de_layer_disable(struct sun8i_mixer *mixer, unsigned int chn)
++static void sun55i_de_layer_disable(struct sun8i_mixer *mixer,
++				    unsigned int logic_ch, unsigned int chn)
+ {
+ 	unsigned int uich = chn - SUN55I_DE_OVL_UI_PHYS_CHN;
+ 
++	mixer->de->chns[logic_ch].enabled = false;
+ 	de_blk_write(de_blk(mixer, SUN55I_DE_BLK_CH(uich, SUN55I_DE_BLKCH_OVL_LAY0)),
+ 		     SUN55I_OVL_LAY_ATTCTL, 0);
+-	de_blk_update_bits(de_blk(mixer, SUN55I_DE_BLK_BLD_ATTR),
+-			   SUN55I_BLD_ATTR_PIPE_EN, BIT(8 + uich), 0);
+-}
+-
+-/*
+- * Stage one RGB UI layer (phys channels 6..8, pipes 0..2) into the RCQ shadow
+- * from a DRM plane state: the de_ovl layer registers (de_ovl_u_apply_lay) plus
+- * the blender pipe enable/route/attr that makes the channel visible
+- * (de_bld_set_pipe_ctl / de_bld_set_pipe_attr / de_bld_set_blend_mode).
+- *
+- * Channel 6 (pipe 0) is the primary, channels 7/8 (pipes 1/2) carry the
+- * overlay and the X cursor. All of them honor the plane alpha and the KMS
+- * blend mode as the vendor does for a one-layer channel
+- * (de_rtmx_chn_blend_attr, de_ovl_u_apply_lay): "None" and formats without
+- * alpha use the global (plane) alpha only; "Coverage" uses pixel alpha
+- * times plane alpha on a non-premultiplied pipe; "Pre-multiplied" does the
+- * same with the layer and the blender pipe flagged premultiplied
+- * (lay_premul HAS_PREMUL, de_bld_set_premul).
+- * Pipe 0 cannot be flagged premultiplied (vendor: "blender pipe0 has not
+- * alpha and premul is unavailable"). It sits on opaque black, where a
+- * premultiplied plane comes out as its colour times the plane alpha, so it
+- * uses the global alpha for "Pre-multiplied".
+- * The VSU scales the overlay crop to the on-screen size (sun55i_de_vsu_setup).
++}
++
++/*
++ * Stage one layer (VI channel 0 or UI channels 1..3 -> phys {0, 6, 8, 7})
++ * into the RCQ shadow from a DRM plane state. Blender pipe routing is
++ * rebuilt in sun55i_de_commit() in ascending normalized_zpos order so VI
++ * can act as either an overlay above the primary UI plane or an underlay
++ * beneath an ARGB primary OSD plane.
+  */
+ void sun55i_de_layer_update(struct sun8i_mixer *mixer, struct sun8i_layer *layer,
+ 			    struct drm_plane_state *state)
+ {
+ 	struct drm_framebuffer *fb = state->fb;
+-	struct sun55i_de_block *lay, *para, *attr, *ctl;
+-	unsigned int chn, uich, pipe;
++	struct sun55i_de_block *lay, *para;
++	struct sun55i_de_chn_state *ch;
++	unsigned int chn, uich;
+ 	u32 src_w, src_h, dst_x, dst_y, dst_w, dst_h;
+ 	dma_addr_t addr;
+-	u32 fmt, attctl;
+-	bool pixel_alpha, premul;
+-
+-	/*
+-	 * de352 logical->phys map {0, 6, 8, 7}: since 0039 the mixer creates UI
+-	 * planes with logical channels (vi_num + i = 1..3); translate to the
+-	 * physical channel the v35x datapath uses. The cursor (logical 3) lands
+-	 * on phys 7 - phys 8 fetches black on this die, keep it for the overlay
+-	 * Xorg leaves unused.
+-	 */
++	u32 fmt, base_attctl;
++
+ 	static const unsigned int ui_phys[SUN55I_DE_UI_CHANNELS + 1] = {
+ 		0, 6, 8, 7
+ 	};
+ 
++	if (layer->type == SUN8I_LAYER_TYPE_VI && layer->channel == 0) {
++		sun55i_de_vi_layer_update(mixer, state);
++		return;
++	}
++
+ 	if (layer->type != SUN8I_LAYER_TYPE_UI ||
+ 	    !layer->channel || layer->channel > SUN55I_DE_UI_CHANNELS)
+ 		return;
+ 
+ 	chn = ui_phys[layer->channel];
+ 	uich = chn - SUN55I_DE_OVL_UI_PHYS_CHN;
+-	pipe = uich;
++	ch = &mixer->de->chns[layer->channel];
+ 
+ 	if (!state->crtc || !state->visible || !fb) {
+-		sun55i_de_layer_disable(mixer, chn);
++		sun55i_de_layer_disable(mixer, layer->channel, chn);
+ 		return;
+ 	}
+ 
+ 	if (sun55i_de_fmt(fb->format->format, &fmt)) {
+ 		DRM_DEBUG_DRIVER("sun55i_de: unsupported format %p4cc\n",
+ 				 &fb->format->format);
+-		sun55i_de_layer_disable(mixer, chn);
++		sun55i_de_layer_disable(mixer, layer->channel, chn);
+ 		return;
+ 	}
+ 
+-	/* source crop (16.16) and on-screen destination */
+ 	src_w = drm_rect_width(&state->src) >> 16;
+ 	src_h = drm_rect_height(&state->src) >> 16;
+ 	dst_x = state->dst.x1;
+@@ -879,62 +1244,38 @@
+ 
+ 	addr = drm_fb_dma_get_gem_addr(fb, state, 0);
+ 
+-	/*
+-	 * The channel datapath always runs through the VSU8 scaler. Program it
+-	 * for the real src->dst ratio: the overlay outputs the src-sized crop
+-	 * and the VSU resamples it to the on-screen dst the blender expects.
+-	 */
+ 	sun55i_de_vsu_setup(mixer, uich, src_w, src_h, dst_w, dst_h,
+ 			    state->alpha >> 8);
+ 
+ 	lay  = de_blk(mixer, SUN55I_DE_BLK_CH(uich, SUN55I_DE_BLKCH_OVL_LAY0));
+ 	para = de_blk(mixer, SUN55I_DE_BLK_CH(uich, SUN55I_DE_BLKCH_OVL_PARA));
+-	attr = de_blk(mixer, SUN55I_DE_BLK_BLD_ATTR);
+-	ctl  = de_blk(mixer, SUN55I_DE_BLK_BLD_CTL);
+-
+-	/* --- de_ovl layer 0 (de_ovl_u_apply_lay) --- */
+-	pixel_alpha = fb->format->has_alpha &&
+-		      state->pixel_blend_mode != DRM_MODE_BLEND_PIXEL_NONE;
+-	premul = pixel_alpha &&
+-		 state->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI;
+-	if (premul && !pipe) {
+-		/* no premultiplied input on pipe 0, see above */
+-		pixel_alpha = false;
+-		premul = false;
+-	}
+-	attctl = SUN55I_OVL_ATTCTL_EN |
+-		 SUN55I_OVL_ATTCTL_ALPHA_MODE(pixel_alpha ? SUN55I_OVL_ATTCTL_PIXEL_ALPHA :
+-						      SUN55I_OVL_ATTCTL_GLOBAL_ALPHA) |
+-		 SUN55I_OVL_ATTCTL_FMT(fmt) |
+-		 SUN55I_OVL_ATTCTL_ALPHA(state->alpha >> 8);
+-	if (premul)
+-		attctl |= SUN55I_OVL_ATTCTL_HAS_PREMUL;
+-	de_blk_write(lay, SUN55I_OVL_LAY_ATTCTL, attctl);
++
++	base_attctl = SUN55I_OVL_ATTCTL_EN |
++		      SUN55I_OVL_ATTCTL_FMT(fmt) |
++		      SUN55I_OVL_ATTCTL_ALPHA(state->alpha >> 8);
++	de_blk_write(lay, SUN55I_OVL_LAY_ATTCTL, base_attctl);
+ 	de_blk_write(lay, SUN55I_OVL_LAY_MBSIZE, SUN55I_DE_OUT_SIZE(src_w, src_h));
+ 	de_blk_write(lay, SUN55I_OVL_LAY_MBCOOR, 0);
+ 	de_blk_write(lay, SUN55I_OVL_LAY_PITCH, fb->pitches[0]);
+ 	de_blk_write(lay, SUN55I_OVL_LAY_TOP_LADDR, lower_32_bits(addr));
+ 	de_blk_write(lay, SUN55I_OVL_LAY_BOT_LADDR, 0);
+ 
+-	/* top_haddr: high byte packed per layer; layer 0 -> bits[7:0] */
+ 	de_blk_write(para, SUN55I_OVL_PARA_TOP_HADDR,
+ 		     upper_32_bits(addr) & 0xff);
+ 	de_blk_write(para, SUN55I_OVL_PARA_WIN_SIZE,
+ 		     SUN55I_DE_OUT_SIZE(src_w, src_h));
+ 
+-	/* --- blender: enable the pipe, route it, flag premul, geometry --- */
+-	/* BIT(0) rides along in the shared en word (matches the working state) */
+-	de_blk_update_bits(attr, SUN55I_BLD_ATTR_PIPE_EN,
+-			   BIT(0) | BIT(8 + pipe), BIT(0) | BIT(8 + pipe));
+-	de_blk_write(attr, SUN55I_BLD_ATTR_PIPE_IN_SIZE(pipe),
+-		     SUN55I_DE_OUT_SIZE(dst_w, dst_h));
+-	de_blk_write(attr, SUN55I_BLD_ATTR_PIPE_IN_COORD(pipe),
+-		     (dst_x & 0xffff) | ((dst_y & 0xffff) << 16));
+-	de_blk_update_bits(ctl, SUN55I_BLD_CTL_PREMUL, BIT(pipe),
+-			   premul ? BIT(pipe) : 0);
+-	de_blk_update_bits(ctl, SUN55I_BLD_CTL_ROUT, 0xf << (pipe << 2),
+-			   SUN55I_BLD_ROUT(pipe, SUN55I_DE_OVL_UI_LOGIC_CHN(chn)));
+-	de_blk_write(ctl, SUN55I_BLD_CTL_BLEND(pipe), SUN55I_BLD_BLEND_SRCOVER);
++	ch->enabled = true;
++	ch->zpos = state->normalized_zpos;
++	ch->rout_port = SUN55I_DE_OVL_UI_LOGIC_CHN(chn);
++	ch->dst_x = dst_x;
++	ch->dst_y = dst_y;
++	ch->dst_w = dst_w;
++	ch->dst_h = dst_h;
++	ch->has_alpha = fb->format->has_alpha;
++	ch->pixel_blend_mode = state->pixel_blend_mode;
++	ch->alpha = state->alpha >> 8;
++	ch->base_attctl = base_attctl;
+ 
+ 	/*
+ 	 * TEMP diagnostic disabled: this runs on every page flip and a
+@@ -970,18 +1311,21 @@
+  * state), so ALL of their blocks plus the shared blender
+  * must be reloaded on every flip to keep the shadow in sync with the hardware.
+  */
+-static bool is_fb_block(unsigned int i)
++static bool is_fb_block(struct sun55i_de *de, unsigned int i)
+ {
+ 	unsigned int c;
+ 
+-	/* shared blender: pipe enables/route/blend change with overlay/cursor */
++	/* shared blender: pipe enables/route/blend change with overlay/cursor/VI */
+ 	if (i == SUN55I_DE_BLK_BLD_ATTR || i == SUN55I_DE_BLK_BLD_CTL)
+ 		return true;
+ 
+ 	if (i < SUN55I_DE_BLK_UI_BASE_IDX)
+ 		return false;
+ 
+-	/* channel maps: 0 == primary (fb-address only), 1/2 == dynamic */
++	if (i >= SUN55I_DE_BLK_VI_BASE_IDX)
++		return de->chns[0].enabled || de->vi_dirty;
++
++	/* UI channel maps: 0 == primary (fb-address + alpha), 1/2 == dynamic */
+ 	c = (i - SUN55I_DE_BLK_UI_BASE_IDX) / SUN55I_DE_BLK_PER_UI_CH;
+ 	if (c == 0)
+ 		return i == SUN55I_DE_BLK_CH(0, SUN55I_DE_BLKCH_OVL_LAY0) ||
+@@ -1030,11 +1374,103 @@
+ 		      HRTIMER_MODE_REL);
+ }
+ 
++static struct sun55i_de_block *sun55i_de_lay_blk(struct sun8i_mixer *mixer,
++						  unsigned int logic_ch)
++{
++	static const unsigned int ui_phys[SUN55I_DE_UI_CHANNELS + 1] = {
++		0, 6, 8, 7
++	};
++	unsigned int uich;
++
++	if (logic_ch == 0)
++		return de_blk(mixer, SUN55I_DE_BLK_VI(SUN55I_DE_BLKVI_OVL_LAY01));
++
++	uich = ui_phys[logic_ch] - SUN55I_DE_OVL_UI_PHYS_CHN;
++	return de_blk(mixer, SUN55I_DE_BLK_CH(uich, SUN55I_DE_BLKCH_OVL_LAY0));
++}
++
++static void sun55i_de_rebuild_blender(struct sun8i_mixer *mixer)
++{
++	struct sun55i_de *de = mixer->de;
++	struct sun55i_de_block *attr = de_blk(mixer, SUN55I_DE_BLK_BLD_ATTR);
++	struct sun55i_de_block *ctl  = de_blk(mixer, SUN55I_DE_BLK_BLD_CTL);
++	unsigned int order[SUN55I_DE_TOTAL_CHANNELS];
++	unsigned int n = 0, i, j, pipe;
++	u32 pipe_en = BIT(0), rout = 0, premul_mask = 0;
++
++	for (i = 0; i < SUN55I_DE_TOTAL_CHANNELS; i++) {
++		if (de->chns[i].enabled)
++			order[n++] = i;
++	}
++
++	/* insertion-sort active channels by ascending normalized_zpos */
++	for (i = 1; i < n; i++) {
++		unsigned int key = order[i];
++
++		j = i;
++		while (j > 0 && de->chns[order[j - 1]].zpos > de->chns[key].zpos) {
++			order[j] = order[j - 1];
++			j--;
++		}
++		order[j] = key;
++	}
++
++	for (pipe = 0; pipe < n; pipe++) {
++		unsigned int ch_idx = order[pipe];
++		struct sun55i_de_chn_state *ch = &de->chns[ch_idx];
++		bool pixel_alpha, premul;
++		u32 attctl;
++
++		pixel_alpha = ch->has_alpha &&
++			      ch->pixel_blend_mode != DRM_MODE_BLEND_PIXEL_NONE;
++		premul = pixel_alpha &&
++			 ch->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI;
++		if (premul && !pipe) {
++			/* pipe 0 sits over opaque black without pipe alpha */
++			pixel_alpha = false;
++			premul = false;
++		}
++
++		attctl = ch->base_attctl |
++			 SUN55I_OVL_ATTCTL_ALPHA_MODE(pixel_alpha ?
++						      SUN55I_OVL_ATTCTL_PIXEL_ALPHA :
++						      SUN55I_OVL_ATTCTL_GLOBAL_ALPHA);
++		if (premul)
++			attctl |= SUN55I_OVL_ATTCTL_HAS_PREMUL;
++		de_blk_write(sun55i_de_lay_blk(mixer, ch_idx), 0, attctl);
++
++		pipe_en |= BIT(8 + pipe);
++		rout |= SUN55I_BLD_ROUT(pipe, ch->rout_port);
++		if (premul)
++			premul_mask |= BIT(pipe);
++
++		de_blk_write(attr, SUN55I_BLD_ATTR_PIPE_IN_SIZE(pipe),
++			     SUN55I_DE_OUT_SIZE(ch->dst_w, ch->dst_h));
++		de_blk_write(attr, SUN55I_BLD_ATTR_PIPE_IN_COORD(pipe),
++			     (ch->dst_x & 0xffff) | ((ch->dst_y & 0xffff) << 16));
++		de_blk_write(ctl, SUN55I_BLD_CTL_BLEND(pipe),
++			     SUN55I_BLD_BLEND_SRCOVER);
++	}
++
++	for (pipe = n; pipe < SUN55I_DE_TOTAL_CHANNELS; pipe++) {
++		de_blk_write(attr, SUN55I_BLD_ATTR_PIPE_IN_SIZE(pipe), 0);
++		de_blk_write(attr, SUN55I_BLD_ATTR_PIPE_IN_COORD(pipe), 0);
++		de_blk_write(ctl, SUN55I_BLD_CTL_BLEND(pipe),
++			     SUN55I_BLD_BLEND_SRCOVER);
++	}
++
++	de_blk_write(attr, SUN55I_BLD_ATTR_PIPE_EN, pipe_en);
++	de_blk_write(ctl, SUN55I_BLD_CTL_ROUT, rout);
++	de_blk_write(ctl, SUN55I_BLD_CTL_PREMUL, premul_mask);
++}
++
+ void sun55i_de_commit(struct sun8i_mixer *mixer)
+ {
+ 	struct sun55i_de *de = mixer->de;
+ 	unsigned long flags;
+ 	unsigned int i;
++
++	sun55i_de_rebuild_blender(mixer);
+ 
+ 	/*
+ 	 * Set the authoritative dirty mask for this arm (overriding the per-block
+@@ -1046,7 +1482,7 @@
+ 	for (i = 0; i < SUN55I_DE_BLK_NUM; i++) {
+ 		bool dirty = !flip_min || !de->armed_once ||
+ 			     de->full_arms_left > 0 ||
+-			     is_fb_block(i);
++			     is_fb_block(de, i);
+ 
+ 		de->blocks[i].head->dirty = cpu_to_le32(dirty);
+ 	}
+@@ -1118,6 +1554,8 @@
+ 		de->full_arms_left--;
+ 		if (de->full_arms_left)
+ 			de->arm_pending = true;
++	} else if (!de->chns[0].enabled) {
++		de->vi_dirty = false;
+ 	}
+ 	de->arm_seq++;
+ 	regmap_write(de->mixer->top_regs, SUN55I_MIXER_RCQ_CTL, 1);
+-- 
+Armbian
