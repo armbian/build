@@ -16,6 +16,11 @@
 . /etc/armbian-release
 . /usr/lib/armbian/armbian-common
 
+# ONLINE_LOOKUPS=no: no request to an external server that the user did not ask for.
+ONLINE_LOOKUPS="yes"
+# shellcheck source=/dev/null
+[[ -f /etc/default/armbian-online-lookups ]] && . /etc/default/armbian-online-lookups
+
 # Cleanup gate: EXIT trap removes the marker only after FIRSTLOGIN_SUCCESS=1,
 # so power-loss or mid-run failure reruns firstlogin on next boot.
 FIRSTLOGIN_SUCCESS=0
@@ -202,6 +207,23 @@ do_firstrun_automated_network_configuration()
 			eth_index="$(ip link | awk -F: '$0 !~ "lo|vir|wl|^[^0-9]"{print $2;getline}' | sed 's/^[ \t]*//' | grep "^e" | head -1)"
 			wlan_index="$(iw dev | awk '$1=="Interface"{print $2}' | head -n 1)"
 
+			# A USB adapter that loads its firmware can show up after the login.
+			if [[ $PRESET_NET_WIFI_ENABLED == 1 && -z $wlan_index ]]; then
+				echo -e "\nWaiting for the Wi-Fi adapter ..."
+				for _ in {1..15}; do
+					sleep 1
+					[[ -n "$(iw dev | awk '$1=="Interface"')" ]] && break
+				done
+				# udev may still rename it
+				udevadm settle --timeout=10 > /dev/null 2>&1
+				wlan_index="$(iw dev | awk '$1=="Interface"{print $2}' | head -n 1)"
+				# A file with no interface name makes netplan reject the whole configuration.
+				if [[ -z $wlan_index ]]; then
+					echo "No Wi-Fi adapter found, Wi-Fi is not configured."
+					PRESET_NET_WIFI_ENABLED=0
+				fi
+			fi
+
 			local CONFIG_NAME="-dhcp"
 			# for static IP we only append settings
 			if [[ $PRESET_NET_USE_STATIC == 1 ]]; then
@@ -227,7 +249,7 @@ do_firstrun_automated_network_configuration()
 						netplan apply > /dev/null 2>&1
 
 				# - Ethernet enable
-				elif [[ $PRESET_NET_ETHERNET_ENABLED == 1 ]]; then
+				elif [[ $PRESET_NET_ETHERNET_ENABLED == 1 && -n $eth_index ]]; then
 
 						# remove dhcp config
 						rm -f /etc/netplan/10-dhcp-all-interfaces.yaml
@@ -460,14 +482,29 @@ install_translations() {
 	return 0
 }
 
+# True when the network is up. Sets PUBLIC_IP, this machine's public IP address.
+# ONLINE_LOOKUPS=no: a default route is enough, nothing is sent. PUBLIC_IP stays empty.
+check_online() {
+	PUBLIC_IP=""
+	if [[ "${ONLINE_LOOKUPS}" == no ]]; then
+		{ ip -4 route show default; ip -6 route show default; } 2> /dev/null | grep -qvE '(^| )(linkdown|unreachable)( |$)'
+		return
+	fi
+	PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
+	[[ -n "${PUBLIC_IP}" ]]
+}
+
 set_timezone_and_locales() {
 
-	# Grab this machine's public IP address
-	PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
+	# With ONLINE_LOOKUPS=no there is no location lookup, unless a preset asks for it.
+	[[ "${ONLINE_LOOKUPS}" == no ]] && SET_LANG_BASED_ON_LOCATION="${SET_LANG_BASED_ON_LOCATION:-n}"
+
+	local online=0
+	check_online && online=1
 
 	# Without a connection, wireless can help. Laptops can start with the radio blocked
 	# (rfkill): a soft block goes away here. A hard block (a switch or a key) stays: say so.
-	if [[ -z "$PUBLIC_IP" ]]; then
+	if [[ ${online} == 0 ]]; then
 		local _r _unblocked=0
 		for _r in /sys/class/rfkill/rfkill*; do
 			[[ "$(cat "${_r}/type" 2> /dev/null)" == wlan ]] || continue
@@ -484,7 +521,7 @@ set_timezone_and_locales() {
 	# Check if we have wireless adaptor
 	WIFI_DEVICE=$(LC_ALL=C iw dev | awk '$1=="Interface"{print $2}' 2> /dev/null)
 
-	if [ -z "$PUBLIC_IP" ]; then
+	if [[ ${online} == 0 ]]; then
 
 		# ask for connecting to wireless if wifi device is found
 		if [[ -n "$WIFI_DEVICE" ]]; then
@@ -603,8 +640,8 @@ set_timezone_and_locales() {
 						while [[ ${pinging} -gt 1 && -n "${input}" && -n "${password}" && "${WIRELESSLINK}" == *$SSID* ]]; do
 							pinging=$(( pinging - 1 ))
 							printf "\rProbing internet connection ($pinging)"
-							PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
-							if [[ -n "$PUBLIC_IP" ]]; then
+							if check_online; then
+								online=1
 								broken=0
 								break
 							else
@@ -631,16 +668,19 @@ set_timezone_and_locales() {
 		fi
 	fi
 
-	# Grab IP once again if not found: a new wireless connection needs a moment.
-	if [[ -z "$PUBLIC_IP" && -n "$WIFI_DEVICE" ]]; then
+	# Check once again if offline: a new wireless connection needs a moment.
+	if [[ ${online} == 0 && -n "$WIFI_DEVICE" ]]; then
 		sleep 3
-		PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
+		check_online && online=1
 	fi
 
 	# Geolocation. A failed lookup yields no usable values.
-	IFS='|' read -r TZDATA CCODE < <(geolocate)
-	GEO_FAILED=0
-	[[ -z "${TZDATA}${CCODE}" ]] && GEO_FAILED=1
+	# SET_LANG_BASED_ON_LOCATION=n: the answer is not used, so do not ask for it.
+	TZDATA="" CCODE="" GEO_FAILED=0
+	if [[ ! "${SET_LANG_BASED_ON_LOCATION}" =~ ^(N|n)$ ]]; then
+		IFS='|' read -r TZDATA CCODE < <(geolocate)
+		[[ -z "${TZDATA}${CCODE}" ]] && GEO_FAILED=1
+	fi
 
 	unset response
 	while [[ ! "${response}" =~ ^(Y|y|N|n)$ ]]; do

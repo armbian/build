@@ -552,6 +552,11 @@ function board_side_bsp_cli_postinst_finish() {
 		fi
 	fi
 
+	# Load the local AppArmor rules for who, if AppArmor is active.
+	if [[ -d /sys/kernel/security/apparmor && -f /etc/apparmor.d/who ]] && command -v apparmor_parser > /dev/null; then
+		apparmor_parser -r /etc/apparmor.d/who > /dev/null 2>&1 || true
+	fi
+
 	# Reload services
 	systemctl --no-reload enable armbian-hardware-monitor.service armbian-hardware-optimize.service armbian-zram-config.service armbian-led-state.service armbian-console-loglevel.service armbian-desktop-switch.service > /dev/null 2>&1
 }

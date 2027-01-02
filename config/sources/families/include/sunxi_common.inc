@@ -26,15 +26,20 @@ source "${BASH_SOURCE%/*}/crust_firmware.inc"
 case $BRANCH in
 
 	legacy)
-		declare -g KERNEL_MAJOR_MINOR="6.12" # Major and minor versions of this kernel.
+		declare -g KERNEL_MAJOR_MINOR="6.12"
+		;;
+
+	oldlts)
+		declare -g KERNEL_MAJOR_MINOR="6.18"
 		;;
 
 	current)
-		declare -g KERNEL_MAJOR_MINOR="6.18" # Major and minor versions of this kernel.
+		declare -g KERNEL_MAJOR_MINOR="7.3"
 		;;
 
 	edge)
-		declare -g KERNEL_MAJOR_MINOR="7.3" # Major and minor versions of this kernel.
+		declare -g KERNEL_MAJOR_MINOR="7.4"
+		enable_extension "kernel-rust"      # 7.4 has only the Rust binder
 		;;
 esac
 

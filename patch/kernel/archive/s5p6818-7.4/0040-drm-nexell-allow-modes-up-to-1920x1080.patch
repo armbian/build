@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Darmur <2484663+Darmur@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:02:00 +0100
+Subject: drm: nexell: allow modes up to 1920x1080
+
+The driver limits the framebuffer to 1280x720 and always sets up the layer
+for that size. Raise the limit to 1920x1080, and take the layer size and
+stride from the mode and the framebuffer.
+
+If the preferred mode of the monitor is not supported, no mode is marked as
+preferred and Xorg may start at 640x480. Prefer the largest supported mode
+in this case.
+
+Update the header comment, the driver no longer relies on the 1280x720
+setup of u-boot.
+
+Signed-off-by: Darmur <2484663+Darmur@users.noreply.github.com>
+---
+ drivers/gpu/drm/nexell/nx_display_drv.c | 50 ++++++++++++++++------
+ 1 file changed, 36 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/gpu/drm/nexell/nx_display_drv.c b/drivers/gpu/drm/nexell/nx_display_drv.c
+index 770b90d..ed9ff52 100644
+--- a/drivers/gpu/drm/nexell/nx_display_drv.c
++++ b/drivers/gpu/drm/nexell/nx_display_drv.c
+@@ -4,14 +4,9 @@
+  *
+  * A minimal single-CRTC / single-plane atomic-KMS driver built on
+  * drm_simple_display_pipe + drm_gem_dma, exposing /dev/dri/card0 and a DRM
+- * fbdev console on HDMI. It reuses the 1280x720 pipeline the FriendlyARM
+- * u-boot already programmes for its boot logo (HDMI PHY/Link + DPC video
+- * timing), so the driver only:
+- *   - ungates the HDMI display clocks (the two DISPLAYTOP clkgen modules);
+- *   - drives MLC.0 RGB layer 0 (the plane) from the DRM framebuffer.
+- *
+- * Next: programme the DPC timing + HDMI PHY preset here (drop the u-boot
+- * dependency) and add EDID / multiple modes.
++ * fbdev console on HDMI. It programmes the HDMI PHY/Link and the DPC timing
++ * for the mode, and drives MLC.0 RGB layer 0 (the plane) from the DRM
++ * framebuffer.
+  */
+ 
+ #include <drm/clients/drm_client_setup.h>
+@@ -59,6 +54,9 @@
+ #define FB_W				1280
+ #define FB_H				720
+ 
++#define MAX_W				1920
++#define MAX_H				1080
++
+ struct nx_drm {
+ 	struct drm_device drm;
+ 	void __iomem *clk_spdif;
+@@ -79,6 +77,23 @@ struct nx_drm {
+ 
+ /* ---- connector: HDMI, EDID from the DDC (i2c_1) ---- */
+ 
++/* If the preferred mode is not supported, prefer the largest one that is. */
++static void nx_conn_set_preferred(struct drm_connector *conn)
++{
++	struct drm_display_mode *mode;
++
++	/* preferred modes first, then by size */
++	drm_mode_sort(&conn->probed_modes);
++	list_for_each_entry(mode, &conn->probed_modes, head) {
++		if (mode->hdisplay > MAX_W || mode->vdisplay > MAX_H ||
++		    mode->flags & DRM_MODE_FLAG_INTERLACE ||
++		    !nx_dp_hdmi_mode_valid(mode))
++			continue;
++		mode->type |= DRM_MODE_TYPE_PREFERRED;
++		break;
++	}
++}
++
+ static int nx_conn_get_modes(struct drm_connector *conn)
+ {
+ 	struct nx_drm *nx = conn_to_nx(conn);
+@@ -94,6 +109,8 @@ static int nx_conn_get_modes(struct drm_connector *conn)
+ 			if (n) {
+ 				/* Guarantee the fixed 720p mode is offered too. */
+ 				drm_add_modes_noedid(conn, FB_W, FB_H);
++				if (nx->hdmi_ready)
++					nx_conn_set_preferred(conn);
+ 				return n;
+ 			}
+ 		}
+@@ -224,33 +241,37 @@ static void nx_pipe_enable(struct drm_simple_display_pipe *pipe,
+ 			   struct drm_plane_state *plane_state)
+ {
+ 	struct nx_drm *nx = pipe_to_nx(pipe);
++	const struct drm_display_mode *mode = &crtc_state->adjusted_mode;
+ 	struct drm_gem_dma_object *gem;
++	u32 stride = mode->hdisplay * 4;
+ 	u32 addr = 0;
+ 
+ 	if (plane_state->fb) {
+ 		gem = drm_fb_dma_get_gem_obj(plane_state->fb, 0);
+ 		addr = (u32)gem->dma_addr;
++		stride = plane_state->fb->pitches[0];
+ 	}
+ 
+ 	/* Programme the DPC timing + HDMI PHY for this mode ourselves. */
+ 	if (nx->hdmi_ready)
+-		nx_hdmi_set_mode(nx, &crtc_state->adjusted_mode);
++		nx_hdmi_set_mode(nx, mode);
+ 
+ 	nx_mlc_set_base_address(0, nx->mlc);
+ 	/* turn off whatever layer u-boot left running (stale RAM = noise) */
+ 	nx_mlc_set_layer_enable(0, 1, 0);
+ 	nx_mlc_set_dirty_flag(0, 1);
+ 
+-	nx_mlc_set_screen_size(0, FB_W, FB_H);
++	nx_mlc_set_screen_size(0, mode->hdisplay, mode->vdisplay);
+ 	nx_mlc_set_layer_priority(0, nx_mlc_priority_videofirst);
+ 	nx_mlc_set_lock_size(0, 0, 16);
+ 	nx_mlc_set_alpha_blending(0, 0, 0, 0);
+ 	nx_mlc_set_color_inversion(0, 0, 0, 0);
+ 	nx_mlc_set_format_rgb(0, 0, nx_mlc_rgbfmt_x8r8g8b8);
+-	nx_mlc_set_position(0, 0, 0, 0, FB_W - 1, FB_H - 1);
++	nx_mlc_set_position(0, 0, 0, 0, mode->hdisplay - 1,
++			    mode->vdisplay - 1);
+ 	nx_mlc_set_rgblayer_invalid_position(0, 0, 0, 0, 0, 0, 0, 0);
+ 	nx_mlc_set_rgblayer_invalid_position(0, 0, 1, 0, 0, 0, 0, 0);
+-	nx_mlc_set_rgblayer_stride(0, 0, 4, FB_W * 4);
++	nx_mlc_set_rgblayer_stride(0, 0, 4, stride);
+ 	nx_mlc_set_rgblayer_address(0, 0, addr);
+ 	nx_mlc_set_layer_enable(0, 0, 1);
+ 	nx_mlc_set_dirty_flag(0, 0);
+@@ -280,6 +301,7 @@ static void nx_pipe_update(struct drm_simple_display_pipe *pipe,
+ 	if (!fb)
+ 		return;
+ 	gem = drm_fb_dma_get_gem_obj(fb, 0);
++	nx_mlc_set_rgblayer_stride(0, 0, 4, fb->pitches[0]);
+ 	nx_mlc_set_rgblayer_address(0, 0, (u32)gem->dma_addr);
+ 	nx_mlc_set_dirty_flag(0, 0);
+ 	nx_mlc_set_top_dirty_flag(0);
+@@ -378,8 +400,8 @@ static int nx_load(struct nx_drm *nx)
+ 		return ret;
+ 	drm->mode_config.min_width = 0;
+ 	drm->mode_config.min_height = 0;
+-	drm->mode_config.max_width = FB_W;
+-	drm->mode_config.max_height = FB_H;
++	drm->mode_config.max_width = MAX_W;
++	drm->mode_config.max_height = MAX_H;
+ 	drm->mode_config.funcs = &nx_modecfg_funcs;
+ 
+ 	/* HDMI DDC for EDID (optional). */

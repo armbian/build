@@ -7,8 +7,6 @@ INTRODUCED="2020"
 BOOTCONFIG="roc-cc-rk3328_defconfig"
 KERNEL_TARGET="current,edge"
 KERNEL_TEST_TARGET="current"
-FULL_DESKTOP="yes"
-BOOT_LOGO="desktop"
 BOOT_FDT_FILE="rockchip/rk3328-roc-pc.dtb"
 ASOUND_STATE="asound.state.station-m1"
 

@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ondrej Jirman <megi@xff.cz>
+Date: Thu, 29 Oct 2026 23:25:25 +0100
+Subject: ARM: sunxi: sun5i: Latch the DRAM pads the way the vendor code does
+
+Every vendor write to the pad hold register carries a 0x1651 key in
+the upper half, and the hold is polled until it reads back set. Follow
+the vendor sun5i standby sequence: auto-refresh off before
+self-refresh, the SDR_CR pad mode field set to 2, then the keyed hold,
+polled. The abort path releases the hold with the keyed write, which
+its poll for the flag to clear depends on. A hold that never sets
+aborts like a failed PMIC write.
+
+The blob also clobbered callee-saved registers on its way back to C.
+Save them in SRAM, which needs neither the stack nor a cache line
+while the DRAM is in self-refresh.
+
+Signed-off-by: Ondrej Jirman <megi@xff.cz>
+---
+ arch/arm/mach-sunxi/sleep-sun5i.S | 57 ++++++++--
+ 1 file changed, 50 insertions(+), 7 deletions(-)
+
+diff --git a/arch/arm/mach-sunxi/sleep-sun5i.S b/arch/arm/mach-sunxi/sleep-sun5i.S
+index 111111111111..222222222222 100644
+--- a/arch/arm/mach-sunxi/sleep-sun5i.S
++++ b/arch/arm/mach-sunxi/sleep-sun5i.S
+@@ -20,23 +20,35 @@
+  * PMIC write fails, the DRAM is brought back out of self-refresh and
+  * the function returns nonzero so that cpu_suspend() unwinds into a
+  * regular suspend abort.
++ *
++ * The self-refresh entry and pad hold follow the vendor BSP's sun5i
++ * standby code: auto-refresh off, self-refresh, the pad mode field in
++ * SDR_CR set to 2, then the keyed pad hold write, polled until the hold
++ * flag reads back set.  A hold flag that never sets aborts like a
++ * failed PMIC write.
+  */
+ 
+ #include <linux/linkage.h>
+ 
+ #define SDR_DCR		0x004
++#define SDR_DRR		0x010
++#define SDR_CR		0x230
+ #define SDR_DPCR	0x23c
+ #define SDR_HPCR	0x250
+ 
++#define DPCR_HOLD	0x16510001
++#define DPCR_RELEASE	0x16510000
++
+ #define TWI_DATA	0x08
+ #define TWI_CNTR	0x0c
+ #define TWI_STAT	0x10
+ 
+ 	.arm
+ 	.align	3
+-
+ ENTRY(sun5i_standby_blob)
+-	mov	r11, lr
++	/* the callee-saved registers go to SRAM: no stack, no cache line */
++	adr	r12, saved_regs
++	stmia	r12, {r4 - r11, lr}
+ 
+ 	/* preload the TLB with the two device mappings */
+ 	ldr	r3, [r0]
+@@ -51,15 +63,32 @@ ENTRY(sun5i_standby_blob)
+ 	subs	r4, r4, #1
+ 	bne	1b
+ 
+-	/* precharge all, then enter self-refresh */
++	/* auto-refresh off, precharge all, then enter self-refresh */
++	ldr	r5, [r0, #SDR_DRR]
++	orr	r5, r5, #(1 << 31)
++	str	r5, [r0, #SDR_DRR]
+ 	mov	r6, #0x15
+ 	bl	dcr_command
+ 	mov	r6, #0x12
+ 	bl	dcr_command
+ 
++	/* pad mode for the hold, the old SDR_CR kept in r8 for the abort */
++	ldr	r8, [r0, #SDR_CR]
++	bic	r5, r8, #(0x3 << 28)
++	orr	r5, r5, #(0x2 << 28)
++	str	r5, [r0, #SDR_CR]
++
+ 	/* latch the DRAM pads */
+-	mov	r5, #1
++	ldr	r5, =DPCR_HOLD
+ 	str	r5, [r0, #SDR_DPCR]
++	mov	r7, #0x100000
++5:	ldr	r5, [r0, #SDR_DPCR]
++	tst	r5, #1
++	bne	6f
++	subs	r7, r7, #1
++	bne	5b
++	b	abort
++6:
+ 
+ 	/* AXP209: single register write, addr 0x34 reg 0x12 value r2 */
+ 	ldr	r5, [r1, #TWI_CNTR]
+@@ -68,14 +97,17 @@ ENTRY(sun5i_standby_blob)
+ 	bl	twi_wait
+ 	cmp	r5, #0x08
+ 	bne	abort
++
+ 	mov	r5, #0x68			@ SLA+W
+ 	bl	twi_send
+ 	cmp	r5, #0x18
+ 	bne	abort
++
+ 	mov	r5, #0x12			@ register address
+ 	bl	twi_send
+ 	cmp	r5, #0x28
+ 	bne	abort
++
+ 	mov	r5, r2				@ data
+ 	bl	twi_send
+ 	cmp	r5, #0x28
+@@ -86,20 +118,24 @@ ENTRY(sun5i_standby_blob)
+ 	and	r5, r5, #0xc0
+ 	orr	r5, r5, #0x10			@ M_STP
+ 	str	r5, [r1, #TWI_CNTR]
+-
+ 	dsb
+ 2:	wfi
+ 	b	2b
+ 
+ abort:
+ 	/* release the pads, exit self-refresh, refresh, ports back on */
+-	mov	r5, #0
++	ldr	r5, =DPCR_RELEASE
+ 	str	r5, [r0, #SDR_DPCR]
+ 4:	ldr	r5, [r0, #SDR_DPCR]
+ 	tst	r5, #1
+ 	bne	4b
++	str	r8, [r0, #SDR_CR]
++
+ 	mov	r6, #0x17
+ 	bl	dcr_command
++	ldr	r5, [r0, #SDR_DRR]
++	bic	r5, r5, #(1 << 31)
++	str	r5, [r0, #SDR_DRR]
+ 	mov	r6, #0x13
+ 	bl	dcr_command
+ 
+@@ -112,7 +148,8 @@ abort:
+ 	bne	3b
+ 
+ 	mov	r0, #1
+-	bx	r11
++	adr	r12, saved_regs
++	ldmia	r12, {r4 - r11, pc}
+ 
+ 	/* execute a DRAM controller command (r6) and wait for completion */
+ dcr_command:
+@@ -134,6 +171,7 @@ twi_send:
+ 	ldr	r5, [r1, #TWI_CNTR]
+ 	bic	r5, r5, #0x08			@ clear INT_FLAG
+ 	str	r5, [r1, #TWI_CNTR]
++	/* fall through */
+ 
+ 	/* wait for INT_FLAG, return the status code in r5 (0xff = timeout) */
+ twi_wait:
+@@ -147,6 +185,11 @@ twi_wait:
+ 	bx	lr
+ 2:	ldr	r5, [r1, #TWI_STAT]
+ 	bx	lr
++
++	/* literals and the register save area, inside the copied range */
++	.ltorg
++saved_regs:
++	.space	9 * 4
+ ENDPROC(sun5i_standby_blob)
+ 
+ 	.globl	sun5i_standby_blob_sz
+-- 
+Armbian
+

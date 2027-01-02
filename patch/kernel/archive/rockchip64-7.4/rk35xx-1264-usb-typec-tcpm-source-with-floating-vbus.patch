@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gahingwoo <gahing@gahingwoo.com>
+Date: Tue, 29 Dec 2026 20:54:47 +1300
+Subject: usb: typec: tcpm: become the source with a floating VBUS
+
+On a TaishanPi 4M the FUSB302 reports VBUS_OK from the start, with the
+port's own switch off. The port then waits in SRC_ATTACH_WAIT for vSafe0V for
+ever, and a bidirectional USB-C to DisplayPort cable gets no picture. With the
+vbus-floating property, do not wait for it when the partner presents Rd, which
+makes it a sink, and our own supply is off.
+
+Signed-off-by: gahingwoo <gahing@gahingwoo.com>
+---
+ drivers/usb/typec/tcpm/tcpm.c | 44 ++++++++--
+ 1 file changed, 36 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/usb/typec/tcpm/tcpm.c b/drivers/usb/typec/tcpm/tcpm.c
+index 111111111111..222222222222 100644
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -513,6 +513,8 @@ struct tcpm_port {
+ 
+ 	bool vbus_never_low;
+ 	bool vbus_source;
++	/* VBUS can be there with our own supply off, see tcpm_vbus_is_residue(). */
++	bool vbus_floats;
+ 	bool vbus_charge;
+ 
+ 	bool op_vsafe5v;
+@@ -5447,12 +5449,24 @@ static void tcpm_set_initial_negotiated_rev(struct tcpm_port *port)
+ 	port->negotiated_rev_prime = port->negotiated_rev;
+ }
+ 
++/*
++ * A partner that presents Rd is a sink and does not drive VBUS. On a port with
++ * the vbus-floating property, a VBUS that is there with our own supply off does
++ * not have to decay before we become the source.
++ */
++static bool tcpm_vbus_is_residue(struct tcpm_port *port)
++{
++	return port->vbus_floats && port->vbus_present && !port->vbus_source &&
++	       tcpm_port_is_source(port);
++}
++
+ static void run_state_machine(struct tcpm_port *port)
+ {
+ 	int ret;
+ 	enum typec_pwr_opmode opmode;
+ 	unsigned int msecs;
+ 	enum tcpm_state upcoming_state;
++	bool residue;
+ 
+ 	if (port->tcpc->check_contaminant && port->state != CHECK_CONTAMINANT)
+ 		port->potential_contaminant = ((port->enter_state == SRC_ATTACH_WAIT &&
+@@ -5493,7 +5507,8 @@ static void run_state_machine(struct tcpm_port *port)
+ 		else if (tcpm_port_is_audio(port))
+ 			tcpm_set_state(port, AUDIO_ACC_ATTACHED,
+ 				       port->timings.cc_debounce_time);
+-		else if (tcpm_port_is_source(port) && port->vbus_vsafe0v)
++		else if (tcpm_port_is_source(port) &&
++			 (port->vbus_vsafe0v || tcpm_vbus_is_residue(port)))
+ 			tcpm_set_state(port,
+ 				       tcpm_try_snk(port) ? SNK_TRY
+ 							  : SRC_ATTACHED,
+@@ -5555,9 +5570,14 @@ static void run_state_machine(struct tcpm_port *port)
+ 		break;
+ 
+ 	case SRC_ATTACHED:
++		residue = tcpm_vbus_is_residue(port);
+ 		ret = tcpm_src_attach(port);
+-		tcpm_set_state(port, SRC_UNATTACHED,
+-			       ret < 0 ? 0 : PD_T_PS_SOURCE_ON);
++		/* VBUS_OK does not change when it was set already */
++		if (ret >= 0 && residue)
++			tcpm_set_state(port, SRC_STARTUP, 20);
++		else
++			tcpm_set_state(port, SRC_UNATTACHED,
++				       ret < 0 ? 0 : PD_T_PS_SOURCE_ON);
+ 		break;
+ 	case SRC_STARTUP:
+ 		opmode =  tcpm_get_pwr_opmode(tcpm_rp_cc(port));
+@@ -6178,14 +6198,18 @@ static void run_state_machine(struct tcpm_port *port)
+ 		tcpm_set_state(port, SRC_HARD_RESET_VBUS_ON, PD_T_SAFE_0V + PD_T_SRC_RECOVER);
+ 		break;
+ 	case SRC_HARD_RESET_VBUS_ON:
++		residue = tcpm_vbus_is_residue(port);
+ 		tcpm_set_vconn(port, true);
+-		tcpm_set_vbus(port, true);
++		ret = tcpm_set_vbus(port, true);
+ 		if (port->ams == HARD_RESET)
+ 			tcpm_ams_finish(port);
+ 		if (port->pd_supported)
+ 			port->tcpc->set_pd_rx(port->tcpc, true);
+ 		tcpm_set_attached_state(port, true);
+-		tcpm_set_state(port, SRC_UNATTACHED, PD_T_PS_SOURCE_ON);
++		if (!ret && residue)
++			tcpm_set_state(port, SRC_STARTUP, 20);
++		else
++			tcpm_set_state(port, SRC_UNATTACHED, PD_T_PS_SOURCE_ON);
+ 		break;
+ 	case SNK_HARD_RESET_SINK_OFF:
+ 		/* Do not discharge/disconnect during hard reset */
+@@ -6788,11 +6812,13 @@ static void _tcpm_cc_change(struct tcpm_port *port, enum typec_cc_status cc1,
+ 
+ 	case SRC_TRYWAIT:
+ 		/* Hand over to state machine if needed */
+-		if (!port->vbus_present && tcpm_port_is_source(port))
++		if ((!port->vbus_present || tcpm_vbus_is_residue(port)) &&
++		    tcpm_port_is_source(port))
+ 			tcpm_set_state(port, SRC_TRYWAIT_DEBOUNCE, 0);
+ 		break;
+ 	case SRC_TRYWAIT_DEBOUNCE:
+-		if (port->vbus_present || !tcpm_port_is_source(port))
++		if ((port->vbus_present && !tcpm_vbus_is_residue(port)) ||
++		    !tcpm_port_is_source(port))
+ 			tcpm_set_state(port, SRC_TRYWAIT, 0);
+ 		break;
+ 	case SNK_TRY_WAIT_DEBOUNCE:
+@@ -6903,7 +6929,8 @@ static void _tcpm_pd_vbus_on(struct tcpm_port *port)
+ 		/* Do nothing, Waiting for Rd to be detected */
+ 		break;
+ 	case SRC_TRYWAIT_DEBOUNCE:
+-		tcpm_set_state(port, SRC_TRYWAIT, 0);
++		if (!tcpm_vbus_is_residue(port))
++			tcpm_set_state(port, SRC_TRYWAIT, 0);
+ 		break;
+ 	case SNK_TRY_WAIT_DEBOUNCE:
+ 		/* Do nothing, waiting for PD_DEBOUNCE to do be done */
+@@ -8399,6 +8426,7 @@ static int tcpm_fw_get_caps(struct tcpm_port *port, struct fwnode_handle *fwnode
+ 		port->typec_caps.accessory[mode++] = TYPEC_ACCESSORY_DEBUG;
+ 
+ 	port->port_type = port->typec_caps.type;
++	port->vbus_floats = fwnode_property_read_bool(fwnode, "vbus-floating");
+ 	port->pd_supported = !fwnode_property_read_bool(fwnode, "pd-disable");
+ 	port->slow_charger_loop = fwnode_property_read_bool(fwnode, "slow-charger-loop");
+ 	port->self_powered = fwnode_property_read_bool(fwnode, "self-powered");
+-- 
+Armbian
+

@@ -1,0 +1,1573 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "D.R.racer" <drracer@seznam.cz>
+Date: Sun, 27 Dec 2026 21:36:19 +0100
+Subject: media: cedrus: h264 enc: frame-level rate control for the A10/A20
+
+The A10/A20 variant of the encoder has no hardware rate control and
+encodes at the fixed QP of V4L2_CID_MPEG_VIDEO_H264_I/P_FRAME_QP.
+Add frame-level CBR rate control in the driver, on the A10/A20 node
+only: V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE (default off),
+V4L2_CID_MPEG_VIDEO_BITRATE and V4L2_CID_MPEG_VIDEO_BITRATE_MODE (CBR).
+
+The controller (cedrus_enc_rc.c) is the frame layer of the quadratic
+rate control of the JM reference software (JM 19.1, RCUpdateMode 2;
+JVT-G012, JVT-H014): a quadratic model of the coefficient bits, fitted
+by least squares over a sliding window with outlier rejection, linear
+prediction of the MAD, a bit budget per GOP with a target buffer level,
+a QP step limit of 2 between frames and the IDR QP from the P frames of
+the previous GOP (JM's rc_init_GOP()). It uses integer arithmetic only
+(a pseudo-float with a 62-bit mantissa). Driven with statistics recorded
+on the A20, it makes the same QP decisions as JM 19.1 built from source,
+except for one exact tie of a floor() in 94500 decisions.
+
+JM plans for a sequence of known length; for a stream, the controller
+adds:
+- a budget per intra period, and 8-frame windows when there is no
+  intra period or a very long one (more than 250 frames);
+- an IDR before the end of its period (forced key frame, restart after
+  a failed job) starts a new plan and drops the budget of the frames
+  that are not coded;
+- after a failed job (full coded buffer), the QP goes up by 4 per
+  failure, at most 24, and back down by 1 every 16 good frames;
+- for all-intra streams, the QP follows the buffer in the log domain.
+
+The VE reports the MAD of the frame (VE_ENC_AVC_MAD_REG), the bits of
+the macroblock-layer syntax (VE_ENC_AVC_HEADER_BITS_REG) and the bits
+of the coefficients (VE_ENC_AVC_RESIDUAL_BITS_REG). Found by testing on
+the A20: the bits the driver writes before the start (SPS, PPS, slice
+header) plus these two add up to the length of the frame, up to 6 bits
+of alignment, and the counters restart with each frame. They are
+latched at the end of the job; the controller runs in job_prepare, in
+process context, before the next frame.
+
+Turning rate control on, or changing the GOP structure while it runs,
+starts with an IDR picture. MIN_QP and MAX_QP bound the controller and
+apply at once; a new bitrate or frame interval applies at the next
+intra period or window. A configuration the controller cannot use
+(e.g. a frame interval above 1000 s) falls back to the fixed QP with a
+warning.
+
+With rate control off, the output is unchanged. FFmpeg's h264_v4l2m2m
+always enables frame-level rate control with its bitrate (default 200
+kbit/s), so with this change it gets CBR instead of the fixed QP.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/staging/media/sunxi/cedrus/Makefile   |   2 +-
+ .../staging/media/sunxi/cedrus/cedrus_enc.h   |  28 +
+ .../media/sunxi/cedrus/cedrus_enc_h264.c      | 246 +++++-
+ .../media/sunxi/cedrus/cedrus_enc_rc.c        | 728 ++++++++++++++++++
+ .../media/sunxi/cedrus/cedrus_enc_rc.h        |  92 +++
+ .../media/sunxi/cedrus/cedrus_enc_rc_num.h    | 231 ++++++
+ 6 files changed, 1316 insertions(+), 11 deletions(-)
+ create mode 100644 drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.c
+ create mode 100644 drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.h
+ create mode 100644 drivers/staging/media/sunxi/cedrus/cedrus_enc_rc_num.h
+
+diff --git a/drivers/staging/media/sunxi/cedrus/Makefile b/drivers/staging/media/sunxi/cedrus/Makefile
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/Makefile
++++ b/drivers/staging/media/sunxi/cedrus/Makefile
+@@ -4,4 +4,4 @@ obj-$(CONFIG_VIDEO_SUNXI_CEDRUS) += sunxi-cedrus.o
+ sunxi-cedrus-y = cedrus.o cedrus_video.o cedrus_hw.o cedrus_dec.o \
+ 		 cedrus_mpeg2.o cedrus_h264.o cedrus_h265.o \
+ 		 cedrus_vp8.o cedrus_jpeg.o cedrus_enc_h264.o \
+-		 cedrus_enc_jpeg.o
++		 cedrus_enc_jpeg.o cedrus_enc_rc.o
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc.h b/drivers/staging/media/sunxi/cedrus/cedrus_enc.h
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_enc.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc.h
+@@ -15,6 +15,8 @@
+ #include <media/v4l2-ctrls.h>
+ #include <media/videobuf2-core.h>
+ 
++#include "cedrus_enc_rc.h"
++
+ #define CENDRUS_ENC_H264_NALU_TYPE_SLICE_NON_IDR	1
+ #define CENDRUS_ENC_H264_NALU_TYPE_SLICE_IDR		5
+ #define CENDRUS_ENC_H264_NALU_TYPE_SPS			7
+@@ -157,6 +159,29 @@ struct cedrus_enc_h264_context {
+ 	/* Set by a failed job; the next job_prepare restarts the stream. */
+ 	bool				restart_stream;
+ 
++	/* A10/A20 frame-level rate control */
++	int				rc_enable;
++	u32				bitrate;
++	/* The controller is initialised (rate control on and running). */
++	bool				rc_active;
++	/* A rate-control parameter changed: new configuration needed. */
++	bool				rc_dirty;
++	/* Type and QP of the last job given to the controller */
++	bool				rc_last_valid;
++	enum cedrus_enc_rc_type		rc_last_type;
++	int				rc_last_qp;
++	/* Bits in the stream before the encoder starts (SPS/PPS/slice). */
++	u32				rc_slice_bits;
++	/* Statistics of the last successful job, latched at job finish */
++	struct {
++		bool			valid;
++		u32			total_bits;
++		u32			header_bits;
++		u32			texture_bits;
++		u32			mad_sum;
++	} rc_stats;
++	struct cedrus_enc_rc		rc;
++
+ 	struct v4l2_ctrl		*entropy_mode_ctrl;
+ };
+ 
+@@ -178,6 +203,9 @@ struct cedrus_enc_codec {
+ 	int		role;
+ 	/* A10/A20 MB information controls */
+ 	bool		mb_info;
++	/* Controls of the A10/A20 variant only */
++	const struct v4l2_ctrl_config	*a20_ctrl_configs;
++	unsigned int			a20_ctrl_count;
+ 	/* Still images: no frame interval (G/S_PARM, ENUM_FRAMEINTERVALS) */
+ 	bool		still_image;
+ 	/* CAPTURE buffers stay coherent (no cache hints) */
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+@@ -402,6 +402,17 @@ static int cedrus_enc_h264_ctrl_validate(struct cedrus_ctx *ctx,
+ 	return 0;
+ }
+ 
++/*
++ * A new GOP structure while the controller runs: start it with an IDR
++ * picture, so that the controller plans the new intra period from its start.
++ */
++static void cedrus_enc_h264_rc_gop_changed(struct cedrus_enc_h264_context *h264_ctx)
++{
++	h264_ctx->rc_dirty = true;
++	if (h264_ctx->rc_enable && READ_ONCE(h264_ctx->rc_active))
++		h264_ctx->force_key_frame = true;
++}
++
+ static int cedrus_enc_h264_ctrl_prepare(struct cedrus_ctx *cedrus_ctx,
+ 					struct v4l2_ctrl *ctrl)
+ {
+@@ -475,9 +486,11 @@ static int cedrus_enc_h264_ctrl_prepare(struct cedrus_ctx *cedrus_ctx,
+ 		break;
+ 	case V4L2_CID_MPEG_VIDEO_H264_MIN_QP:
+ 		h264_ctx->qp_min = value;
++		h264_ctx->rc_dirty = true;
+ 		break;
+ 	case V4L2_CID_MPEG_VIDEO_H264_MAX_QP:
+ 		h264_ctx->qp_max = value;
++		h264_ctx->rc_dirty = true;
+ 		break;
+ 	case V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP:
+ 		h264_ctx->qp_i = value;
+@@ -487,12 +500,33 @@ static int cedrus_enc_h264_ctrl_prepare(struct cedrus_ctx *cedrus_ctx,
+ 		break;
+ 	case V4L2_CID_MPEG_VIDEO_GOP_CLOSURE:
+ 		h264_ctx->gop_closure = value;
++		cedrus_enc_h264_rc_gop_changed(h264_ctx);
+ 		break;
+ 	case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
+ 		h264_ctx->gop_size = value;
++		cedrus_enc_h264_rc_gop_changed(h264_ctx);
+ 		break;
+ 	case V4L2_CID_MPEG_VIDEO_H264_I_PERIOD:
+ 		h264_ctx->gop_open_i_period = value;
++		cedrus_enc_h264_rc_gop_changed(h264_ctx);
++		break;
++	case V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE:
++		/*
++		 * Turning it on starts the controller from scratch, with an
++		 * IDR picture: the controller plans per intra period.
++		 */
++		if (value && !h264_ctx->rc_enable) {
++			WRITE_ONCE(h264_ctx->rc_active, false);
++			h264_ctx->force_key_frame = true;
++		}
++		h264_ctx->rc_enable = value;
++		break;
++	case V4L2_CID_MPEG_VIDEO_BITRATE:
++		h264_ctx->bitrate = value;
++		h264_ctx->rc_dirty = true;
++		break;
++	case V4L2_CID_MPEG_VIDEO_BITRATE_MODE:
++		/* CBR only */
+ 		break;
+ 	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
+ 		h264_ctx->force_key_frame = true;
+@@ -523,6 +557,147 @@ static void cedrus_enc_h264_reset_stream(struct cedrus_ctx *cedrus_ctx)
+ 	h264_ctx->subpix_last_dma = 0;
+ }
+ 
++/* Rate control (A10/A20) */
++
++static void cedrus_enc_h264_rc_config(struct cedrus_ctx *cedrus_ctx,
++				      struct cedrus_enc_rc_config *cfg)
++{
++	struct cedrus_enc_h264_context *h264_ctx = &cedrus_ctx->enc->h264;
++	struct v4l2_fract *tpf = &cedrus_ctx->enc->timeperframe;
++
++	cfg->bitrate = h264_ctx->bitrate;
++	/* timeperframe is seconds per frame. */
++	cfg->fps_num = tpf->denominator;
++	cfg->fps_den = tpf->numerator;
++	if (h264_ctx->gop_closure)
++		cfg->intra_period = h264_ctx->gop_size;
++	else
++		cfg->intra_period = h264_ctx->gop_open_i_period;
++	cfg->width = h264_ctx->width_mbs * 16;
++	cfg->height = h264_ctx->height_mbs * 16;
++	/*
++	 * MIN_QP and MAX_QP are independent controls. When they cross, the
++	 * clamp in job_prepare decides the QP, and the controller is told
++	 * the QP that was used.
++	 */
++	cfg->qp_min = min(h264_ctx->qp_min, h264_ctx->qp_max);
++	cfg->qp_max = h264_ctx->qp_max;
++}
++
++static int cedrus_enc_h264_fixed_qp(struct cedrus_enc_h264_context *h264_ctx,
++				    enum cedrus_enc_h264_frame_type frame_type)
++{
++	return frame_type == CEDRUS_ENC_H264_FRAME_TYPE_P ? h264_ctx->qp_p : h264_ctx->qp_i;
++}
++
++/*
++ * Called with the control lock held, before each job. The statistics of
++ * the previous job were latched at its end (IRQ); the controller runs here,
++ * in process context.
++ */
++static int cedrus_enc_h264_rc_qp(struct cedrus_ctx *cedrus_ctx,
++				 enum cedrus_enc_h264_frame_type frame_type,
++				 bool restarted)
++{
++	struct cedrus_enc_h264_context *h264_ctx = &cedrus_ctx->enc->h264;
++	struct cedrus_enc_rc_config cfg;
++	enum cedrus_enc_rc_type type;
++	int qp, ret;
++
++	switch (frame_type) {
++	case CEDRUS_ENC_H264_FRAME_TYPE_IDR:
++		type = CEDRUS_ENC_RC_IDR;
++		break;
++	case CEDRUS_ENC_H264_FRAME_TYPE_I:
++		type = CEDRUS_ENC_RC_I;
++		break;
++	default:
++		type = CEDRUS_ENC_RC_P;
++		break;
++	}
++
++	if (!h264_ctx->rc_active) {
++		/*
++		 * The controller starts only at an IDR picture. Until then
++		 * (after invalid parameters), the fixed QP is used; a change
++		 * of the parameters requests the IDR picture.
++		 */
++		if (type != CEDRUS_ENC_RC_IDR) {
++			if (h264_ctx->rc_dirty) {
++				h264_ctx->force_key_frame = true;
++				h264_ctx->rc_dirty = false;
++			}
++			return cedrus_enc_h264_fixed_qp(h264_ctx, frame_type);
++		}
++		h264_ctx->rc_dirty = false;
++		cedrus_enc_h264_rc_config(cedrus_ctx, &cfg);
++		ret = cedrus_enc_rc_init(&h264_ctx->rc, &cfg);
++		if (ret) {
++			/* E.g. a frame interval above 1000 s: fixed QP. */
++			dev_warn_ratelimited(cedrus_ctx->dev->dev,
++					     "rate control: invalid parameters, fixed QP\n");
++			return cedrus_enc_h264_fixed_qp(h264_ctx, frame_type);
++		}
++		h264_ctx->rc_stats.valid = false;
++		h264_ctx->rc_last_valid = false;
++		WRITE_ONCE(h264_ctx->rc_active, true);
++	} else {
++		/* A failed job produced no statistics, only a restart. */
++		if (restarted && h264_ctx->rc_last_valid)
++			cedrus_enc_rc_frame_failed(&h264_ctx->rc,
++						   h264_ctx->rc_last_type,
++						   h264_ctx->rc_last_qp);
++		else if (h264_ctx->rc_stats.valid && h264_ctx->rc_last_valid)
++			cedrus_enc_rc_frame_done(&h264_ctx->rc,
++						 h264_ctx->rc_last_type,
++						 h264_ctx->rc_last_qp,
++						 h264_ctx->rc_stats.total_bits,
++						 h264_ctx->rc_stats.header_bits,
++						 h264_ctx->rc_stats.texture_bits,
++						 h264_ctx->rc_stats.mad_sum);
++		h264_ctx->rc_stats.valid = false;
++
++		if (h264_ctx->rc_dirty) {
++			h264_ctx->rc_dirty = false;
++			cedrus_enc_h264_rc_config(cedrus_ctx, &cfg);
++			if (cedrus_enc_rc_set_config(&h264_ctx->rc, &cfg)) {
++				dev_warn_ratelimited(cedrus_ctx->dev->dev,
++						     "rate control: invalid parameters, fixed QP\n");
++				WRITE_ONCE(h264_ctx->rc_active, false);
++				return cedrus_enc_h264_fixed_qp(h264_ctx, frame_type);
++			}
++		}
++	}
++
++	qp = cedrus_enc_rc_frame_qp(&h264_ctx->rc, type);
++
++	h264_ctx->rc_last_type = type;
++	h264_ctx->rc_last_qp = qp;
++	h264_ctx->rc_last_valid = true;
++
++	return qp;
++}
++
++/*
++ * At the end of a successful job (IRQ): the bit counts and the MAD of the
++ * frame. HEADER_BITS counts the MB-layer syntax and RESIDUAL_BITS the
++ * coefficients; with the bits the driver wrote before the start, they add
++ * up to the stream length (A10/A20, found by testing).
++ */
++static void cedrus_enc_h264_rc_latch(struct cedrus_ctx *ctx, u32 total_bits)
++{
++	struct cedrus_enc_h264_context *h264_ctx = &ctx->enc->h264;
++	struct cedrus_dev *dev = ctx->dev;
++
++	h264_ctx->rc_stats.total_bits = total_bits;
++	h264_ctx->rc_stats.header_bits = h264_ctx->rc_slice_bits +
++		cedrus_read(dev, VE_ENC_AVC_HEADER_BITS_REG);
++	h264_ctx->rc_stats.texture_bits =
++		cedrus_read(dev, VE_ENC_AVC_RESIDUAL_BITS_REG);
++	h264_ctx->rc_stats.mad_sum = cedrus_read(dev, VE_ENC_AVC_MAD_REG);
++	h264_ctx->rc_stats.valid = true;
++}
++
+ static void cedrus_enc_h264_free(struct device *dev, unsigned int size,
+ 				 void **buf, dma_addr_t dma)
+ {
+@@ -770,6 +945,9 @@ static int cedrus_enc_h264_setup(struct cedrus_ctx *cedrus_ctx)
+ 
+ 	cedrus_enc_h264_reset_stream(cedrus_ctx);
+ 
++	/* A new stream starts the rate control from scratch. */
++	WRITE_ONCE(h264_ctx->rc_active, false);
++
+ 	/* Bitstream Parameters */
+ 
+ 	h264_ctx->log2_max_frame_num = 8;
+@@ -807,6 +985,7 @@ static int cedrus_enc_h264_job_prepare(struct cedrus_ctx *cedrus_ctx)
+ 	struct cedrus_enc_h264_state *state = &h264_ctx->state;
+ 	struct cedrus_enc_h264_job *job = &cedrus_ctx->enc->job;
+ 	struct v4l2_ctrl_handler *ctrl_handler = &cedrus_ctx->hdl;
++	bool restarted;
+ 
+ 	/* Sample a coherent state of the controls. */
+ 	mutex_lock(ctrl_handler->lock);
+@@ -815,7 +994,8 @@ static int cedrus_enc_h264_job_prepare(struct cedrus_ctx *cedrus_ctx)
+ 	 * Restart after a failed job here, under the control lock, so that a
+ 	 * control update cannot undo the reset of the stream state.
+ 	 */
+-	if (READ_ONCE(h264_ctx->restart_stream)) {
++	restarted = READ_ONCE(h264_ctx->restart_stream);
++	if (restarted) {
+ 		WRITE_ONCE(h264_ctx->restart_stream, false);
+ 		cedrus_enc_h264_reset_stream(cedrus_ctx);
+ 	}
+@@ -909,14 +1089,12 @@ static int cedrus_enc_h264_job_prepare(struct cedrus_ctx *cedrus_ctx)
+ 
+ 	/* QP */
+ 
+-	switch (job->frame_type) {
+-	case CEDRUS_ENC_H264_FRAME_TYPE_IDR:
+-	case CEDRUS_ENC_H264_FRAME_TYPE_I:
+-		job->qp = h264_ctx->qp_i;
+-		break;
+-	case CEDRUS_ENC_H264_FRAME_TYPE_P:
+-		job->qp = h264_ctx->qp_p;
+-		break;
++	if (h264_ctx->rc_enable) {
++		job->qp = cedrus_enc_h264_rc_qp(cedrus_ctx, job->frame_type,
++						 restarted);
++	} else {
++		WRITE_ONCE(h264_ctx->rc_active, false);
++		job->qp = cedrus_enc_h264_fixed_qp(h264_ctx, job->frame_type);
+ 	}
+ 
+ 	if (job->qp > h264_ctx->qp_max)
+@@ -924,6 +1102,10 @@ static int cedrus_enc_h264_job_prepare(struct cedrus_ctx *cedrus_ctx)
+ 	else if (job->qp < h264_ctx->qp_min)
+ 		job->qp = h264_ctx->qp_min;
+ 
++	/* The controller learns from the QP the frame is encoded with. */
++	if (h264_ctx->rc_active)
++		h264_ctx->rc_last_qp = job->qp;
++
+ 	/* Set initial QP to current QP with each new PPS. */
+ 	if (state->step < CEDRUS_ENC_H264_STEP_SLICE)
+ 		state->qp_init = job->qp;
+@@ -1522,6 +1704,11 @@ static void cedrus_enc_h264_job_trigger(struct cedrus_ctx *ctx)
+ {
+ 	struct cedrus_dev *dev = ctx->dev;
+ 
++	/* Rate control: the bits the driver wrote (SPS, PPS, slice header). */
++	if (READ_ONCE(ctx->enc->h264.rc_active))
++		ctx->enc->h264.rc_slice_bits =
++			cedrus_read(dev, VE_ENC_AVC_STM_BIT_LEN_REG);
++
+ 	/* The A20 blob clears pending status bits right before starting. */
+ 	if (dev->enc_a20)
+ 		cedrus_write(dev, VE_ENC_AVC_STATUS_REG,
+@@ -1605,6 +1792,8 @@ static int cedrus_enc_h264_job_finish(struct cedrus_ctx *ctx, int state)
+ 
+ 	length = cedrus_read(dev, VE_ENC_AVC_STM_BIT_LEN_REG);
+ 
++	if (READ_ONCE(ctx->enc->h264.rc_active))
++		cedrus_enc_h264_rc_latch(ctx, length);
+ 
+ 	WARN_ON(length % 8);
+ 	length /= 8;
+@@ -1859,6 +2048,30 @@ static const struct v4l2_ctrl_config cedrus_enc_h264_ctrl_configs[] = {
+ 	},
+ };
+ 
++/* A10/A20: frame-level rate control (cedrus_enc_rc.c). */
++static const struct v4l2_ctrl_config cedrus_enc_h264_rc_ctrl_configs[] = {
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE,
++		.min		= 0,
++		.max		= 1,
++		.step		= 1,
++		.def		= 0,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_BITRATE,
++		.min		= 16000,
++		.max		= 40000000,
++		.step		= 1,
++		.def		= 2000000,
++	},
++	{
++		.id		= V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
++		.min		= V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
++		.max		= V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
++		.def		= V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
++	},
++};
++
+ /*
+  * A10/A20 only. No ops: the driver sets MB_INFO itself, and the codec
+  * validate/prepare must not see these controls.
+@@ -2619,7 +2832,11 @@ static int cedrus_enc_s_parm(struct file *file, void *priv,
+ 			tpf->denominator = 1;
+ 		}
+ 
++		/* job_prepare reads both under the control lock. */
++		mutex_lock(ctx->hdl.lock);
+ 		ctx->enc->timeperframe = *tpf;
++		ctx->enc->h264.rc_dirty = true;
++		mutex_unlock(ctx->hdl.lock);
+ 	}
+ 
+ 	return 0;
+@@ -3134,6 +3351,8 @@ static const struct cedrus_enc_codec cedrus_enc_h264_codec = {
+ 	.ctrl_configs		= cedrus_enc_h264_ctrl_configs,
+ 	.ctrl_count		= ARRAY_SIZE(cedrus_enc_h264_ctrl_configs),
+ 	.ctrl_config_adjust	= cedrus_enc_h264_ctrl_config_a20,
++	.a20_ctrl_configs	= cedrus_enc_h264_rc_ctrl_configs,
++	.a20_ctrl_count		= ARRAY_SIZE(cedrus_enc_h264_rc_ctrl_configs),
+ 	.ctrl_validate		= cedrus_enc_h264_ctrl_validate,
+ 	.ctrl_prepare		= cedrus_enc_h264_ctrl_prepare,
+ 	.setup			= cedrus_enc_h264_setup,
+@@ -3157,6 +3376,9 @@ static int cedrus_enc_init_ctrls(struct cedrus_ctx *ctx)
+ 	unsigned int i;
+ 	int ret;
+ 
++	unsigned int a20_count = ctx->dev->enc_a20 ? codec->a20_ctrl_count : 0;
++
++	count += a20_count;
+ 	if (codec->mb_info && ctx->dev->enc_a20)
+ 		count += ARRAY_SIZE(cedrus_enc_mb_info_ctrl_configs);
+ 
+@@ -3180,8 +3402,12 @@ static int cedrus_enc_init_ctrls(struct cedrus_ctx *ctx)
+ 			cfg.ops = &cedrus_enc_ctrl_ops;
+ 			if (codec->ctrl_config_adjust)
+ 				codec->ctrl_config_adjust(ctx->dev, &cfg);
++		} else if (i < codec_count + a20_count) {
++			cfg = codec->a20_ctrl_configs[i - codec_count];
++			cfg.ops = &cedrus_enc_ctrl_ops;
+ 		} else {
+-			cfg = cedrus_enc_mb_info_ctrl_configs[i - codec_count];
++			cfg = cedrus_enc_mb_info_ctrl_configs[i - codec_count -
++							      a20_count];
+ 		}
+ 
+ 		ctx->enc->ctrls[i] = v4l2_ctrl_new_custom(hdl, &cfg, ctx);
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.c b/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.c
+new file mode 100644
+index 111111111111..222222222222
+--- /dev/null
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.c
+@@ -0,0 +1,728 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Cedrus VPU driver - frame-layer rate control for the H.264 encoder
++ *
++ * This is the frame-layer rate control of JVT-G012 ("Adaptive basic unit
++ * layer rate control for JVT", Z. G. Li et al.) and JVT-H014 (the version
++ * adopted into the JM reference software), following the H.264 reference
++ * encoder JM 19.1 as shipped (lencod/src/rc_quadratic.c, RCUpdateMode = 2,
++ * BasicUnit = one frame, no B frames, progressive). Each function names the
++ * JM function it corresponds to. JM's double arithmetic is done with the
++ * integer pseudo-float of cedrus_enc_rc_num.h. On replayed encoder statistics
++ * this code picks the same QP as JM 19.1 on every frame of closed GOPs, apart
++ * from exact ties of floor() that double and pseudo-float round differently.
++ *
++ * The rules taken from JM 19.1 RC mode 2:
++ *  - a budget per GOP, a target buffer level falling linearly to zero over
++ *    the P frames of the GOP, and a frame target mixing the two
++ *    (gamma = beta = 0.5), clipped to bounds from the HRD buffer (upper
++ *    bound: Omega = 0.9 times the remaining budget plus 2.048 s of bits);
++ *  - the quadratic R-D model on texture bits (JVT-H014 eq. (8)), fitted over
++ *    a sliding window of up to 20 P frames with one outlier rejection pass;
++ *  - a linear prediction of the frame MAD from the previous P frame;
++ *  - the header bits of the last P frame are subtracted from the target, and
++ *    the texture target is at least R / (4 f);
++ *  - the P-frame QP moves by at most RCMaxQPChange = 2 per frame;
++ *  - the first frame takes JM's initial QP from a bits-per-pixel table;
++ *  - every GOP starts at the previous GOP's mean P QP minus GOPDquant, minus
++ *    1 more (see rc_init_gop()), within +-2 of the previous GOP's start QP,
++ *    and the first P frame of a GOP takes the GOP's start QP;
++ *  - non-IDR I frames take the last P QP.
++ *
++ * Our additions for streaming (not in JM; each one measured by replaying
++ * statistics recorded on the encoder):
++ *  1. The budget is planned per real intra period (intra_period frames), not
++ *     per IDR period of a sequence of known length.
++ *  2. Without an intra period (intra_period 0, or longer than
++ *     RC_LONG_PERIOD frames, e.g. 65535 for "first frame only"), the budget
++ *     is planned in windows of RC_WINDOW frames; an intra frame starts a new
++ *     window, and a set_config() change applies at a window start. A window
++ *     that starts with a P frame continues the P-frame QP
++ *     chain. Periods up to RC_LONG_PERIOD are planned as one period: that
++ *     was more accurate than windows for periods of 24 to 150 frames, where
++ *     the I frames do not fit an 8-frame budget.
++ *  3. An intra frame right after an intra frame (no P frame in between, e.g.
++ *     the restart after a failed job) keeps the last start QP.
++ *  4. After a failed job, the returned QP is raised by 4 per failure (at most
++ *     24), and the raise falls by 1 every 16 frames coded after that.
++ *  5. All intra (intra_period 1), which JM's mode 2 does not handle: the QP
++ *     follows the ratio of the last frame's bits to a buffer-corrected
++ *     target, in the log domain (6 QP steps per factor 2 in bits).
++ */
++
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/limits.h>
++#include <linux/minmax.h>
++#include <linux/string.h>
++#include <linux/types.h>
++
++#include "cedrus_enc_rc.h"
++
++#define RC_MAX_QP_CHANGE	2	/* JM RCMaxQPChange (encoder.cfg default) */
++#define RC_MINVALUE		4	/* JM MINVALUE: texture target >= R / (4 f) */
++#define RC_WINDOW		8	/* addition 2: window length in frames */
++#define RC_LONG_PERIOD		250	/* addition 2: longer periods use windows */
++#define RC_FAIL_RAISE_STEP	4	/* addition 4 */
++#define RC_FAIL_RAISE_MAX	24
++#define RC_FAIL_DECAY_FRAMES	16
++#define RC_QP_SUM_FRAMES	(1 << 20)	/* mean P QP over at most 2^20 frames */
++
++static struct rcn rc_half(void)
++{
++	return rcn_ldexp(rcn_int(1), -1);
++}
++
++/* JM OMEGA = 0.9F, as the exact value of the float constant. */
++static struct rcn rc_omega(void)
++{
++	return rcn_ldexp(rcn_int(15099494), -24);
++}
++
++/* C floor() */
++static s64 rc_floor(struct rcn a)
++{
++	s64 t = rcn_trunc(a);
++
++	if (rcn_is_neg(a) && rcn_cmp(rcn_int(t), a))
++		t--;
++	return t;
++}
++
++/* JM iClip3(): the upper bound wins if the bounds cross. */
++static int rc_clip3(int lo, int hi, int x)
++{
++	return min(max(x, lo), hi);
++}
++
++/* JM QP2Qstep(): 0.625 * 2^(qp / 6) in 1/16 steps. */
++static struct rcn rc_qp2qstep(int qp)
++{
++	static const int qstep16[6] = { 10, 11, 13, 14, 16, 18 };
++
++	return rcn_ldexp(rcn_int(qstep16[qp % 6]), qp / 6 - 4);
++}
++
++/* JM Qstep2QP() */
++static int rc_qstep2qp(struct rcn q)
++{
++	static const int thr32[5] = { 21, 24, 27, 30, 34 };
++	int per = 0, rem;
++
++	if (rcn_cmp(rc_qp2qstep(0), q) > 0)
++		return 0;
++	if (rcn_cmp(rc_qp2qstep(51), q) < 0)
++		return 51;
++	while (rcn_cmp(rc_qp2qstep(5), q) < 0) {
++		q = rcn_ldexp(q, -1);
++		per++;
++	}
++	for (rem = 0; rem < 5; rem++)
++		if (rcn_cmp(q, rcn_ldexp(rcn_int(thr32[rem]), -5)) <= 0)
++			break;
++	return rem + per * 6;
++}
++
++static struct rcn rc_eps(void)
++{
++	return rcn_div(rcn_int(1), rcn_int(1000000));
++}
++
++static bool rc_is_tiny(struct rcn v)
++{
++	return rcn_cmp(v, rc_eps()) <= 0 && rcn_cmp(v, rcn_neg(rc_eps())) >= 0;
++}
++
++/* JM RCModelEstimator(): fit R / MAD = X1 / Qstep + X2 / Qstep^2. */
++static void rc_model_estimator(struct cedrus_enc_rc *rc, int n, const bool *rej)
++{
++	struct rcn one_q = rcn_int(0), a00, a01, a11, b0, b1, det;
++	int nreal = n, i;
++	bool est_x2 = false;
++
++	rc->x1 = rcn_int(0);
++	rc->x2 = rcn_int(0);
++	for (i = 0; i < n; i++)
++		if (rej[i])
++			nreal--;
++	for (i = 0; i < n; i++)
++		if (!rej[i])
++			one_q = rc_qp2qstep(rc->rg_qp[i]);
++	for (i = 0; i < n; i++) {
++		struct rcn q = rc_qp2qstep(rc->rg_qp[i]);
++
++		if (rej[i])
++			continue;
++		if (rcn_cmp(q, one_q))
++			est_x2 = true;
++		rc->x1 = rcn_add(rc->x1, rcn_div(rcn_mul(q, rc->rg_rp[i]), rcn_int(nreal)));
++	}
++	if (nreal < 1 || !est_x2)
++		return;
++
++	a00 = rcn_int(0);
++	a01 = rcn_int(0);
++	a11 = rcn_int(0);
++	b0 = rcn_int(0);
++	b1 = rcn_int(0);
++	for (i = 0; i < n; i++) {
++		struct rcn q = rc_qp2qstep(rc->rg_qp[i]);
++
++		if (rej[i])
++			continue;
++		a00 = rcn_add(a00, rcn_int(1));
++		a01 = rcn_add(a01, rcn_div(rcn_int(1), q));
++		a11 = rcn_add(a11, rcn_div(rcn_int(1), rcn_mul(q, q)));
++		b0 = rcn_add(b0, rcn_mul(q, rc->rg_rp[i]));
++		b1 = rcn_add(b1, rc->rg_rp[i]);
++	}
++	det = rcn_sub(rcn_mul(a11, a00), rcn_mul(a01, a01));
++	if (!rc_is_tiny(det)) {
++		rc->x1 = rcn_div(rcn_sub(rcn_mul(b0, a11), rcn_mul(b1, a01)), det);
++		rc->x2 = rcn_div(rcn_sub(rcn_mul(b1, a00), rcn_mul(b0, a01)), det);
++	} else {
++		rc->x1 = rcn_div(b0, a00);
++	}
++}
++
++/* JM MADModelEstimator(): fit MAD = C1 * MAD(previous P frame) + C2. */
++static void rc_mad_model_estimator(struct cedrus_enc_rc *rc, int n, const bool *rej)
++{
++	struct rcn one_m = rcn_int(0), a00, a01, a11, b0, b1, det;
++	int nreal = n, i;
++	bool est_c2 = false;
++
++	rc->mad_c1 = rcn_int(0);
++	rc->mad_c2 = rcn_int(0);
++	for (i = 0; i < n; i++)
++		if (rej[i])
++			nreal--;
++	for (i = 0; i < n; i++)
++		if (!rej[i])
++			one_m = rc->picture_mad[i];
++	for (i = 0; i < n; i++) {
++		if (rej[i])
++			continue;
++		if (rcn_cmp(rc->picture_mad[i], one_m))
++			est_c2 = true;
++		rc->mad_c1 = rcn_add(rc->mad_c1,
++				     rcn_div(rc->picture_mad[i],
++					     rcn_mul(rcn_int(nreal), rc->reference_mad[i])));
++	}
++	if (nreal < 1 || !est_c2)
++		return;
++
++	a00 = rcn_int(0);
++	a01 = rcn_int(0);
++	a11 = rcn_int(0);
++	b0 = rcn_int(0);
++	b1 = rcn_int(0);
++	for (i = 0; i < n; i++) {
++		struct rcn r = rc->reference_mad[i], m = rc->picture_mad[i];
++
++		if (rej[i])
++			continue;
++		a00 = rcn_add(a00, rcn_int(1));
++		a01 = rcn_add(a01, r);
++		a11 = rcn_add(a11, rcn_mul(r, r));
++		b0 = rcn_add(b0, m);
++		b1 = rcn_add(b1, rcn_mul(r, m));
++	}
++	det = rcn_sub(rcn_mul(a11, a00), rcn_mul(a01, a01));
++	if (!rc_is_tiny(det)) {
++		rc->mad_c2 = rcn_div(rcn_sub(rcn_mul(b0, a11), rcn_mul(b1, a01)), det);
++		rc->mad_c1 = rcn_div(rcn_sub(rcn_mul(b1, a00), rcn_mul(b0, a01)), det);
++	} else {
++		rc->mad_c1 = rcn_div(b0, a01);
++	}
++}
++
++/*
++ * Outlier rejection of updateRCModel() / updateMADModel(): reject the points
++ * with |err| > sqrt(sum(err^2) / n), written as err^2 > sum(err^2) / n. JM
++ * uses a threshold of 0 for a window of 2. The newest point is always kept.
++ */
++static void rc_reject_outliers(int n, const struct rcn *err, bool *rej)
++{
++	struct rcn sum = rcn_int(0), thr;
++	int i;
++
++	for (i = 0; i < n; i++)
++		sum = rcn_add(sum, rcn_mul(err[i], err[i]));
++	thr = n == 2 ? rcn_int(0) : rcn_div(sum, rcn_int(n));
++	for (i = 0; i < n; i++)
++		rej[i] = rcn_cmp(thr, rcn_mul(err[i], err[i])) < 0;
++	rej[0] = false;
++}
++
++/* JM updateMADModel() */
++static void rc_update_mad_model(struct cedrus_enc_rc *rc)
++{
++	struct rcn err[CEDRUS_ENC_RC_HISTORY], ratio;
++	bool rej[CEDRUS_ENC_RC_HISTORY] = { false };
++	struct rcn cur = rc->current_frame_mad, prev = rc->previous_frame_mad;
++	int i, n;
++
++	for (i = CEDRUS_ENC_RC_HISTORY - 1; i > 0; i--) {
++		rc->picture_mad[i] = rc->picture_mad[i - 1];
++		rc->reference_mad[i] = rc->reference_mad[i - 1];
++	}
++	rc->picture_mad[0] = cur;
++	rc->reference_mad[0] = rc->picture_mad[1];
++
++	/* (int)((float)20 * smaller / larger) */
++	if (rcn_cmp(cur, prev) > 0)
++		ratio = rcn_div(rcn_mul(prev, rcn_int(20)), cur);
++	else
++		ratio = rcn_div(rcn_mul(cur, rcn_int(20)), prev);
++	n = rc_clip3(1, rc->coded_p_frames - 1, (int)rcn_trunc(ratio));
++	n = min(n, min(CEDRUS_ENC_RC_HISTORY, rc->mad_window_size + 1));
++	rc->mad_window_size = n;
++	rc->previous_frame_mad = cur;
++
++	rc_mad_model_estimator(rc, n, rej);
++	for (i = 0; i < n; i++)
++		err[i] = rcn_sub(rcn_add(rcn_mul(rc->mad_c1, rc->reference_mad[i]), rc->mad_c2),
++				 rc->picture_mad[i]);
++	rc_reject_outliers(n, err, rej);
++	rc_mad_model_estimator(rc, n, rej);
++}
++
++/* JM updateRCModel(), after a P frame coded at @qp. */
++static void rc_update_rc_model(struct cedrus_enc_rc *rc, int qp, u32 header_bits,
++			       u32 texture_bits)
++{
++	struct rcn err[CEDRUS_ENC_RC_HISTORY], ratio;
++	bool rej[CEDRUS_ENC_RC_HISTORY] = { false };
++	struct rcn cur = rc->current_frame_mad, prev = rc->previous_frame_mad;
++	int i, n;
++
++	rc->p_pre_header = header_bits;
++	for (i = CEDRUS_ENC_RC_HISTORY - 1; i > 0; i--) {
++		rc->rg_qp[i] = rc->rg_qp[i - 1];
++		rc->rg_rp[i] = rc->rg_rp[i - 1];
++	}
++	rc->rg_qp[0] = qp;
++	rc->rg_rp[0] = rcn_div(rcn_int(texture_bits), cur);
++
++	/* (int)(smaller / larger * 20) */
++	if (rcn_cmp(cur, prev) > 0)
++		ratio = rcn_mul(rcn_div(prev, cur), rcn_int(20));
++	else
++		ratio = rcn_mul(rcn_div(cur, prev), rcn_int(20));
++	n = rc_clip3(1, rc->coded_p_frames, (int)rcn_trunc(ratio));
++	n = min(n, rc->window_size + 1);
++	n = min(n, CEDRUS_ENC_RC_HISTORY);
++	rc->window_size = n;
++
++	rc_model_estimator(rc, n, rej);
++	for (i = 0; i < n; i++) {
++		struct rcn q = rc_qp2qstep(rc->rg_qp[i]);
++
++		err[i] = rcn_sub(rcn_add(rcn_div(rc->x1, q), rcn_div(rc->x2, rcn_mul(q, q))),
++				 rc->rg_rp[i]);
++	}
++	rc_reject_outliers(n, err, rej);
++	rc_model_estimator(rc, n, rej);
++
++	if (rc->coded_p_frames > 1)
++		rc_update_mad_model(rc);
++	else
++		rc->picture_mad[0] = cur;
++}
++
++/* JM updateModelQPFrame(): solve the quadratic model for the texture target. */
++static int rc_update_model_qp_frame(struct cedrus_enc_rc *rc, s64 bits)
++{
++	struct rcn mad = rc->current_frame_mad, x1 = rc->x1, x2 = rc->x2;
++	struct rcn madx1 = rcn_mul(mad, x1), b = rcn_int(bits), d, s;
++
++	if (!rcn_is_zero(x2)) {
++		d = rcn_add(rcn_mul(x1, rcn_mul(mad, madx1)),
++			    rcn_mul(rcn_mul(rcn_mul(x2, rcn_int(4)), mad), b));
++		if (!rcn_is_neg(d)) {
++			s = rcn_sqrt(d);
++			if (rcn_cmp(s, madx1) > 0)
++				return rc_qstep2qp(rcn_div(rcn_mul(mad, rcn_add(x2, x2)),
++							   rcn_sub(s, madx1)));
++		}
++	}
++	return rc_qstep2qp(rcn_div(madx1, b));
++}
++
++/* floor(frames * R / f + 0.5), JM's AllocatedBits */
++static s64 rc_frames_bits(const struct cedrus_enc_rc *rc, int frames)
++{
++	return rc_floor(rcn_add(rcn_div(rcn_mul(rcn_int(frames), rc->bit_rate), rc->frame_rate),
++				rc_half()));
++}
++
++static bool rc_windowed(const struct cedrus_enc_rc *rc)
++{
++	return !rc->cfg.intra_period || rc->cfg.intra_period > RC_LONG_PERIOD;
++}
++
++/*
++ * JM rc_init_GOP(), budget part: plan a period of @frames frames, @np of
++ * them P frames (addition 1: one period per intra period; addition 2: one
++ * per window).
++ */
++static void rc_init_period(struct cedrus_enc_rc *rc, int frames, int np)
++{
++	rc->lower_bound = rcn_trunc(rcn_add(rcn_int(rc->remaining_bits),
++					    rcn_div(rc->bit_rate, rc->frame_rate)));
++	rc->upper_bound1 = rcn_trunc(rcn_add(rcn_int(rc->remaining_bits),
++					     rcn_mul(rc->bit_rate,
++						     rcn_div(rcn_int(2048), rcn_int(1000)))));
++	rc->bit_rate = rcn_int(rc->cfg.bitrate);
++	rc->frame_rate = rcn_div(rcn_int(rc->cfg.fps_num), rcn_int(rc->cfg.fps_den));
++	rc->remaining_bits += rc_frames_bits(rc, frames);
++	rc->np = np;
++	rc->total_p_frames = np;
++	rc->p_pictures = 0;
++	rc->window_intra = np < frames;
++}
++
++/*
++ * Addition 5, all intra: dq = round(6 * log2(last_bits / t)), within
++ * +-RCMaxQPChange, where t = R/f - fullness/8, at least R/(4f). Written as
++ * comparisons of last_bits / t against 2^((2k - 1) / 12), the bounds at which
++ * the rounded value reaches +-k.
++ */
++static int rc_intra_only_qp(struct cedrus_enc_rc *rc)
++{
++	static const u64 thr_q61[RC_MAX_QP_CHANGE] = {
++		0x21e71f25b2f2c600ULL,	/* 2^(1/12) * 2^61 */
++		0x260dfc14636e2a00ULL,	/* 2^(3/12) * 2^61 */
++	};
++	s64 rf = max_t(s64, 1, rcn_trunc(rcn_div(rc->bit_rate, rc->frame_rate)));
++	s64 t8 = max_t(s64, 8 * rf - rc->buffer_fullness, 2 * rf);	/* 8 * t */
++	struct rcn x;
++	int dq = 0, k;
++
++	if (!rc->last_bits)
++		return rc->curr_last_qp;
++
++	x = rcn_div(rcn_int(8 * (s64)rc->last_bits), rcn_int(t8));
++	for (k = 0; k < RC_MAX_QP_CHANGE; k++) {
++		struct rcn thr = rcn_make(thr_q61[k], -61);
++
++		if (rcn_cmp(x, thr) >= 0)
++			dq = k + 1;
++		else if (rcn_cmp(rcn_mul(x, thr), rcn_int(1)) <= 0)
++			dq = -(k + 1);
++	}
++	return rc->curr_last_qp + dq;
++}
++
++/*
++ * JM rc_init_GOP(), QP part: the start QP of a GOP that follows P frames.
++ * PAverageQp = round(mean P QP) - GOPDquant, where GOPDquant =
++ * min(2, round(N / 15)) over the N frames of the new GOP.
++ *
++ * JM then decrements PAverageQp if PAverageQp > QPLastPFrame - 2. In
++ * progressive frame-layer mode JM 19.1 never assigns QPLastPFrame (only the
++ * interlaced and basic-unit paths do), so it stays 0 and the test is always
++ * true: every GOP starts 1 QP lower still. This is JM's shipped behaviour,
++ * reproduced as is.
++ *
++ * Last, JM keeps the start QP within +-2 of the previous GOP's start QP.
++ */
++static int rc_gop_start_qp(struct cedrus_enc_rc *rc)
++{
++	int q = DIV_ROUND_CLOSEST(rc->gop_p_qp_sum, rc->gop_p_count);
++	int gop_dquant = min((2 * (rc->total_p_frames + 1) + 15) / 30, 2);
++
++	q -= gop_dquant;
++	q--;		/* QPLastPFrame == 0, see above */
++	return rc_clip3(rc->qp_last_gop - 2, rc->qp_last_gop + 2, q);
++}
++
++/* QP of an intra frame (JM updateQPRC2() I-slice branch, plus 3 and 5). */
++static int rc_intra_qp(struct cedrus_enc_rc *rc, enum cedrus_enc_rc_type type)
++{
++	if (rc->cfg.intra_period == 1)
++		return rc_intra_only_qp(rc);
++	if (!rc->gop_p_count)
++		return rc->qp_last_gop;		/* addition 3 */
++	if (type == CEDRUS_ENC_RC_IDR)
++		return rc_gop_start_qp(rc);
++	return rc->curr_last_qp;		/* JM: non-IDR I takes CurrLastQP */
++}
++
++/* JM rc_init_pict(): target buffer level and frame target of a P frame. */
++static void rc_init_pict(struct cedrus_enc_rc *rc)
++{
++	struct rcn brfr = rcn_div(rc->bit_rate, rc->frame_rate), t;
++	s64 target, tmp;
++
++	if (rc->p_pictures == 1) {
++		rc->delta_p = rc->total_p_frames > 1 ?
++			rcn_div(rcn_int(rc->buffer_fullness), rcn_int(rc->total_p_frames - 1)) :
++			rcn_int(0);
++		rc->target_buffer_level = rcn_sub(rcn_int(rc->buffer_fullness), rc->delta_p);
++	} else {
++		rc->target_buffer_level = rcn_sub(rc->target_buffer_level, rc->delta_p);
++	}
++
++	target = rc_floor(rcn_add(rcn_div(rcn_mul(rcn_int(rc->remaining_bits), rc->wp),
++					  rcn_mul(rcn_int(max(rc->np, 1)), rc->wp)),
++				  rc_half()));
++	t = rcn_sub(rcn_int(rc->buffer_fullness), rc->target_buffer_level);
++	t = rcn_add(rcn_sub(brfr, rcn_mul(t, rc_half())), rc_half());	/* GAMMAP */
++	tmp = max_t(s64, 0, rc_floor(t));
++	target = rc_floor(rcn_add(rcn_add(rcn_int(tmp),
++					  rcn_mul(rcn_int(target - tmp), rc_half())),	/* BETAP */
++				  rc_half()));
++	rc->target = clamp_t(s64, target, rc->lower_bound, rc->upper_bound2);
++}
++
++/* JM updateQPRC2(), frame layer, P frames. */
++static int rc_p_qp(struct cedrus_enc_rc *rc)
++{
++	int qmin = rc->cfg.qp_min, qmax = rc->cfg.qp_max, mqp = rc->pm_qp, q;
++	s64 bits, min_bits;
++
++	if (!rc->p_pictures)	/* first P of the period, or addition 2 */
++		return rc->window_intra ? rc->my_initial_qp : rc->curr_last_qp;
++
++	rc_init_pict(rc);
++	rc->current_frame_mad = rcn_add(rcn_mul(rc->mad_c1, rc->picture_mad[0]), rc->mad_c2);
++	if (rc->target < 0)
++		return rc_clip3(qmin, qmax, mqp + RC_MAX_QP_CHANGE);
++
++	bits = rc->target - rc->p_pre_header;
++	/* At least 1 bit: JM's double division by 0 gives the largest step. */
++	min_bits = max_t(s64, 1, rcn_trunc(rcn_div(rc->bit_rate,
++						   rcn_mul(rc->frame_rate,
++							   rcn_int(RC_MINVALUE)))));
++	q = rc_update_model_qp_frame(rc, max(bits, min_bits));
++	q = rc_clip3(qmin, qmax, q);
++	return rc_clip3(mqp - RC_MAX_QP_CHANGE, mqp + RC_MAX_QP_CHANGE, q);
++}
++
++int cedrus_enc_rc_frame_qp(struct cedrus_enc_rc *rc, enum cedrus_enc_rc_type type)
++{
++	bool intra = type != CEDRUS_ENC_RC_P;
++	int q;
++
++	/* Asked again before the frame was reported: same answer. */
++	if (rc->frame_pending)
++		return rc->qp_decision + rc->qp_raise_applied;
++
++	if (rc->next_cfg_pending && (intra || (rc_windowed(rc) && rc->np <= 0))) {
++		rc->cfg = rc->next_cfg;
++		rc->next_cfg_pending = false;
++	}
++
++	/*
++	 * Ours: an intra frame before the end of the period (forced key
++	 * frame, restart after a failed job, intra frame inside a window)
++	 * drops the budget of the P frames that will not be coded. JM never
++	 * sees an unscheduled intra frame.
++	 */
++	if (intra && rc->np > 0)
++		rc->remaining_bits -= rc_frames_bits(rc, rc->np);
++
++	if (rc_windowed(rc)) {
++		if (intra)
++			rc_init_period(rc, RC_WINDOW, RC_WINDOW - 1);
++		else if (rc->np <= 0)
++			rc_init_period(rc, RC_WINDOW, RC_WINDOW);
++	} else if (intra) {
++		rc_init_period(rc, rc->cfg.intra_period, rc->cfg.intra_period - 1);
++	}
++
++	if (rc->first_frame)
++		q = rc->my_initial_qp;
++	else if (intra)
++		q = rc_intra_qp(rc, type);
++	else
++		q = rc_p_qp(rc);
++	q = rc_clip3(rc->cfg.qp_min, rc->cfg.qp_max, q);
++
++	rc->frame_pending = true;
++	rc->qp_decision = q;
++	rc->qp_raise_applied = min(rc->cfg.qp_max, q + rc->fail_raise) - q;
++	return q + rc->qp_raise_applied;
++}
++
++/*
++ * Book the QP of the frame just coded (or lost) as JM does at the end of
++ * updateQPRC2() and in rc_init_GOP(). The failure raise is not part of the
++ * QP chain.
++ */
++static void rc_commit_qp(struct cedrus_enc_rc *rc, bool intra, int qp)
++{
++	int q = qp - rc->qp_raise_applied;
++
++	rc->frame_pending = false;
++	if (rc->first_frame) {
++		/* JM rc_init_GOP(), first GOP */
++		rc->first_frame = false;
++		rc->my_initial_qp = q;
++		rc->qp_last_gop = q;
++		/* All-intra: the rule continues from the first QP itself. */
++		rc->curr_last_qp = rc->cfg.intra_period == 1 ? q : q - 1;
++		rc->pm_qp = q;
++	} else if (intra) {
++		/*
++		 * JM rc_init_GOP() also sets CurrLastQP = start QP - 1 and
++		 * Pm_Qp. Neither is read before the next P frame sets it: the
++		 * first P frame takes the start QP, and the all-intra rule
++		 * keeps its own CurrLastQP.
++		 */
++		rc->my_initial_qp = q;
++		rc->qp_last_gop = q;
++		if (rc->cfg.intra_period == 1)
++			rc->curr_last_qp = q;
++		rc->gop_p_qp_sum = 0;
++		rc->gop_p_count = 0;
++	} else {
++		/* JM updateQPNonPicAFF() */
++		rc->curr_last_qp = q;
++		rc->pm_qp = q;
++		rc->gop_p_qp_sum += q;
++		rc->gop_p_count++;
++		/* Without intra frames the sum grows forever: keep the mean. */
++		if (rc->gop_p_count >= RC_QP_SUM_FRAMES) {
++			rc->gop_p_qp_sum /= 2;
++			rc->gop_p_count /= 2;
++		}
++	}
++}
++
++/* JM rc_update_pict(): buffer and budget after a frame of @bits bits. */
++static void rc_update_pict(struct cedrus_enc_rc *rc, u32 bits)
++{
++	s64 delta = (s64)bits - rc_floor(rcn_add(rcn_div(rc->bit_rate, rc->frame_rate),
++						 rc_half()));
++
++	rc->remaining_bits -= bits;
++	rc->buffer_fullness += delta;
++	rc->lower_bound -= delta;
++	rc->upper_bound1 -= delta;
++	rc->upper_bound2 = rcn_trunc(rcn_mul(rcn_int(rc->upper_bound1), rc_omega()));
++}
++
++void cedrus_enc_rc_frame_done(struct cedrus_enc_rc *rc, enum cedrus_enc_rc_type type, int qp,
++			      u32 total_bits, u32 header_bits, u32 texture_bits, u32 mad_sum)
++{
++	bool intra = type != CEDRUS_ENC_RC_P;
++
++	if (!rc->frame_pending)
++		return;
++	qp = clamp(qp, 0, 51);
++	rc_commit_qp(rc, intra, qp);
++	if (rc->fail_raise && !(++rc->fail_good % RC_FAIL_DECAY_FRAMES))
++		rc->fail_raise--;
++	rc->last_bits = total_bits;
++
++	if (!intra) {
++		/* JM updateComplexity() / updatePparams(): Wp = bits * QP */
++		rc->wp = rcn_int(rc_floor(rcn_add(rcn_int((s64)qp * total_bits), rc_half())));
++		rc->current_frame_mad = rcn_div(rcn_int(mad_sum),
++						rcn_int((s64)rc->cfg.width * rc->cfg.height));
++		rc->np--;
++		/* the model windows use at most the last HISTORY frames */
++		if (rc->coded_p_frames <= CEDRUS_ENC_RC_HISTORY)
++			rc->coded_p_frames++;
++		rc->p_pictures++;
++	}
++	rc_update_pict(rc, total_bits);
++	if (!intra)
++		rc_update_rc_model(rc, qp, header_bits, texture_bits);
++}
++
++/* Addition 4: the frame slot passed with 0 bits; the next frame is an IDR. */
++void cedrus_enc_rc_frame_failed(struct cedrus_enc_rc *rc, enum cedrus_enc_rc_type type, int qp)
++{
++	if (!rc->frame_pending)
++		return;
++	rc_commit_qp(rc, type != CEDRUS_ENC_RC_P, clamp(qp, 0, 51));
++	if (type == CEDRUS_ENC_RC_P)
++		rc->np--;	/* the slot is used up; its budget carries over */
++	rc_update_pict(rc, 0);
++	rc->fail_raise = min(rc->fail_raise + RC_FAIL_RAISE_STEP, RC_FAIL_RAISE_MAX);
++	rc->fail_good = 0;
++}
++
++static bool rc_config_valid(const struct cedrus_enc_rc_config *cfg)
++{
++	return cfg->bitrate && cfg->fps_num && cfg->fps_den &&
++	       cfg->fps_den <= 1000ULL * cfg->fps_num &&	/* at least 1/1000 fps */
++	       cfg->width && cfg->width <= 16384 && cfg->height && cfg->height <= 16384 &&
++	       cfg->qp_min >= 0 && cfg->qp_min <= cfg->qp_max && cfg->qp_max <= 51;
++}
++
++/*
++ * The QP range applies at once, so that the QP returned is the QP the
++ * frame is encoded with; the rest takes effect at the next intra frame or
++ * window start (JM: per GOP).
++ */
++int cedrus_enc_rc_set_config(struct cedrus_enc_rc *rc, const struct cedrus_enc_rc_config *cfg)
++{
++	if (!rc_config_valid(cfg))
++		return -EINVAL;
++	rc->cfg.qp_min = cfg->qp_min;
++	rc->cfg.qp_max = cfg->qp_max;
++	rc->next_cfg = *cfg;
++	rc->next_cfg_pending = true;
++	return 0;
++}
++
++/*
++ * JM rc_init_seq(): the initial QP from the bits per pixel, with JM's
++ * thresholds (in 1/10 bpp) for QCIF, CIF and larger pictures.
++ */
++static int rc_initial_qp(const struct cedrus_enc_rc *rc)
++{
++	const struct cedrus_enc_rc_config *cfg = &rc->cfg;
++	struct rcn bpp10;
++	int l1, l2, l3;
++
++	bpp10 = rcn_div(rcn_mul(rc->bit_rate, rcn_int(10)),
++			rcn_mul(rcn_mul(rcn_int(cfg->width), rc->frame_rate),
++				rcn_int(cfg->height)));
++	if (cfg->width == 176) {
++		l1 = 1;
++		l2 = 3;
++		l3 = 6;
++	} else if (cfg->width == 352) {
++		l1 = 2;
++		l2 = 6;
++		l3 = 12;
++	} else {
++		l1 = 6;
++		l2 = 14;
++		l3 = 24;
++	}
++	if (rcn_cmp(bpp10, rcn_int(l1)) <= 0)
++		return 35;
++	if (rcn_cmp(bpp10, rcn_int(l2)) <= 0)
++		return 25;
++	if (rcn_cmp(bpp10, rcn_int(l3)) <= 0)
++		return 20;
++	return 10;
++}
++
++/* JM rc_init_seq() */
++int cedrus_enc_rc_init(struct cedrus_enc_rc *rc, const struct cedrus_enc_rc_config *cfg)
++{
++	if (!rc_config_valid(cfg))
++		return -EINVAL;
++
++	memset(rc, 0, sizeof(*rc));
++	rc->cfg = *cfg;
++	rc->first_frame = true;
++	rc->bit_rate = rcn_int(cfg->bitrate);
++	rc->frame_rate = rcn_div(rcn_int(cfg->fps_num), rcn_int(cfg->fps_den));
++	rc->upper_bound1 = INT_MAX;
++	rc->upper_bound2 = INT_MAX;
++	rc->x1 = rc->bit_rate;			/* Pm_X1 */
++	rc->mad_c1 = rcn_int(1);		/* PMADPictureC1 */
++	rc->previous_frame_mad = rcn_int(1);
++	rc->current_frame_mad = rcn_int(1);
++	rc->my_initial_qp = rc_initial_qp(rc);
++	return 0;
++}
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.h b/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.h
+new file mode 100644
+index 111111111111..222222222222
+--- /dev/null
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.h
+@@ -0,0 +1,92 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Cedrus VPU driver - frame-layer rate control for the H.264 encoder
++ *
++ * The algorithm is the frame-layer rate control of JVT-G012 / JVT-H014 as
++ * implemented by the H.264 reference encoder JM 19.1 (lencod, RCUpdateMode 2,
++ * no B frames, progressive), in integer arithmetic, with a few additions for
++ * streaming use (see cedrus_enc_rc.c).
++ *
++ * All functions run in process context; the caller serialises them per
++ * instance. frame_done() or frame_failed() reports the frame whose QP the
++ * last frame_qp() call returned, before the next frame_qp() call; reports
++ * without a pending frame are ignored. The first frame must be intra.
++ * set_config() takes effect at the next intra frame (or window start).
++ */
++
++#ifndef _CEDRUS_ENC_RC_H_
++#define _CEDRUS_ENC_RC_H_
++
++#include <linux/types.h>
++
++#include "cedrus_enc_rc_num.h"
++
++/* Size of the model history (JM RC_MODEL_HISTORY - 1). */
++#define CEDRUS_ENC_RC_HISTORY	20
++
++enum cedrus_enc_rc_type {
++	CEDRUS_ENC_RC_IDR,
++	CEDRUS_ENC_RC_I,
++	CEDRUS_ENC_RC_P,
++};
++
++struct cedrus_enc_rc_config {
++	u32 bitrate;		/* bit/s */
++	u32 fps_num, fps_den;
++	u32 intra_period;	/* frames from one intra frame to the next; 0: only the first */
++	u32 width, height;	/* 16-aligned */
++	int qp_min, qp_max;
++};
++
++struct cedrus_enc_rc {
++	struct cedrus_enc_rc_config cfg;
++	struct cedrus_enc_rc_config next_cfg;
++	bool next_cfg_pending;
++	bool first_frame;
++	bool frame_pending;		/* frame_qp() answered, not yet reported */
++
++	/* Sequence and budget period (JM rc_init_seq, rc_init_GOP) */
++	struct rcn bit_rate, frame_rate;
++	s64 remaining_bits;		/* RemainingBits */
++	s64 buffer_fullness;		/* CurrentBufferFullness */
++	s64 lower_bound, upper_bound1, upper_bound2;
++	int np;				/* Np: P frames left in the period */
++	int total_p_frames;		/* TotalPFrame */
++	int p_pictures;			/* NumberofPPicture */
++	bool window_intra;		/* the period started with an intra frame */
++
++	/* Frame target (JM rc_init_pict) */
++	struct rcn target_buffer_level, delta_p, wp;
++	s64 target;
++
++	/* QP state (JM updateQPRC2, rc_init_GOP) */
++	int my_initial_qp, qp_last_gop, curr_last_qp, pm_qp;
++	int gop_p_qp_sum, gop_p_count;	/* TotalQpforPPicture, NumberofPPicture */
++	int qp_decision;		/* QP returned by the last frame_qp() */
++	int qp_raise_applied;		/* failure raise included in it */
++
++	/* Quadratic R-D model (JM updateRCModel, RCModelEstimator) */
++	int coded_p_frames, window_size, p_pre_header;
++	struct rcn x1, x2;
++	s8 rg_qp[CEDRUS_ENC_RC_HISTORY];
++	struct rcn rg_rp[CEDRUS_ENC_RC_HISTORY];
++
++	/* Linear MAD prediction (JM updateMADModel, MADModelEstimator) */
++	int mad_window_size;
++	struct rcn mad_c1, mad_c2, current_frame_mad, previous_frame_mad;
++	struct rcn picture_mad[CEDRUS_ENC_RC_HISTORY];
++	struct rcn reference_mad[CEDRUS_ENC_RC_HISTORY];
++
++	/* Our additions */
++	u32 last_bits;			/* all-intra rule */
++	int fail_raise, fail_good;	/* QP raise after failed jobs */
++};
++
++int cedrus_enc_rc_init(struct cedrus_enc_rc *rc, const struct cedrus_enc_rc_config *cfg);
++int cedrus_enc_rc_set_config(struct cedrus_enc_rc *rc, const struct cedrus_enc_rc_config *cfg);
++int cedrus_enc_rc_frame_qp(struct cedrus_enc_rc *rc, enum cedrus_enc_rc_type type);
++void cedrus_enc_rc_frame_done(struct cedrus_enc_rc *rc, enum cedrus_enc_rc_type type, int qp,
++			      u32 total_bits, u32 header_bits, u32 texture_bits, u32 mad_sum);
++void cedrus_enc_rc_frame_failed(struct cedrus_enc_rc *rc, enum cedrus_enc_rc_type type, int qp);
++
++#endif /* _CEDRUS_ENC_RC_H_ */
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc_num.h b/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc_num.h
+new file mode 100644
+index 111111111111..222222222222
+--- /dev/null
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc_num.h
+@@ -0,0 +1,231 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Cedrus VPU driver - integer-only floating-point emulation for the H.264
++ * encoder rate control (no FPU use in the kernel).
++ *
++ * A value is m * 2^e with a normalised mantissa 2^61 <= |m| < 2^62 (or
++ * m == 0). That gives 61-62 bits of precision (more than a double) and an
++ * exponent range far beyond what the rate control needs, so the quadratic
++ * model regressions cannot overflow.
++ */
++
++#ifndef _CEDRUS_ENC_RC_NUM_H_
++#define _CEDRUS_ENC_RC_NUM_H_
++
++#include <linux/bitops.h>
++#include <linux/types.h>
++
++struct rcn {
++	s64	m;
++	int	e;
++};
++
++static inline struct rcn rcn_make(s64 m, int e)
++{
++	struct rcn r = { 0, 0 };
++	u64 a;
++	int msb;
++
++	if (!m)
++		return r;
++
++	a = m < 0 ? -(u64)m : (u64)m;
++	msb = fls64(a) - 1;		/* bit index of the leading one */
++	if (msb > 61) {
++		a >>= msb - 61;
++		e += msb - 61;
++	} else if (msb < 61) {
++		a <<= 61 - msb;
++		e -= 61 - msb;
++	}
++
++	r.m = m < 0 ? -(s64)a : (s64)a;
++	r.e = e;
++	return r;
++}
++
++static inline struct rcn rcn_int(s64 v)
++{
++	return rcn_make(v, 0);
++}
++
++/* v * 2^shift (exact for the power-of-two scaled constants we use) */
++static inline struct rcn rcn_ldexp(struct rcn a, int shift)
++{
++	if (a.m)
++		a.e += shift;
++	return a;
++}
++
++static inline struct rcn rcn_neg(struct rcn a)
++{
++	a.m = -a.m;
++	return a;
++}
++
++static inline bool rcn_is_zero(struct rcn a)
++{
++	return !a.m;
++}
++
++static inline bool rcn_is_neg(struct rcn a)
++{
++	return a.m < 0;
++}
++
++static inline struct rcn rcn_add(struct rcn a, struct rcn b)
++{
++	int d;
++
++	if (!a.m)
++		return b;
++	if (!b.m)
++		return a;
++	if (a.e < b.e) {
++		struct rcn t = a;
++
++		a = b;
++		b = t;
++	}
++
++	d = a.e - b.e;
++	if (d > 62)
++		return a;
++
++	/* |a.m|, |b.m| < 2^62, so the sum fits in s64. */
++	return rcn_make(a.m + (b.m >> d), a.e);
++}
++
++static inline struct rcn rcn_sub(struct rcn a, struct rcn b)
++{
++	return rcn_add(a, rcn_neg(b));
++}
++
++/* 64 x 64 -> 128 bit unsigned multiplication. */
++static inline void rcn_umul128(u64 a, u64 b, u64 *hi, u64 *lo)
++{
++	u64 al = (u32)a, ah = a >> 32, bl = (u32)b, bh = b >> 32;
++	u64 ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh;
++	u64 mid = (ll >> 32) + (u32)lh + (u32)hl;
++
++	*lo = (mid << 32) | (u32)ll;
++	*hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32);
++}
++
++static inline struct rcn rcn_mul(struct rcn a, struct rcn b)
++{
++	u64 ua, ub, hi, lo, p;
++	bool neg;
++
++	if (!a.m || !b.m)
++		return rcn_int(0);
++
++	neg = (a.m < 0) != (b.m < 0);
++	ua = a.m < 0 ? -(u64)a.m : (u64)a.m;
++	ub = b.m < 0 ? -(u64)b.m : (u64)b.m;
++
++	/* The product is below 2^124; keep its top bits (>> 62). */
++	rcn_umul128(ua, ub, &hi, &lo);
++	p = (hi << 2) | (lo >> 62);
++
++	return rcn_make(neg ? -(s64)p : (s64)p, a.e + b.e + 62);
++}
++
++/* a / b; division by zero yields 0. */
++static inline struct rcn rcn_div(struct rcn a, struct rcn b)
++{
++	u64 ua, ub, r, q = 0;
++	bool neg;
++	int i;
++
++	if (!a.m || !b.m)
++		return rcn_int(0);
++
++	neg = (a.m < 0) != (b.m < 0);
++	ua = a.m < 0 ? -(u64)a.m : (u64)a.m;
++	ub = b.m < 0 ? -(u64)b.m : (u64)b.m;
++
++	/* Restoring division: q = floor(ua / ub * 2^61), ua / ub in (1/2, 2). */
++	r = ua;
++	for (i = 0; i < 62; i++) {
++		q <<= 1;
++		if (r >= ub) {
++			r -= ub;
++			q |= 1;
++		}
++		r <<= 1;
++	}
++
++	return rcn_make(neg ? -(s64)q : (s64)q, a.e - b.e - 61);
++}
++
++static inline int rcn_cmp(struct rcn a, struct rcn b)
++{
++	struct rcn d = rcn_sub(a, b);
++
++	return d.m < 0 ? -1 : d.m > 0;
++}
++
++/* Conversion towards zero, like a C (int) cast. Saturates at +-2^62. */
++static inline s64 rcn_trunc(struct rcn a)
++{
++	u64 u;
++
++	if (!a.m || a.e <= -63)
++		return 0;
++
++	u = a.m < 0 ? -(u64)a.m : (u64)a.m;
++	if (a.e >= 0)
++		u = a.e > 0 ? ~0ULL >> 2 : u;	/* only values < 2^62 occur */
++	else
++		u >>= -a.e;
++
++	return a.m < 0 ? -(s64)u : (s64)u;
++}
++
++static inline u64 rcn_isqrt64(u64 x)
++{
++	u64 r = 0, bit = 1ULL << 62;
++
++	while (bit > x)
++		bit >>= 2;
++
++	while (bit) {
++		if (x >= r + bit) {
++			x -= r + bit;
++			r = (r >> 1) + bit;
++		} else {
++			r >>= 1;
++		}
++		bit >>= 2;
++	}
++
++	return r;
++}
++
++/* Square root of a non-negative value (negative input yields 0). */
++static inline struct rcn rcn_sqrt(struct rcn a)
++{
++	struct rcn x;
++	u64 u;
++	int e, i;
++
++	if (a.m <= 0)
++		return rcn_int(0);
++
++	u = (u64)a.m;
++	e = a.e;
++	if (e & 1) {
++		u <<= 1;		/* still below 2^63 */
++		e -= 1;
++	}
++
++	/* ~31-bit initial estimate, refined by Newton-Raphson. */
++	x = rcn_make((s64)rcn_isqrt64(u), e / 2);
++	for (i = 0; i < 3; i++)
++		x = rcn_ldexp(rcn_add(x, rcn_div(a, x)), -1);
++
++	return x;
++}
++
++#endif /* _CEDRUS_ENC_RC_NUM_H_ */
+-- 
+Armbian

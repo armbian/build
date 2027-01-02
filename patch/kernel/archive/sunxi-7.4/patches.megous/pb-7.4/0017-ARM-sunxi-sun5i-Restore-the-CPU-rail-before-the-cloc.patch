@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ondrej Jirman <megi@xff.cz>
+Date: Thu, 29 Oct 2026 23:25:25 +0100
+Subject: ARM: sunxi: sun5i: Restore the CPU rail before the clock tree on
+ resume
+
+The bootloader that brings the DRAM back runs at a rate the AXP209's
+power-up DCDC2 voltage supports; the restored PLL1 rate may not. Save
+DCDC2 on suspend and, if the PMIC brought it back at another voltage,
+write it back before the clock tree is restored.
+
+Signed-off-by: Ondrej Jirman <megi@xff.cz>
+---
+ arch/arm/mach-sunxi/pm-sun5i.c | 47 +++++++++-
+ 1 file changed, 43 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm/mach-sunxi/pm-sun5i.c b/arch/arm/mach-sunxi/pm-sun5i.c
+index 111111111111..222222222222 100644
+--- a/arch/arm/mach-sunxi/pm-sun5i.c
++++ b/arch/arm/mach-sunxi/pm-sun5i.c
+@@ -89,6 +89,7 @@
+ 
+ #define AXP209_I2C_ADDR			0x34
+ #define AXP209_POWER_OUT_CTRL		0x12
++#define AXP209_DCDC2_V_OUT		0x23
+ #define AXP209_VOFF_CTRL		0x31
+ #define AXP209_VOFF_SLEEP_ARM		BIT(3)
+ /* rails cut for sleep: EXTEN, DCDC3, LDO4, DCDC2, LDO3 (LDO2/avcc stays) */
+@@ -115,6 +116,7 @@ struct sun5i_pm {
+ 	u32 training_save[SUN5I_TRAINING_WORDS];
+ 
+ 	u32 axp_sleep_val;
++	u8 axp_dcdc2;
+ 	int (*standby)(void __iomem *dramc, void __iomem *twi, u32 axp_val);
+ };
+ 
+@@ -212,11 +214,8 @@ static int sun5i_twi_xfer(u8 reg, u8 *val, bool write)
+ 	return ret;
+ }
+ 
+-static int sun5i_axp_prepare(void)
++static void sun5i_twi_setup(void)
+ {
+-	u8 val;
+-	int ret;
+-
+ 	/* APB1 to OSC24M and TWI0 clocked, to get a known 400kHz setup */
+ 	writel(0, pm.ccu + 0x58);
+ 	writel(readl(pm.ccu + 0x6c) | BIT(0), pm.ccu + 0x6c);
+@@ -226,6 +225,19 @@ static int sun5i_axp_prepare(void)
+ 	writel((5 << 3) | 0, pm.twi + SUN5I_TWI_CCR);
+ 	writel(0, pm.twi + SUN5I_TWI_EFR);
+ 	writel(SUN5I_TWI_CNTR_BUS_EN, pm.twi + SUN5I_TWI_CNTR);
++}
++
++static int sun5i_axp_prepare(void)
++{
++	u8 val;
++	int ret;
++
++	sun5i_twi_setup();
++
++	/* the CPU rail the restored PLL1 rate needs back after wakeup */
++	ret = sun5i_twi_xfer(AXP209_DCDC2_V_OUT, &pm.axp_dcdc2, false);
++	if (ret)
++		return ret;
+ 
+ 	/* arm the PMIC wakeup: outputs come back on the next power event */
+ 	ret = sun5i_twi_xfer(AXP209_VOFF_CTRL, &val, false);
+@@ -244,6 +256,32 @@ static int sun5i_axp_prepare(void)
+ 	return 0;
+ }
+ 
++/*
++ * Whether the AXP209 brings DCDC2 back at its pre-sleep voltage or at
++ * its power-up default is not known; the bootloader runs at a rate the
++ * default supports, the restored PLL1 may not. Put the saved voltage
++ * back before the clock tree is restored.
++ */
++static void sun5i_axp_restore_dcdc2(void)
++{
++	u8 val;
++	int ret;
++
++	sun5i_twi_setup();
++
++	ret = sun5i_twi_xfer(AXP209_DCDC2_V_OUT, &val, false);
++	if (!ret && val != pm.axp_dcdc2) {
++		val = pm.axp_dcdc2;
++		ret = sun5i_twi_xfer(AXP209_DCDC2_V_OUT, &val, true);
++		/* settle time for the rail, generously */
++		udelay(2000);
++		pr_info("sun5i-pm: DCDC2 was reset, restored to 0x%02x\n", val);
++	}
++
++	if (ret)
++		pr_warn("sun5i-pm: DCDC2 not checked (%d)\n", ret);
++}
++
+ static void save_regs(void __iomem *base, u32 *buf, int words)
+ {
+ 	int i;
+@@ -396,6 +434,7 @@ static int sun5i_pm_enter(suspend_state_t state)
+ 		/* stop the rescue watchdog armed by the SPL */
+ 		writel(0, pm.timer + SUN5I_TIMER_WDOG_MODE);
+ 
++		sun5i_axp_restore_dcdc2();
+ 		sun5i_ccu_restore();
+ 		restore_regs(pm.sramc, pm.sramc_save, SUN5I_SRAMC_WORDS);
+ 		restore_regs(pm.intc, pm.intc_save, SUN5I_INTC_WORDS);
+-- 
+Armbian
+

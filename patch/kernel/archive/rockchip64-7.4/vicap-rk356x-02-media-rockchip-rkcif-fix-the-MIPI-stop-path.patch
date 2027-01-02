@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Sat, 12 Dec 2026 16:00:29 +0000
+Subject: media: rockchip: rkcif: fix the MIPI stop path
+
+rkcif_stream_stop_streaming() disables the source stream before it
+waits for the capture to stop. The capture stops at the next frame
+end, which the stopped source no longer sends, so a stop usually runs
+into the one second timeout and completes from process context.
+
+The interrupt handler calls rkcif_mipi_stop_streaming() at the frame
+end that completes a stop, and that function takes the subdev state
+mutex, which sleeps in hard interrupt context when it is contended.
+The state is not read on either path; the mutex serialises the
+read-modify-write of the interrupt enable and status registers, which
+the streams of a MIPI block share.
+
+Disable the source stream after the capture has stopped, and guard the
+interrupt registers with a spinlock per interface, taken with
+interrupts disabled, so that the handler and the process context paths
+exclude each other.
+
+Fixes: 501802e2ad51 ("media: rockchip: rkcif: add abstraction for dma blocks")
+Fixes: 1f2353f5a1af ("media: rockchip: rkcif: add support for rk3568 vicap mipi capture")
+Suggested-by: Mehdi Djait <mehdi.djait@linux.intel.com>
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+Link: https://lore.kernel.org/all/2592d999e336755972cb648231eb9b70a0f5bef9.1797085955.git.daniel@makrotopia.org/
+---
+ drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c | 46 ++++------
+ drivers/media/platform/rockchip/rkcif/rkcif-common.h       |  3 +
+ drivers/media/platform/rockchip/rkcif/rkcif-stream.c       |  8 +-
+ 3 files changed, 26 insertions(+), 31 deletions(-)
+
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c b/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-capture-mipi.c
+@@ -869,17 +869,13 @@ static int rkcif_mipi_start_streaming(struct rkcif_stream *stream)
+ 	struct rkcif_interface *interface = stream->interface;
+ 	const struct rkcif_output_fmt *active_out_fmt;
+ 	const struct rkcif_mipi_match_data *match_data;
+-	struct v4l2_subdev_state *state;
+ 	u32 ctrl0 = 0, ctrl1 = 0, int_temp = 0, int_mask = 0, vlw = 0;
+ 	u16 height, width;
+-	int ret = -EINVAL;
+-
+-	state = v4l2_subdev_lock_and_get_active_state(&interface->sd);
+ 
+ 	active_out_fmt = rkcif_stream_find_output_fmt(stream, false,
+ 						      stream->pix.pixelformat);
+ 	if (!active_out_fmt)
+-		goto out;
++		return -EINVAL;
+ 
+ 	height = stream->pix.height;
+ 	width = stream->pix.width;
+@@ -897,13 +893,15 @@ static int rkcif_mipi_start_streaming(struct rkcif_stream *stream)
+ 	int_mask |= RKCIF_MIPI_INT_FRAME0_END(stream->id);
+ 	int_mask |= RKCIF_MIPI_INT_FRAME1_END(stream->id);
+ 
+-	int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTEN);
+-	int_temp |= int_mask;
+-	rkcif_mipi_write(interface, RKCIF_MIPI_INTEN, int_temp);
++	scoped_guard(spinlock_irqsave, &interface->irq_reg_lock) {
++		int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTEN);
++		int_temp |= int_mask;
++		rkcif_mipi_write(interface, RKCIF_MIPI_INTEN, int_temp);
+ 
+-	int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTSTAT);
+-	int_temp &= ~int_mask;
+-	rkcif_mipi_write(interface, RKCIF_MIPI_INTSTAT, int_temp);
++		int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTSTAT);
++		int_temp &= ~int_mask;
++		rkcif_mipi_write(interface, RKCIF_MIPI_INTSTAT, int_temp);
++	}
+ 
+ 	rkcif_mipi_stream_write(stream, RKCIF_MIPI_FRAME0_VLW_Y, vlw);
+ 	rkcif_mipi_stream_write(stream, RKCIF_MIPI_FRAME1_VLW_Y, vlw);
+@@ -922,37 +920,30 @@ static int rkcif_mipi_start_streaming(struct rkcif_stream *stream)
+ 	 */
+ 	rkcif_mipi_write(interface, RKCIF_MIPI_CTRL, RK3588_MIPI_CTRL_CAP_EN);
+ 
+-	ret = 0;
+-
+-out:
+-	v4l2_subdev_unlock_state(state);
+-	return ret;
++	return 0;
+ }
+ 
+ static void rkcif_mipi_stop_streaming(struct rkcif_stream *stream)
+ {
+ 	struct rkcif_interface *interface = stream->interface;
+-	struct v4l2_subdev_state *state;
+ 	u32 int_temp = 0, int_mask = 0;
+ 
+-	state = v4l2_subdev_lock_and_get_active_state(&interface->sd);
+-
+ 	rkcif_mipi_stream_write(stream, RKCIF_MIPI_CTRL0, 0);
+ 
+ 	int_mask |= RKCIF_MIPI_INT_FRAME0_END(stream->id);
+ 	int_mask |= RKCIF_MIPI_INT_FRAME1_END(stream->id);
+ 
+-	int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTEN);
+-	int_temp &= ~int_mask;
+-	rkcif_mipi_write(interface, RKCIF_MIPI_INTEN, int_temp);
++	scoped_guard(spinlock_irqsave, &interface->irq_reg_lock) {
++		int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTEN);
++		int_temp &= ~int_mask;
++		rkcif_mipi_write(interface, RKCIF_MIPI_INTEN, int_temp);
+ 
+-	int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTSTAT);
+-	int_temp &= ~int_mask;
+-	rkcif_mipi_write(interface, RKCIF_MIPI_INTSTAT, int_temp);
++		int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTSTAT);
++		int_temp &= ~int_mask;
++		rkcif_mipi_write(interface, RKCIF_MIPI_INTSTAT, int_temp);
++	}
+ 
+ 	stream->stopping = false;
+-
+-	v4l2_subdev_unlock_state(state);
+ }
+ 
+ static void rkcif_mipi_set_crop(struct rkcif_stream *stream, u16 left, u16 top)
+@@ -1015,6 +1006,7 @@ int rkcif_mipi_register(struct rkcif_device *rkcif)
+ 		interface->in_fmts_num = ARRAY_SIZE(mipi_in_fmts);
+ 		interface->set_crop = rkcif_mipi_set_crop;
+ 		interface->streams_num = 0;
++		spin_lock_init(&interface->irq_reg_lock);
+ 		ret = rkcif_interface_register(rkcif, interface);
+ 		if (ret)
+ 			continue;
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-common.h b/drivers/media/platform/rockchip/rkcif/rkcif-common.h
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-common.h
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-common.h
+@@ -198,6 +198,9 @@ struct rkcif_interface {
+ 		struct rkcif_dvp dvp;
+ 	};
+ 
++	/* interrupt enable and status are shared by the streams of a block */
++	spinlock_t irq_reg_lock;
++
+ 	void (*set_crop)(struct rkcif_stream *stream, u16 left, u16 top);
+ };
+ 
+diff --git a/drivers/media/platform/rockchip/rkcif/rkcif-stream.c b/drivers/media/platform/rockchip/rkcif/rkcif-stream.c
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/rockchip/rkcif/rkcif-stream.c
++++ b/drivers/media/platform/rockchip/rkcif/rkcif-stream.c
+@@ -308,10 +308,6 @@ static void rkcif_stream_stop_streaming(struct vb2_queue *queue)
+ 	u64 mask;
+ 	int ret;
+ 
+-	mask = BIT_ULL(stream->id);
+-	v4l2_subdev_disable_streams(&stream->interface->sd, RKCIF_IF_PAD_SRC,
+-				    mask);
+-
+ 	stream->stopping = true;
+ 	ret = wait_event_timeout(stream->wq_stopped, !stream->stopping,
+ 				 msecs_to_jiffies(1000));
+@@ -319,6 +315,10 @@ static void rkcif_stream_stop_streaming(struct vb2_queue *queue)
+ 	if (!ret && stream->stop_streaming)
+ 		stream->stop_streaming(stream);
+ 
++	mask = BIT_ULL(stream->id);
++	v4l2_subdev_disable_streams(&stream->interface->sd, RKCIF_IF_PAD_SRC,
++				    mask);
++
+ 	pm_runtime_put(rkcif->dev);
+ 
+ 	rkcif_stream_return_all_buffers(stream, VB2_BUF_STATE_ERROR);
+-- 
+Armbian
+

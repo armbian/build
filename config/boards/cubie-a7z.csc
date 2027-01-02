@@ -7,17 +7,15 @@ INTRODUCED="2025"
 KERNEL_TARGET="vendor"
 KERNEL_TEST_TARGET="vendor"
 IMAGE_PARTITION_TABLE="msdos"
-HAS_VIDEO_OUTPUT="no" # no desktop on this vendor kernel; board-level so the build-list inventory sees it
+DESKTOP_SUPPORT="no" # no desktop on this vendor kernel; board-level so the build-list inventory sees it
 
 # --- Board-specific build configuration ---
 BOOT_FDT_FILE="allwinner/sun60i-a733-cubie-a7z.dtb"
 
 # WiFi/BT = FCU760K (AIC8800D80 over USB)
-# Override MODULES with the bus-suffixed USB modules (aic8800-usb-dkms) so only those load.
+# Override MODULES with the bus-suffixed USB modules, so that only those load.
 MODULES="aic_load_fw_usb aic8800_fdrv_usb aic_btusb_usb"
 PACKAGE_LIST_BOARD="rfkill bluetooth bluez bluez-tools"
-AIC8800_TYPE="usb"
-enable_extension "radxa-aic8800"
 
 # In-tree boot blobs consumed by the family's uboot_custom_postprocess.
 # Extracted from Radxa's official OS image boot sector.

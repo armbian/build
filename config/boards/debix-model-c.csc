@@ -4,7 +4,7 @@ BOARD_VENDOR="polyhex"
 BOARDFAMILY="imx93"
 BOARD_MAINTAINER="HeyMeco"
 INTRODUCED="2023"
-HAS_VIDEO_OUTPUT="no" # LVDS only, no panel described yet
+DESKTOP_SUPPORT="no" # LVDS only, no panel described yet
 
 KERNEL_TARGET="current,edge"
 KERNEL_TEST_TARGET="current"
