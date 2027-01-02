@@ -107,6 +107,9 @@ dtb-$(CONFIG_ARCH_SUNXI) += \
 	sun55i-t527-avaota-a1-disable-lcd.dtbo \
 	sun55i-t527-npu.dtbo \
 	sun55i-a527-cubie-a5e-e906.dtbo \
+	sun55i-a527-cubie-a5e-i2c1.dtbo \
+	sun55i-a527-cubie-a5e-spi1.dtbo \
+	sun55i-a527-cubie-a5e-uart3.dtbo \
 	sun55i-a527-cubie-a5e-wifi-sdr50.dtbo \
 	sun55i-a527-usb3.dtbo
 
