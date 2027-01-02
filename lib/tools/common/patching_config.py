@@ -5,6 +5,7 @@
 # ‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹
 
 import logging
+import os
 
 import yaml
 
@@ -41,6 +42,17 @@ class PatchingOverlayDirectoryConfig:
 		return f"PatchingOverlayDirectoryConfig(source={self.source}, target={self.target})"
 
 
+class PatchingB4AMConfig:
+	def __init__(self, data: dict):
+		self.prefix: str = data.get("prefix", None)
+		self.lore: str = data.get("lore", None)
+		if not self.prefix or not self.lore:
+			raise Exception(f"A 'b4-am' entry needs 'prefix' and 'lore': {data}")
+
+	def __str__(self):
+		return f"PatchingB4AMConfig(prefix={self.prefix}, lore={self.lore})"
+
+
 class PatchingToGitConfig:
 	def __init__(self, data: dict):
 		self.do_not_commit_files: list[str] = data.get("do-not-commit-files", [])
@@ -53,11 +65,13 @@ class PatchingToGitConfig:
 class PatchingConfig:
 	def __init__(self, yaml_config_file_paths: list[str]):
 		self.yaml_config_file_paths = yaml_config_file_paths
+		self.config_dir: "str | None" = None  # the directory of the config file in use
 		if len(yaml_config_file_paths) == 0:
 			self.yaml_config = {}
 		else:
 			# I'm lazy, single one for now.
 			self.yaml_config = self.read_yaml_config(yaml_config_file_paths[0])["config"]
+			self.config_dir = os.path.dirname(yaml_config_file_paths[0])
 
 		self.patches_to_git_config: PatchingToGitConfig = PatchingToGitConfig(self.yaml_config.get("patches-to-git", {}))
 
@@ -79,6 +93,11 @@ class PatchingConfig:
 			PatchingOverlayDirectoryConfig(data) for data in self.yaml_config.get("overlay-directories", [])
 		]
 		self.has_overlay_directories: bool = len(self.overlay_directories) > 0
+
+		# Patch series to get from mailing lists with 'b4'
+		self.b4_am_configs: list[PatchingB4AMConfig] = [
+			PatchingB4AMConfig(data) for data in self.yaml_config.get("b4-am", [])
+		]
 
 	def read_yaml_config(self, yaml_config_file_path):
 		with open(yaml_config_file_path) as f:
