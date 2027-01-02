@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Leonardo Ledda <leonardoledda@gmail.com>
+Date: Tue, 15 Dec 2026 15:00:00 +0100
+Subject: [PATCH] ASoC: codecs: wsa881x: wait for a new attach after runtime
+ suspend
+
+Runtime suspend powers the amplifier down with SD_N. The bus resets
+initialization_complete only when it sees the detach. A resume before
+that returned at once, on the completion of the last attach. DAPM then
+wrote to the amplifier in cache-only mode:
+  wsa881x-codec sdw:1:0:0217:2010:00:1: ASoC error (-16): at
+  snd_soc_component_update_bits() ... for register: [0x0000311c]
+The RDAC and Bandgap bits stayed off, and the speakers crackled until
+the stream restarted.
+
+Reset the completion at runtime suspend.
+
+---
+diff --git a/sound/soc/codecs/wsa881x.c b/sound/soc/codecs/wsa881x.c
+--- a/sound/soc/codecs/wsa881x.c
++++ b/sound/soc/codecs/wsa881x.c
+@@ -1172,11 +1172,18 @@ static int wsa881x_probe(struct sdw_slave *pdev,
+ 
+ static int wsa881x_runtime_suspend(struct device *dev)
+ {
++	struct sdw_slave *slave = dev_to_sdw_dev(dev);
+ 	struct regmap *regmap = dev_get_regmap(dev, NULL);
+ 	struct wsa881x_priv *wsa881x = dev_get_drvdata(dev);
+ 
+ 	gpiod_direction_output(wsa881x->sd_n, 1);
+ 
++	/*
++	 * The device detaches now, but the bus can see it later. Make the
++	 * next resume wait for a new attach, not the last one.
++	 */
++	reinit_completion(&slave->initialization_complete);
++
+ 	regcache_cache_only(regmap, true);
+ 	regcache_mark_dirty(regmap);
+ 
