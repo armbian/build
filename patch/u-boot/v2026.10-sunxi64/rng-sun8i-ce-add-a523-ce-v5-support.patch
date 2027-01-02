@@ -1,0 +1,272 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shivam Maurya <54358380+shvmm@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 00:00:00 +0000
+Subject: rng: sun8i-ce: add Allwinner A523 CE v5 TRNG support
+
+Extend the sun8i-ce DM_RNG driver with CE v5 support for
+"allwinner,sun55i-a523-crypto" (208-byte task descriptor, 40-bit byte
+physical addresses, CE_REG_TSK1 = 0x04, CE_TLR BIT(10), 2 ISR bits/flow,
+400 MHz pll-periph0-400M mod clock, and cacheline-aligned DMA flushes).
+
+Signed-off-by: Shivam Maurya <54358380+shvmm@users.noreply.github.com>
+---
+diff --git a/drivers/rng/sun8i_ce_rng.c b/drivers/rng/sun8i_ce_rng.c
+index 35756913..3a1ef5f2 100644
+--- a/drivers/rng/sun8i_ce_rng.c
++++ b/drivers/rng/sun8i_ce_rng.c
+@@ -33,6 +33,7 @@
+ #include <linux/string.h>
+ 
+ #define CE_TDQ			0x00	/* task descriptor queue address */
++#define CE_REG_TSK1		0x04	/* CE v5 high 32-bit descriptor address */
+ #define CE_ICR			0x08	/* interrupt control, bit per flow */
+ #define CE_ISR			0x0c	/* interrupt status, bit per flow */
+ #define CE_TLR			0x10	/* task load */
+@@ -44,6 +45,14 @@
+ #define CE_COMM_INT		BIT(31)
+ #define CE_ALG_TRNG_V2		0x1c
+ 
++#define CE_V5_TLR_HASH_RBG	BIT(10)
++#define CE_V5_COMM_LPKG		BIT(12)
++#define CE_V5_COMM_IE		BIT(16)
++#define CE_V5_CMD_HASH_SHA256	3
++#define CE_V5_CMD_RNG_TRNG	2
++#define CE_V5_CMD_RNG_SHIFT	8
++#define CE_V5_ISR_FLOW_MASK(f)	(0x3U << ((f) * 2))
++
+ #define CE_ERR_ALGO_NOTSUP	BIT(0)
+ #define CE_ERR_DATALEN		BIT(1)
+ #define CE_ERR_ADDR_INVALID	BIT(5)
+@@ -68,6 +77,9 @@
+ 					 SUN50I_H6_CCU_CE_CLK_M_MASK)
+ /* PLL_PERI0(2X) = 1.2 GHz, M = 3 -> /4 = 300 MHz, the rate Linux uses */
+ #define SUN50I_H616_CCU_CE_CLK_CFG	(SUN50I_H6_CCU_CE_CLK_SRC_PERI0_2X | 3)
++#define SUN55I_A523_CCU_CE_CLK_MASK	(BIT(31) | GENMASK(26, 24) | GENMASK(4, 0))
++/* PLL_PERI0(400M) = 400 MHz, M = 0 -> /1 = 400 MHz, the rate Linux uses */
++#define SUN55I_A523_CCU_CE_CLK_CFG	(2U << 24)
+ 
+ struct sun8i_ce_sginfo {
+ 	u32 addr;
+@@ -89,8 +101,32 @@ struct sun8i_ce_task {
+ 	u32 reserved[3];
+ } __packed __aligned(8);
+ 
++struct sun8i_ce_v5_sg {
++	u8 src_addr[5];
++	u8 dst_addr[5];
++	u8 pad[2];
++	u32 src_len;
++	u32 dst_len;
++} __packed;
++
++struct sun8i_ce_v5_task {
++	u32 comm_ctl;
++	u32 main_cmd;
++	u8 data_len[5];
++	u8 key_addr[5];
++	u8 iv_addr[5];
++	u8 pad;
++	struct sun8i_ce_v5_sg sg[CE_MAX_SG];
++	u8 next_sg_addr[5];
++	u8 next_task_addr[5];
++	u8 pad2[2];
++	u32 reserved[3];
++} __packed __aligned(8);
++
+ struct sun8i_ce_rng_variant {
+ 	bool word_addresses;
++	bool ce_v5;
++	u32 mod_clk_mask;
+ 	u32 mod_clk_cfg;
+ };
+ 
+@@ -99,9 +135,20 @@ struct sun8i_ce_rng_priv {
+ 	const struct sun8i_ce_rng_variant *variant;
+ 	struct clk_bulk clks;
+ 	struct reset_ctl_bulk resets;
+-	struct sun8i_ce_task *task;
++	void *task;
+ };
+ 
++static void sun8i_ce_v5_set_addr40(u8 dst[5], phys_addr_t addr)
++{
++	u64 a = (u64)addr;
++
++	dst[0] = a & 0xff;
++	dst[1] = (a >> 8) & 0xff;
++	dst[2] = (a >> 16) & 0xff;
++	dst[3] = (a >> 24) & 0xff;
++	dst[4] = (a >> 32) & 0xff;
++}
++
+ static u32 sun8i_ce_desc_addr(struct sun8i_ce_rng_priv *priv, void *ptr)
+ {
+ 	phys_addr_t addr = virt_to_phys(ptr);
+@@ -125,41 +172,92 @@ static int sun8i_ce_wait(void __iomem *reg, u32 mask, u32 expect)
+ 	return (readl(reg) & mask) == expect ? 0 : -ETIMEDOUT;
+ }
+ 
++static int sun8i_ce_wait_any(void __iomem *reg, u32 mask)
++{
++	ulong timeout = timer_get_us() + CE_TIMEOUT_US;
++
++	do {
++		if (readl(reg) & mask)
++			return 0;
++		schedule();
++	} while (!time_after(timer_get_us(), timeout));
++
++	return (readl(reg) & mask) ? 0 : -ETIMEDOUT;
++}
++
+ static int sun8i_ce_rng_run(struct sun8i_ce_rng_priv *priv, void *buf,
+ 			    size_t len)
+ {
+-	struct sun8i_ce_task *task = priv->task;
+ 	u32 flow_bit = BIT(CE_TRNG_FLOW);
++	u32 isr_mask = priv->variant->ce_v5 ? CE_V5_ISR_FLOW_MASK(CE_TRNG_FLOW) :
++		       flow_bit;
+ 	u32 err_mask = CE_FLOW_ERR_MASK(CE_TRNG_FLOW);
++	size_t flush_len = ALIGN(len, ARCH_DMA_MINALIGN);
+ 	u32 err;
+ 	int ret;
+ 
+-	memset(task, 0, sizeof(*task));
+-	task->t_id = CE_TRNG_FLOW;
+-	task->t_common_ctl = CE_ALG_TRNG_V2 | CE_COMM_INT;
+-	task->t_dlen = len;			/* bytes on the V2 engines */
+-	task->t_dst[0].addr = sun8i_ce_desc_addr(priv, buf);
+-	task->t_dst[0].len = len / sizeof(u32);	/* words */
++	if (priv->variant->ce_v5) {
++		struct sun8i_ce_v5_task *v5t = priv->task;
++		phys_addr_t tphys = virt_to_phys(v5t);
+ 
+-	flush_dcache_range((ulong)task, (ulong)task + sizeof(*task));
+-	/* drop any dirty lines so they cannot overwrite the DMA result */
+-	flush_dcache_range((ulong)buf, (ulong)buf + len);
++		memset(v5t, 0, sizeof(*v5t));
++		v5t->comm_ctl = cpu_to_le32(CE_TRNG_FLOW | CE_V5_COMM_LPKG |
++					    CE_V5_COMM_IE);
++		v5t->main_cmd = cpu_to_le32(CE_V5_CMD_HASH_SHA256 |
++					    (CE_V5_CMD_RNG_TRNG << CE_V5_CMD_RNG_SHIFT));
++		sun8i_ce_v5_set_addr40(v5t->sg[0].dst_addr, virt_to_phys(buf));
++		v5t->sg[0].dst_len = cpu_to_le32(len);
+ 
+-	setbits_le32(priv->base + CE_ICR, flow_bit);
+-	writel(flow_bit, priv->base + CE_ISR);
+-	writel(err_mask, priv->base + CE_ESR);
++		flush_dcache_range((ulong)v5t,
++				   (ulong)v5t + ALIGN(sizeof(*v5t), ARCH_DMA_MINALIGN));
++		flush_dcache_range((ulong)buf, (ulong)buf + flush_len);
+ 
+-	ret = sun8i_ce_wait(priv->base + CE_TLR, CE_TASK_START, 0);
+-	if (ret)
+-		goto out;
++		setbits_le32(priv->base + CE_ICR, flow_bit);
++		writel(isr_mask, priv->base + CE_ISR);
++		writel(err_mask, priv->base + CE_ESR);
++
++		ret = sun8i_ce_wait(priv->base + CE_TLR, CE_V5_TLR_HASH_RBG, 0);
++		if (ret)
++			goto out;
++
++		writel(lower_32_bits(tphys), priv->base + CE_TDQ);
++		writel(upper_32_bits(tphys), priv->base + CE_REG_TSK1);
++		wmb();
++		writel(CE_V5_TLR_HASH_RBG, priv->base + CE_TLR);
++
++		ret = sun8i_ce_wait_any(priv->base + CE_ISR, isr_mask);
++		writel(isr_mask, priv->base + CE_ISR);
++	} else {
++		struct sun8i_ce_task *task = priv->task;
++
++		memset(task, 0, sizeof(*task));
++		task->t_id = CE_TRNG_FLOW;
++		task->t_common_ctl = CE_ALG_TRNG_V2 | CE_COMM_INT;
++		task->t_dlen = len;			/* bytes on the V2 engines */
++		task->t_dst[0].addr = sun8i_ce_desc_addr(priv, buf);
++		task->t_dst[0].len = len / sizeof(u32);	/* words */
++
++		flush_dcache_range((ulong)task,
++				   (ulong)task + ALIGN(sizeof(*task), ARCH_DMA_MINALIGN));
++		/* drop any dirty lines so they cannot overwrite the DMA result */
++		flush_dcache_range((ulong)buf, (ulong)buf + flush_len);
++
++		setbits_le32(priv->base + CE_ICR, flow_bit);
++		writel(isr_mask, priv->base + CE_ISR);
++		writel(err_mask, priv->base + CE_ESR);
++
++		ret = sun8i_ce_wait(priv->base + CE_TLR, CE_TASK_START, 0);
++		if (ret)
++			goto out;
+ 
+-	writel(sun8i_ce_desc_addr(priv, task), priv->base + CE_TDQ);
+-	wmb();
+-	writel(CE_TASK_START | ((CE_ALG_TRNG_V2 & CE_METHOD_MASK) <<
+-				CE_TLR_METHOD_SHIFT), priv->base + CE_TLR);
++		writel(sun8i_ce_desc_addr(priv, task), priv->base + CE_TDQ);
++		wmb();
++		writel(CE_TASK_START | ((CE_ALG_TRNG_V2 & CE_METHOD_MASK) <<
++					CE_TLR_METHOD_SHIFT), priv->base + CE_TLR);
+ 
+-	ret = sun8i_ce_wait(priv->base + CE_ISR, flow_bit, flow_bit);
+-	writel(flow_bit, priv->base + CE_ISR);
++		ret = sun8i_ce_wait(priv->base + CE_ISR, flow_bit, flow_bit);
++		writel(isr_mask, priv->base + CE_ISR);
++	}
+ 	err = readl(priv->base + CE_ESR) & err_mask;
+ 	writel(err_mask, priv->base + CE_ESR);
+ 	if (err) {
+@@ -177,7 +275,7 @@ out:
+ 	if (ret)
+ 		reset_reset_bulk(&priv->resets, 10);
+ 	clrbits_le32(priv->base + CE_ICR, flow_bit);
+-	invalidate_dcache_range((ulong)buf, (ulong)buf + len);
++	invalidate_dcache_range((ulong)buf, (ulong)buf + flush_len);
+ 
+ 	return ret;
+ }
+@@ -225,7 +323,9 @@ static int sun8i_ce_rng_probe(struct udevice *dev)
+ 		return -EINVAL;
+ 	priv->variant = (const void *)dev_get_driver_data(dev);
+ 
+-	priv->task = malloc_cache_aligned(sizeof(*priv->task));
++	priv->task = malloc_cache_aligned(ALIGN(max(sizeof(struct sun8i_ce_task),
++						     sizeof(struct sun8i_ce_v5_task)),
++						 ARCH_DMA_MINALIGN));
+ 	if (!priv->task)
+ 		return -ENOMEM;
+ 
+@@ -244,7 +344,7 @@ static int sun8i_ce_rng_probe(struct udevice *dev)
+ 	if (priv->variant->mod_clk_cfg)
+ 		clrsetbits_le32((void __iomem *)SUNXI_CCM_BASE +
+ 				SUN50I_H6_CCU_CE_CLK,
+-				SUN50I_H6_CCU_CE_CLK_MASK,
++				priv->variant->mod_clk_mask ?: SUN50I_H6_CCU_CE_CLK_MASK,
+ 				priv->variant->mod_clk_cfg);
+ 
+ 	ret = clk_enable_bulk(&priv->clks);
+@@ -278,12 +378,21 @@ static const struct dm_rng_ops sun8i_ce_rng_ops = {
+ 
+ static const struct sun8i_ce_rng_variant sun50i_h616_variant = {
+ 	.word_addresses = true,
++	.mod_clk_mask = SUN50I_H6_CCU_CE_CLK_MASK,
+ 	.mod_clk_cfg = SUN50I_H616_CCU_CE_CLK_CFG,
+ };
+ 
++static const struct sun8i_ce_rng_variant sun55i_a523_variant = {
++	.ce_v5 = true,
++	.mod_clk_mask = SUN55I_A523_CCU_CE_CLK_MASK,
++	.mod_clk_cfg = SUN55I_A523_CCU_CE_CLK_CFG,
++};
++
+ static const struct udevice_id sun8i_ce_rng_ids[] = {
+ 	{ .compatible = "allwinner,sun50i-h616-crypto",
+ 	  .data = (ulong)&sun50i_h616_variant },
++	{ .compatible = "allwinner,sun55i-a523-crypto",
++	  .data = (ulong)&sun55i_a523_variant },
+ 	{ }
+ };
+ 
+-- 
+Armbian
