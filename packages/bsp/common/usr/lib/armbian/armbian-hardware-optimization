@@ -382,6 +382,46 @@ prepare_board() {
 					;;
 			esac
 			;;
+		sun55iw3) # A523/A527/T527 octa-core (cpu0-3 little, cpu4-7 big)
+			_set_irq_cpu() {
+				local irq="$1" cpu="$2"
+				[ -n "$irq" ] && [ -w "/proc/irq/$irq/smp_affinity_list" ] && echo "$cpu" > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true
+			}
+			# cpu1: mmc0 (GIC SPI 72), cpu2: mmc1/SDIO (GIC SPI 73), cpu3: GPU + CE, cpu4: USB3 xHCI
+			for irq in $(awk -F: '/GICv3[[:space:]]+72[[:space:]].*sunxi-mmc/{gsub(/ /,"",$1); print $1}' < /proc/interrupts); do
+				_set_irq_cpu "$irq" 1
+			done
+			for irq in $(awk -F: '/GICv3[[:space:]]+73[[:space:]].*sunxi-mmc/{gsub(/ /,"",$1); print $1}' < /proc/interrupts); do
+				_set_irq_cpu "$irq" 2
+			done
+			for irq in $(awk -F: '/panfrost-|sun8i-ce/{gsub(/ /,"",$1); print $1}' < /proc/interrupts); do
+				_set_irq_cpu "$irq" 3
+			done
+			for irq in $(awk -F: '/xhci-hcd/{gsub(/ /,"",$1); print $1}' < /proc/interrupts); do
+				_set_irq_cpu "$irq" 4
+			done
+			# stmmac/dwmac requests its IRQ on ndo_open(), after early boot services run
+			(
+				[ -w /proc/sys/net/core/rps_sock_flow_entries ] && echo 32768 > /proc/sys/net/core/rps_sock_flow_entries
+				for _try in $(seq 1 20); do
+					for irq in $(awk -F: '/[[:space:]](end1|eth1)$/{gsub(/ /,"",$1); print $1}' < /proc/interrupts); do
+						_set_irq_cpu "$irq" 5
+					done
+					for irq in $(awk -F: '/[[:space:]](end0|eth0)$/{gsub(/ /,"",$1); print $1}' < /proc/interrupts); do
+						_set_irq_cpu "$irq" 6
+					done
+					for _pair in "end1:d0" "end0:b0" "wlan0:f0"; do
+						_if="${_pair%%:*}"; _mask="${_pair##*:}"
+						if [ -w "/sys/class/net/${_if}/queues/rx-0/rps_cpus" ]; then
+							echo "$_mask" > "/sys/class/net/${_if}/queues/rx-0/rps_cpus" 2>/dev/null || true
+							echo 32768 > "/sys/class/net/${_if}/queues/rx-0/rps_flow_cnt" 2>/dev/null || true
+						fi
+					done
+					grep -qE '[[:space:]](end1|eth1)$' /proc/interrupts && grep -qE '[[:space:]](end0|eth0)$' /proc/interrupts && [ -e /sys/class/net/wlan0/queues/rx-0/rps_cpus ] && break
+					sleep 1
+				done
+			) &
+			;;
 		sun50i* | sunxi64*) # A64/H5 based boards like Pine64, OPi PC 2, NanoPi NEO 2
 			# Send IRQs for the lower real USB port (usb2) to cpu2 and for the upper (OTG/usb1) to cpu1
 			echo 2 > /proc/irq/$(awk -F":" "/usb1/ {print \$1}" < /proc/interrupts | sed 's/\ //g')/smp_affinity
