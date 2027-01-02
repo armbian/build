@@ -244,7 +244,16 @@ function create_new_rootfs_cache_via_debootstrap() {
 	if [[ $BUILD_DESKTOP == "yes" ]]; then
 		display_alert "Installing desktop via armbian-config" "${DESKTOP_ENVIRONMENT} tier=${DESKTOP_TIER:-mid}" "info"
 		chroot_sdcard_apt_get_install armbian-config
-		chroot_sdcard "SUDO_USER= DEBIAN_FRONTEND=noninteractive DIALOG=read armbian-config --api module_desktops install de=${DESKTOP_ENVIRONMENT} tier=${DESKTOP_TIER:-mid} mode=build"
+		# armbian-config runs apt itself: mount the apt caches, as chroot_sdcard_apt_get does, so the desktop
+		# packages come from (and go to) the local apt cache, and nothing lands in the rootfs' /var/cache/apt.
+		declare apt_cache_mounted
+		apt_cache_mount apt_cache_mounted "before armbian-config module_desktops install"
+		declare -i desktop_install_rc=0
+		chroot_sdcard "SUDO_USER= DEBIAN_FRONTEND=noninteractive DIALOG=read armbian-config --api module_desktops install de=${DESKTOP_ENVIRONMENT} tier=${DESKTOP_TIER:-mid} mode=build" || desktop_install_rc=$?
+		apt_cache_umount "${apt_cache_mounted}" "after armbian-config module_desktops install"
+		if [[ ${desktop_install_rc} -ne 0 ]]; then
+			exit_with_error "Desktop install via armbian-config failed" "${DESKTOP_ENVIRONMENT} tier=${DESKTOP_TIER:-mid} rc=${desktop_install_rc}"
+		fi
 	fi
 
 	# stage: check md5 sum of installed packages. Just in case. @TODO: rpardini: this should also be done when a cache is used, not only when it is created

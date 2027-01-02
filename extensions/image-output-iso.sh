@@ -62,6 +62,10 @@ function extension_prepare_config__prepare_image_output_iso_config() {
 		declare -g SKIP_ISO="yes"
 		return 0
 	fi
+	# The installer on the live ISO, armbian-install, is a part of armbian-config.
+	if [[ "${SKIP_ARMBIAN_CONFIG:-no}" == "yes" ]]; then
+		exit_with_error "SKIP_ARMBIAN_CONFIG=yes does not work with image-output-iso" "the live ISO would have no installer; leave SKIP_ARMBIAN_CONFIG unset or 'no', or set SKIP_ISO=yes"
+	fi
 	declare -g ISO_VOLID="${ISO_VOLID:-ARMBIAN}"
 	declare -g ISO_BTRFS_COMPRESS="${ISO_BTRFS_COMPRESS:-zstd:9}"
 	declare -g ISO_TIMEOUT="${ISO_TIMEOUT:-1}"

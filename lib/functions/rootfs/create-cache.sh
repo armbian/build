@@ -89,8 +89,9 @@ function calculate_rootfs_cache_id() {
 	# affect their rootfs.
 	#
 	# CONFIGNG_DESKTOPS_HASH is set by artifact_rootfs_configng_desktops_hash
-	# (artifact-rootfs.sh) from `git log -1 -- tools/modules/desktops/` in the
-	# cache/sources/armbian-configng clone. 8-char prefix keeps
+	# (artifact-rootfs.sh): the configng pin in config/sources/configng.conf
+	# (or, for a branch:/tag: CONFIGNG_REF, `git log -1 -- tools/modules/desktops/`
+	# in the cache/sources/armbian-configng clone). 8-char prefix keeps
 	# the tag readable while still giving us ~2^32 of
 	# collision resistance — same truncation style the rest of
 	# this file uses for the hash_hooks/bash_hash components.
@@ -103,6 +104,12 @@ function calculate_rootfs_cache_id() {
 			_rootfs_cache_id="${_rootfs_cache_id}-C${_configng_fp:0:8}"
 		fi
 	fi
+
+	# A rootfs built without the Armbian repo has other packages (and none of its sources): its own name.
+	# Only for SKIP_ARMBIAN_REPO=yes (never a desktop, see artifact_rootfs_prepare_version), so the default names don't change.
+	[[ "${SKIP_ARMBIAN_REPO}" == "yes" ]] && cache_type="${cache_type}-noarmbianrepo"
+	# Same without armbian-config and its repo (extensions/armbian-config.sh): SKIP_ARMBIAN_CONFIG=yes, never a desktop.
+	[[ "${SKIP_ARMBIAN_CONFIG:-no}" == "yes" ]] && cache_type="${cache_type}-noarmbianconfig"
 
 	# allow extensions to modify cache_type, since they may have used add_packages_to_rootfs() or remove_packages()
 	cache_type="${cache_type}${EXTRA_ROOTFS_NAME:-""}"
