@@ -2,6 +2,17 @@
 
 set -e
 
+uart=/dev/ttyS1
+
+# Let the kernel finish its reset while the UART can still receive events.
+if [[ ${1:-} == stop ]]; then
+	for hci in /sys/class/tty/"${uart##*/}"/hci[0-9]*; do
+		[[ -d $hci ]] || continue
+		timeout 5 hciconfig "${hci##*/}" down || true
+	done
+	exit 0
+fi
+
 # This script also runs on boards with no wireless module and an empty
 # BT uart. Attaching there stalls shutdown. SDIO enumeration can finish
 # after this script starts. No AIC device after 3 s means no BT chip.
@@ -21,24 +32,22 @@ fi
 # Unblocking the rfkill of aic8800_btlpm_sdio uploads the firmware, or waits
 # for the Wi-Fi driver to finish doing so. Attaching has to come after that.
 # Not before the card is there: the driver gives up after 2 s, with no error.
-rfkill unblock all
+rfkill unblock bluetooth
 
-# HW Reset
-if ! hciattach -r -s 1500000 /dev/ttyS1 any 1500000 flow nosleep > /dev/null 2>&1; then
-	echo "Failed to reset HCI device" >&2
-	exit 1
-fi
+# A failed detach can leave LE scanning active. Send H4 Reset before
+# hciattach registers the controller. Its -r option only selects raw mode.
+reset_controller() {
+	local reply
+	stty 1500000 raw -echo cs8 -parenb -cstopb crtscts clocal min 0 time 3
+	for _ in 1 2 3; do
+		printf '\x01\x03\x0c\x00' >&3
+		reply=$(timeout --foreground 2 od -An -v -tx1 -N64 | tr -d '[:space:]')
+		# Command Complete, variable command credits, opcode 0x0c03, success.
+		[[ $reply == *040e04??030c00* ]] && return 0
+	done
+	echo "No HCI Reset acknowledgement on $uart" >&2
+	return 1
+}
 
-# Kill process using device
-sleep .50
-pkill -f "/dev/ttyS1" || true
-
-# Attach Bluetooth HCI UART
-sleep .50
-if ! hciattach -s 1500000 /dev/ttyS1 any 1500000 flow nosleep > /dev/null 2>&1; then
-	echo "Failed to attach HCI device" >&2
-	exit 1
-fi
-rfkill unblock all
-
-exit 0
+reset_controller 3<>"$uart" <&3
+exec hciattach -n -s 1500000 "$uart" any 1500000 flow nosleep
