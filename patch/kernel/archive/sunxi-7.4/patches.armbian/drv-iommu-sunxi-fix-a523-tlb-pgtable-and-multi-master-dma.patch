@@ -1,0 +1,450 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shivam Maurya <54358380+shvmm@users.noreply.github.com>
+Date: Sat, 02 Jan 2027 00:00:00 +0000
+Subject: iommu: sun55i: fix A523 TLB invalidation, pgtable DMA sync, and multi-master attach
+
+Fix Allwinner A523/A527/T527 sun55i-iommu operation for concurrent DE33 and
+Cedrus VE DMA translation:
+
+- Guard the duplicate allwinner,sun55i-a523-iommu match entry in
+  sun50i-iommu.c when CONFIG_SUN55I_IOMMU is enabled so only sun55i-iommu
+  binds (superseding the sunxi-7.3 draft in #12135).
+- Enable bus clock handling, balance clock error cleanup paths in probe
+  (avoiding redundant/unbalanced clk_disable_unprepare() calls), enable
+  per-master TLB/PTW prefetch with valid-only guard (0x3007f), fault
+  interrupts for masters 0..6 (0x3007f), proper aligned TLB/PTW
+  invalidation ranges, and 32-bit DMA mask setup prior to
+  iommu_device_register().
+- Support multi-master tlbid_mask per device (e.g. VE0=2, VE1=3) and use
+  generic_single_device_group so devices share the active paging domain via
+  attach_dev(); restore old_domain if the attach TLB flush fails.
+- Allocate L1/L2 page tables from GFP_DMA32 / SLAB_CACHE_DMA32 and sync new
+  tables for the device before writing PTEs/PDEs; handle unaligned short
+  ranges crossing two second-level tables.
+
+Signed-off-by: Shivam Maurya <54358380+shvmm@users.noreply.github.com>
+
+---
+diff --git a/drivers/iommu/sun50i-iommu.c b/drivers/iommu/sun50i-iommu.c
+index 111111111111..222222222222 100644
+--- a/drivers/iommu/sun50i-iommu.c
++++ b/drivers/iommu/sun50i-iommu.c
+@@ -1110,6 +1110,7 @@
+ 			IOMMU_TLB_PREFETCH_MASTER_ENABLE(5),
+ };
+ 
++#if !IS_ENABLED(CONFIG_SUN55I_IOMMU)
+ /*
+  * The vendor driver ships the A523 with master prefetch disabled, citing a
+  * display-RCQ-related bug. Without prefetch, though, every micro-TLB miss
+@@ -1127,11 +1128,14 @@
+ 			IOMMU_TLB_PREFETCH_MASTER_ENABLE(5) |
+ 			IOMMU_TLB_PREFETCH_ONLY_VALID,
+ };
++#endif
+ 
+ static const struct of_device_id sun50i_iommu_dt[] = {
+ 	{ .compatible = "allwinner,sun50i-h6-iommu", .data = &sun50i_h6_variant },
+ 	{ .compatible = "allwinner,sun50i-h616-iommu", .data = &sun50i_h6_variant },
++#if !IS_ENABLED(CONFIG_SUN55I_IOMMU)
+ 	{ .compatible = "allwinner,sun55i-a523-iommu", .data = &sun55i_a523_variant },
++#endif
+ 	{ /* sentinel */ },
+ };
+ MODULE_DEVICE_TABLE(of, sun50i_iommu_dt);
+
+diff --git a/drivers/iommu/sun55i-iommu.c b/drivers/iommu/sun55i-iommu.c
+index 111111111111..222222222222 100644
+--- a/drivers/iommu/sun55i-iommu.c
++++ b/drivers/iommu/sun55i-iommu.c
+@@ -293,6 +293,7 @@
+ 	struct device *dev;
+ 	void __iomem *base;
+ 	struct clk *clk;
++	struct clk *bus_clk;
+ 	int irq;
+ 	u32 bypass;
+ 	spinlock_t iommu_lock;
+@@ -326,6 +327,7 @@
+ 
+ struct sunxi_iommu_owner {
+ 	unsigned int tlbid;
++	u32 tlbid_mask;
+ 	bool flag;
+ 	struct sunxi_iommu_dev *data;
+ 	struct device *dev;
+@@ -337,7 +339,6 @@
+ static struct kmem_cache *iopte_cache;
+ static struct sunxi_iommu_dev *global_iommu_dev;
+ static bool iommu_hw_init_flag;
+-static struct device *dma_dev;
+ 
+ static sunxi_iommu_fault_cb sunxi_iommu_fault_notify_cbs[7];
+ u32 sunxi_iommu_dump_rsv_list(struct list_head *rsv_list, ssize_t len,
+@@ -440,8 +441,8 @@
+ 	sunxi_iommu_write(iommu, IOMMU_TLB_IVLD_MODE_SEL_REG, plat_data->tlb_invalid_mode);
+ 	sunxi_iommu_write(iommu, IOMMU_PC_IVLD_MODE_SEL_REG, plat_data->ptw_invalid_mode);
+ 
+-	/* disable interrupt of prefetch */
+-	sunxi_iommu_write(iommu, IOMMU_INT_ENABLE_REG, 0x3003f);
++	/* Enable master fault interrupts (0..6) and L1/L2 page-table faults. */
++	sunxi_iommu_write(iommu, IOMMU_INT_ENABLE_REG, 0x3007f);
+ 	sunxi_iommu_write(iommu, IOMMU_BYPASS_REG, iommu->bypass);
+ 
+ 	ret = sun55i_tlb_flush(iommu);
+@@ -523,12 +524,18 @@
+ 
+ static void sun55i_zap_tlb(unsigned long iova, size_t size)
+ {
+-	sun55i_tlb_invalid(iova, iova + 2 * SPAGE_SIZE);
+-	sun55i_tlb_invalid(iova + size - SPAGE_SIZE, iova + size + 8 * SPAGE_SIZE);
+-	sun55i_ptw_cache_invalid(iova, iova + SPD_SIZE);
+-	sun55i_ptw_cache_invalid(iova + size - SPD_SIZE, iova + size);
+-	
+-	return;
++	dma_addr_t start = iova & IOMMU_PT_MASK;
++	dma_addr_t end = SPAGE_ALIGN(iova + size);
++	dma_addr_t ptw_start = start & IOMMU_PD_MASK;
++	dma_addr_t ptw_end = SPDE_ALIGN(end);
++
++	if (end <= start)
++		end = 0xfffff000U;
++	if (ptw_end <= ptw_start)
++		ptw_end = 0xfff00000U;
++
++	sun55i_tlb_invalid(start, end);
++	sun55i_ptw_cache_invalid(ptw_start, ptw_end);
+ }
+ 
+ static int sun55i_iommu_map(struct iommu_domain *domain, unsigned long iova,
+@@ -590,8 +597,8 @@
+ 	if (gather) {
+ 		if (gather->start > iova_start)
+ 			gather->start = iova_start;
+-		if (gather->end < iova_end)
+-			gather->end = iova_end;
++		if (gather->end < iova_end - 1)
++			gather->end = iova_end - 1;
+ 	}
+ 
+ 	spin_lock_irqsave(&sunxi_domain->dt_lock, flags);
+@@ -669,15 +676,15 @@
+ 		goto err_sg_buffer;
+ 	}
+ 
++	sunxi_domain->domain.pgsize_bitmap = SPAGE_SIZE;
+ 	sunxi_domain->domain.geometry.aperture_start = 0;
+-	sunxi_domain->domain.geometry.aperture_end	 = (1ULL << 32) - 1;
++	/* Keep the aligned exclusive PTW invalidation end within 32 bits. */
++	sunxi_domain->domain.geometry.aperture_end = DMA_BIT_MASK(32) - SPD_SIZE;
+ 	sunxi_domain->domain.geometry.force_aperture = true;
+ 	spin_lock_init(&sunxi_domain->dt_lock);
+ 
+-	if (global_iommu_dev)
+-		global_iommu_dev->debug_domain = sunxi_domain; 
+-
+ 	if (!iommu_hw_init_flag) {
++		global_iommu_dev->debug_domain = sunxi_domain;
+ 		if (sun55i_iommu_hw_init(global_iommu_dev, sunxi_domain))
+ 			pr_err("sunxi iommu hardware init failed\n");
+ 	}
+@@ -712,19 +719,47 @@
+ }
+ 
+ static int sun55i_iommu_attach_dev(struct iommu_domain *domain,
+-                                   struct device *dev,
+-                                   struct iommu_domain *old_domain)
+-{
+-	return 0;
++				   struct device *dev,
++				   struct iommu_domain *old_domain)
++{
++	struct sunxi_iommu_owner *owner = dev_iommu_priv_get(dev);
++	struct sunxi_iommu_dev *iommu = owner ? owner->data : global_iommu_dev;
++	struct sunxi_iommu_domain *sunxi_domain =
++		container_of(domain, struct sunxi_iommu_domain, domain);
++	unsigned long flags;
++	int ret;
++
++	if (!iommu)
++		return -ENODEV;
++
++	spin_lock_irqsave(&iommu->iommu_lock, flags);
++	iommu->debug_domain = sunxi_domain;
++	sunxi_iommu_write(iommu, IOMMU_TTB_REG, __pa(sunxi_domain->pgtable));
++	ret = sun55i_tlb_flush(iommu);
++	if (ret && old_domain) {
++		struct sunxi_iommu_domain *old_sunxi_domain =
++			container_of(old_domain, struct sunxi_iommu_domain, domain);
++
++		iommu->debug_domain = old_sunxi_domain;
++		sunxi_iommu_write(iommu, IOMMU_TTB_REG,
++				  __pa(old_sunxi_domain->pgtable));
++		sun55i_tlb_flush(iommu);
++	}
++	spin_unlock_irqrestore(&iommu->iommu_lock, flags);
++
++	return ret;
+ }
+ 
+ static void sun55i_iommu_probe_device_finalize(struct device *dev)
+ {
+ 	struct sunxi_iommu_owner *owner = dev_iommu_priv_get(dev);
++	unsigned long mask = owner->tlbid_mask;
++	unsigned int tlbid;
+ 
+ 	WARN(!dev->dma_mask || *dev->dma_mask == 0, "NULL or 0 dma mask will fail iommu setup\n");
+ 
+-	sun55i_enable_device_iommu(owner->data, owner->tlbid, owner->flag); 
++	for_each_set_bit(tlbid, &mask, ARRAY_SIZE(master_id_bitmap))
++		sun55i_enable_device_iommu(owner->data, tlbid, true);
+ }
+ 
+ static struct iommu_device *sun55i_iommu_probe_device(struct device *dev)
+@@ -740,16 +775,16 @@
+ static void sun55i_iommu_release_device(struct device *dev)
+ {
+ 	struct sunxi_iommu_owner *owner = dev_iommu_priv_get(dev);
++	unsigned long mask;
++	unsigned int tlbid;
+ 
+ 	if (!owner)
+ 		return;
+ 
+-	sun55i_enable_device_iommu(owner->data, owner->tlbid, false);
+-	dev->iommu_group = NULL;
+-	devm_kfree(dev, dev->dma_parms);
+-	dev->dma_parms = NULL;
++	mask = owner->tlbid_mask;
++	for_each_set_bit(tlbid, &mask, ARRAY_SIZE(master_id_bitmap))
++		sun55i_enable_device_iommu(owner->data, tlbid, false);
+ 	kfree(owner);
+-	owner = NULL;
+ 	dev_iommu_priv_set(dev, NULL);
+ }
+ 
+@@ -759,29 +794,35 @@
+ 	struct sunxi_iommu_owner *owner = dev_iommu_priv_get(dev);
+ 	struct platform_device *sysmmu = of_find_device_by_node(args->np);
+ 	struct sunxi_iommu_dev *data;
++	u32 tlbid = args->args[0];
++	bool enable = args->args_count > 1 ? !!args->args[1] : true;
+ 
+ 	if (!sysmmu)
+ 		return -ENODEV;
+ 
+ 	data = platform_get_drvdata(sysmmu);
++	put_device(&sysmmu->dev);
+ 	if (data == NULL)
+ 		return -ENODEV;
++
++	if (tlbid >= ARRAY_SIZE(master_id_bitmap))
++		return -EINVAL;
+ 
+ 	if (!owner) {
+ 		owner = kzalloc(sizeof(*owner), GFP_KERNEL);
+ 		if (!owner)
+ 			return -ENOMEM;
+-		owner->tlbid = args->args[0];
+-		if (args->args_count > 1)
+-			owner->flag = args->args[1];
+-		else
+-			owner->flag = 0;
++		owner->tlbid = tlbid;
++		owner->flag = enable;
+ 		owner->data = data;
+ 		owner->dev = dev;
+ 		dev_iommu_priv_set(dev, owner);
+ 	}
+ 
+-	return 0;
++	if (enable)
++		owner->tlbid_mask |= BIT(tlbid);
++
++	return iommu_fwspec_add_ids(dev, &tlbid, 1);
+ }
+ 
+ static irqreturn_t sunxi_iommu_irq(int irq, void *dev_id)
+@@ -1370,7 +1411,7 @@
+ 	.probe_device	    = sun55i_iommu_probe_device,
+ 	.probe_finalize = sun55i_iommu_probe_device_finalize,
+ 	.release_device	    = sun55i_iommu_release_device,
+-	.device_group	    = generic_device_group,
++	.device_group	    = generic_single_device_group,
+ 	.of_xlate	    = sun55i_iommu_of_xlate,
+ 	.owner		    = THIS_MODULE,
+ 	.default_domain_ops = &(const struct iommu_domain_ops) {
+@@ -1438,12 +1479,21 @@
+ 
+ 	sunxi_iommu->clk = of_clk_get_by_name(dev->of_node, "iommu");
+ 	if (IS_ERR(sunxi_iommu->clk)) {
++		ret = PTR_ERR(sunxi_iommu->clk);
+ 		sunxi_iommu->clk = NULL;
+ 		dev_dbg(dev, "Unable to find clock\n");
+-		ret = PTR_ERR(sunxi_iommu->clk); 
++		goto err_res;
++	}
++	ret = clk_prepare_enable(sunxi_iommu->clk);
++	if (ret)
++		goto err_res;
++
++	sunxi_iommu->bus_clk = devm_clk_get_optional_enabled(dev, "bus");
++	if (IS_ERR(sunxi_iommu->bus_clk)) {
++		ret = PTR_ERR(sunxi_iommu->bus_clk);
++		sunxi_iommu->bus_clk = NULL;
+ 		goto err_clk;
+ 	}
+-	clk_prepare_enable(sunxi_iommu->clk);
+ 
+ 	platform_set_drvdata(pdev, sunxi_iommu);
+ 	sunxi_iommu->dev = dev;
+@@ -1454,8 +1504,6 @@
+ 	if (sunxi_iommu->plat_data->version !=
+ 			sunxi_iommu_read(sunxi_iommu, IOMMU_VERSION_REG)) {
+ 		dev_err(dev, "iommu version mismatch, please check and reconfigure\n");
+-
+-		clk_disable_unprepare(sunxi_iommu->clk);
+ 		ret = -EINVAL;
+ 		goto err_clk;
+ 	}
+@@ -1465,9 +1513,15 @@
+ 				     dev_name(dev));
+ 	if (ret) {
+ 		dev_err(dev, "Failed to register iommu in sysfs\n");
+-		clk_disable_unprepare(sunxi_iommu->clk);
+ 		goto err_clk;
+ 	}
++
++	/* Registration can immediately allocate and attach a DMA domain. */
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		goto err_sysfs_remove;
++	sunxi_pgtable_set_dma_dev(dev);
++	INIT_LIST_HEAD(&sunxi_iommu->rsv_list);
+ 
+ 	ret = iommu_device_register(&sunxi_iommu->iommu, &sunxi_iommu_ops, dev);
+ 	if (ret) {
+@@ -1475,9 +1529,8 @@
+ 		goto err_sysfs_remove; 
+ 	}
+ 
+-	INIT_LIST_HEAD(&sunxi_iommu->rsv_list);
+ 	__init_reserve_mem(sunxi_iommu);
+-	
++
+ 	sunxi_iommu->identity_domain = sun55i_iommu_domain_alloc_paging(&pdev->dev);
+ 	if (!sunxi_iommu->identity_domain) {
+ 		dev_err(dev, "Failed to allocate identity domain\n");
+@@ -1500,11 +1553,6 @@
+ 					&phys, size);
+ 			}
+ 		}
+-	}
+-
+-	if (!dma_dev) {
+-		dma_dev = &pdev->dev;
+-		sunxi_pgtable_set_dma_dev(dma_dev);
+ 	}
+ 
+ 	return 0;
+@@ -1545,7 +1593,10 @@
+ 
+ static int sun55i_iommu_suspend(struct device *dev)
+ {
+-	clk_disable_unprepare(global_iommu_dev->clk);
++	struct sunxi_iommu_dev *iommu = dev_get_drvdata(dev);
++
++	clk_disable_unprepare(iommu->bus_clk);
++	clk_disable_unprepare(iommu->clk);
+ 
+ 	return 0;
+ }
+@@ -1553,10 +1604,18 @@
+ static int sun55i_iommu_resume(struct device *dev)
+ {
+ 	struct sunxi_iommu_dev *iommu = dev_get_drvdata(dev);
+-
+-	clk_prepare_enable(iommu->clk);
+-
+-	return sun55i_iommu_hw_init(iommu, NULL);
++	int ret;
++
++	ret = clk_prepare_enable(iommu->clk);
++	if (ret)
++		return ret;
++	ret = clk_prepare_enable(iommu->bus_clk);
++	if (ret) {
++		clk_disable_unprepare(iommu->clk);
++		return ret;
++	}
++
++	return sun55i_iommu_hw_init(iommu, iommu->debug_domain);
+ }
+ 
+ static const struct dev_pm_ops sunxi_iommu_pm_ops = {
+@@ -1566,8 +1625,8 @@
+ 
+ static const struct sunxi_iommu_plat_data iommu_v15_sun55iw3_data = {
+ 	.version = 0x15,
+-	/* disable preftech to test display rcq bug */
+-	.tlb_prefetch = 0x30000,
++	/* Enable per-master prefetch (0..6) with valid-only guard (bits 16..17). */
++	.tlb_prefetch = 0x3007f,
+ 	.tlb_invalid_mode = 0x1,
+ 	.ptw_invalid_mode = 0x1,
+ 	.master = {"ISP", "CSI", "VE0", "VE1", "G2D", "DE",
+
+diff --git a/drivers/iommu/sun55i-iommu-pgtable.c b/drivers/iommu/sun55i-iommu-pgtable.c
+index 111111111111..222222222222 100644
+--- a/drivers/iommu/sun55i-iommu-pgtable.c
++++ b/drivers/iommu/sun55i-iommu-pgtable.c
+@@ -99,6 +99,10 @@
+ 		pr_err("%s, %d, kmalloc failed!\n", __func__, __LINE__);
+ 		return 0;
+ 	}
++	if (sunxi_pgtable_params.dma_dev)
++		dma_sync_single_for_device(sunxi_pgtable_params.dma_dev,
++					   virt_to_phys(pent), PT_SIZE,
++					   DMA_TO_DEVICE);
+ 	dma_sync_single_for_cpu(sunxi_pgtable_params.dma_dev,
+ 				virt_to_phys(sent), sizeof(*sent),
+ 				DMA_TO_DEVICE);
+@@ -132,7 +136,9 @@
+ 				    int prot)
+ {
+ 	u32 *dent;
+-	for (; iova_start <= iova_end; iova_start += SPD_SIZE) {
++	/* A short, unaligned range can touch two second-level tables. */
++	iova_start &= IOMMU_PD_MASK;
++	for (; iova_start < iova_end; iova_start += SPD_SIZE) {
+ 		dent = iopde_offset(pgtable, iova_start);
+ 		if (!IS_VALID(*dent) && !sunxi_alloc_iopte(dent, prot)) {
+ 			return -ENOMEM;
+@@ -283,11 +289,15 @@
+ unsigned int *sunxi_pgtable_alloc(void)
+ {
+ 	unsigned int *pgtable;
+-	pgtable = (unsigned int *)__get_free_pages(GFP_KERNEL,
++	pgtable = (unsigned int *)__get_free_pages(GFP_KERNEL | GFP_DMA32,
+ 						   get_order(PD_SIZE));
+ 
+ 	if (pgtable != NULL) {
+ 		memset(pgtable, 0, PD_SIZE);
++		if (sunxi_pgtable_params.dma_dev)
++			dma_sync_single_for_device(sunxi_pgtable_params.dma_dev,
++						   virt_to_phys(pgtable), PD_SIZE,
++						   DMA_TO_DEVICE);
+ 	}
+ 	sunxi_pgtable_params.pgtable = pgtable;
+ 	return pgtable;
+@@ -450,7 +460,7 @@
+ {
+ 	struct kmem_cache *cache;
+ 	cache = kmem_cache_create("sunxi-iopte-cache", PT_SIZE, PT_SIZE,
+-				  SLAB_HWCACHE_ALIGN, NULL);
++				  SLAB_HWCACHE_ALIGN | SLAB_CACHE_DMA32, NULL);
+ 	sunxi_pgtable_params.iopte_cache = cache;
+ 	return cache;
+ }
+-- 
+Armbian
