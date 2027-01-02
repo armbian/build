@@ -8,7 +8,6 @@ BOOTCONFIG="orangepi_prime_defconfig"
 DEFAULT_OVERLAYS="analog-codec"
 KERNEL_TARGET="current,edge,legacy"
 KERNEL_TEST_TARGET="current"
-FULL_DESKTOP="yes"
 CRUSTCONFIG="h5_defconfig"
 
 function post_config_uboot_target__extra_configs_for_orangepi_prime() {

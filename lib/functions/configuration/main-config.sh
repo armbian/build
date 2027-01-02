@@ -192,7 +192,7 @@ function do_main_configuration() {
 		if [[ -z $CRYPTROOT_PASSPHRASE ]] && [[ -z $CRYPTROOT_AUTOUNLOCK ]]; then # a passphrase is mandatory if rootfs encryption is enabled, unless CRYPTROOT_AUTOUNLOCK is wanted
 			exit_with_error "Root encryption is enabled but CRYPTROOT_PASSPHRASE or CRYPTROOT_AUTOUNLOCK is not set"
 		fi
-		[[ -z $CRYPTROOT_MAPPER ]] && CRYPTROOT_MAPPER="armbian-root" # Global to the host: parallel builds wait for it
+		[[ -z $CRYPTROOT_MAPPER ]] && CRYPTROOT_MAPPER="armbian-root" # Name in the image. The build opens it as ${CRYPTROOT_MAPPER}-<build id>.
 		[[ -z $CRYPTROOT_SSH_UNLOCK ]] && CRYPTROOT_SSH_UNLOCK=yes
 		[[ -z $CRYPTROOT_SSH_UNLOCK_PORT ]] && CRYPTROOT_SSH_UNLOCK_PORT=2022
 		# Default to pdkdf2, this used to be the default with cryptroot <= 2.0, however
@@ -347,6 +347,8 @@ function do_main_configuration() {
 	[[ -z $EXTRA_BSP_NAME ]] && EXTRA_BSP_NAME=""
 	[[ -z $EXTRA_ROOTFS_MIB_SIZE ]] && EXTRA_ROOTFS_MIB_SIZE=0
 	[[ -z $CONSOLE_AUTOLOGIN ]] && CONSOLE_AUTOLOGIN="yes"
+	[[ -z $IMAGE_ONLINE_LOOKUPS ]] && IMAGE_ONLINE_LOOKUPS="yes" # "no": in the image, Armbian's scripts ask no external server on their own. The build itself: see OFFLINE_WORK
+	[[ "${IMAGE_ONLINE_LOOKUPS}" =~ ^(yes|no)$ ]] || exit_with_error "IMAGE_ONLINE_LOOKUPS must be yes or no" "${IMAGE_ONLINE_LOOKUPS}"
 
 	# single ext4 partition is the default and preferred configuration
 	#BOOTFS_TYPE=''
@@ -356,9 +358,9 @@ function do_main_configuration() {
 	###
 	source_family_config_and_arch
 
-	if [[ "$HAS_VIDEO_OUTPUT" == "no" ]]; then
+	if [[ "$DESKTOP_SUPPORT" == "no" ]]; then
 		PLYMOUTH="no"
-		[[ $BUILD_DESKTOP != "no" ]] && exit_with_error "HAS_VIDEO_OUTPUT is set to no. So we shouldn't build desktop environment"
+		[[ $BUILD_DESKTOP != "no" ]] && exit_with_error "Board '${BOARD}' has DESKTOP_SUPPORT=no: no desktop images"
 	fi
 
 	# Kernel security fixes that stable does not carry yet, from armbian/cve. Off until proven reliable; KERNEL_CVE_PATCHES=yes enables them.
@@ -371,10 +373,12 @@ function do_main_configuration() {
 
 	declare -g KERNEL_CVE_PATCHES="${KERNEL_CVE_PATCHES:-"no"}"
 	declare -g KERNEL_CVE_SERIES="${KERNEL_CVE_SERIES:-"6.18 7.3"}"
+	# Test only: KERNEL_CVE_FORCE=yes applies the series to vendor kernels and to any kernel commit.
+	declare -g KERNEL_CVE_FORCE="${KERNEL_CVE_FORCE:-"no"}"
 	if [[ "${KERNEL_CVE_PATCHES}" == "yes" ]]; then
 		if [[ " ${KERNEL_CVE_SERIES} " != *" ${KERNEL_MAJOR_MINOR} "* ]]; then
 			display_alert "Kernel CVE fixes" "no CVE patches for kernel ${KERNEL_MAJOR_MINOR:-"unknown"}, only for ${KERNEL_CVE_SERIES}" "wrn"
-		elif [[ -n "${KERNELSOURCE}" && "${KERNELSOURCE}" != "${MAINLINE_KERNEL_SOURCE}" ]]; then
+		elif [[ -n "${KERNELSOURCE}" && "${KERNELSOURCE}" != "${MAINLINE_KERNEL_SOURCE}" && "${KERNEL_CVE_FORCE}" != "yes" ]]; then
 			display_alert "Kernel CVE fixes" "no CVE patches for vendor kernel ${KERNELSOURCE}" "wrn"
 		else
 			enable_extension "kernel-cve-patches"

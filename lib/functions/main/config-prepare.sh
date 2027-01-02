@@ -134,6 +134,9 @@ function config_source_board_file() {
 
 	track_general_config_variables "after sourcing board"
 
+	# HAS_VIDEO_OUTPUT is removed. Stop, so that a board does not get desktop images by mistake.
+	[[ -n "${HAS_VIDEO_OUTPUT}" ]] && exit_with_error "HAS_VIDEO_OUTPUT is removed: use DESKTOP_SUPPORT=\"no\" for boards without desktop images, or remove it"
+
 	# this is (100%?) rewritten by family config!
 	# answer: this defaults LINUXFAMILY to BOARDFAMILY. that... shouldn't happen, extensions might change it too.
 	# @TODO: better to check for empty after sourcing family config and running extensions, *warning about it*, and only then default to BOARDFAMILY.

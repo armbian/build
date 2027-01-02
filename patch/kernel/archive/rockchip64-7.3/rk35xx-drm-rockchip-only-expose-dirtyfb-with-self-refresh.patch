@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Yusuf=20Mira=C3=A7=20=C3=9Cz=C3=BCmc=C3=BCler?=
+ <ymiracuzumculer@gmail.com>
+Date: Thu, 17 Dec 2026 21:37:47 +0300
+Subject: [PATCH] drm/rockchip: Only expose dirtyfb when self refresh is used
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Commit 6c83ca795f2c ("drm/rockchip: Use dirtyfb helper") made DIRTYFB
+go through drm_atomic_helper_dirtyfb() so that frontbuffer rendering
+wakes up panels using self refresh (VOP with analogix eDP PSR on
+RK3399). The helper does a blocking atomic commit that waits for the
+next vblank.
+
+VOP2 (RK3568/RK3588) never initialises the self refresh helpers, so on
+those SoCs the hook only adds latency: the Xorg modesetting driver
+calls DIRTYFB from its block handler after every damaged frame, and
+each call blocks the X server until the next vblank. On an Orange Pi 5
+(RK3588S, HDMI 1920x1080@60, Xorg 21.1.16 modesetting with glamor on
+Mali-G610) sampling the X server's /proc state every 10 ms while
+dragging a window for 20 s gave:
+
+                                  hook present    hook not exposed
+  time in D state (wait_for_vblanks)  88-91 %         0 %
+  longest uninterrupted wait          ~1000 ms        0 ms
+  waits longer than 30 ms             >15             0
+
+The hook causes the same waits with glamor disabled, so this is not a
+GPU issue. The visible result is stuttering window moves, which are
+smooth without it.
+
+Only expose .dirty when at least one CRTC of the device uses self
+refresh. Without it, DIRTYFB returns -ENOSYS and the modesetting driver
+disables dirty updates ("Disabling kernel dirty updates, not
+required."), which is the correct behaviour for continuously scanned
+out displays. Devices whose CRTCs use self refresh keep the current
+behaviour.
+
+A similar unconditional removal was proposed for RK3399 in 2021 by Toni
+Spets; this version keeps dirtyfb where self refresh needs it.
+
+The cause was tracked down, and the code and this changelog were
+drafted, with the help of an AI assistant (Claude). The measurements
+were taken by me on real hardware.
+
+Fixes: 6c83ca795f2c ("drm/rockchip: Use dirtyfb helper")
+Signed-off-by: Yusuf Miraç Üzümcüler <ymiracuzumculer@gmail.com>
+---
+Notes:
+- Applies cleanly to mainline. Not tested on RK3399 (no hardware), where
+  the VOP CRTCs init the self refresh helpers, so .dirty should still be
+  exposed and behaviour should be unchanged.
+- I can share the measurement script if useful.
+
+ drivers/gpu/drm/rockchip/rockchip_drm_fb.c | 27 +++++++++++++++++++++-
+ 1 file changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/rockchip/rockchip_drm_fb.c b/drivers/gpu/drm/rockchip/rockchip_drm_fb.c
+index 45588b7..028d649 100644
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_fb.c
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_fb.c
+@@ -24,6 +24,29 @@ static const struct drm_framebuffer_funcs rockchip_drm_fb_funcs = {
+ 	.dirty	       = drm_atomic_helper_dirtyfb,
+ };
+ 
++/*
++ * Without self refresh nothing has to be woken up on DIRTYFB: the CRTC
++ * scans out the framebuffer continuously. Don't expose .dirty in that
++ * case, otherwise every DIRTYFB call from userspace (the Xorg modesetting
++ * driver issues one after each damaged frame) becomes a blocking atomic
++ * commit that waits for the next vblank.
++ */
++static const struct drm_framebuffer_funcs rockchip_drm_fb_funcs_no_dirty = {
++	.destroy       = drm_gem_fb_destroy,
++	.create_handle = drm_gem_fb_create_handle,
++};
++
++static bool rockchip_drm_needs_dirtyfb(struct drm_device *dev)
++{
++	struct drm_crtc *crtc;
++
++	drm_for_each_crtc(crtc, dev)
++		if (crtc->self_refresh_data)
++			return true;
++
++	return false;
++}
++
+ static const struct drm_mode_config_helper_funcs rockchip_mode_config_helpers = {
+ 	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
+ };
+@@ -42,7 +65,9 @@ rockchip_fb_create(struct drm_device *dev, struct drm_file *file,
+ 
+ 	ret = drm_gem_fb_init_with_funcs(dev, &afbc_fb->base,
+ 					 file, info, mode_cmd,
+-					 &rockchip_drm_fb_funcs);
++					 rockchip_drm_needs_dirtyfb(dev) ?
++					 &rockchip_drm_fb_funcs :
++					 &rockchip_drm_fb_funcs_no_dirty);
+ 	if (ret) {
+ 		kfree(afbc_fb);
+ 		return ERR_PTR(ret);
+-- 
+2.47.3
+

@@ -1,0 +1,2189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ondrej Jirman <megi@xff.cz>
+Date: Sun, 27 Dec 2026 13:35:22 +0100
+Subject: usb: typec: anx7688: Add driver for ANX7688 USB-C HDMI bridge
+
+The ANX7688 is the PinePhone's USB-C controller and HDMI to DisplayPort
+bridge. Its microcontroller runs a firmware from the chip's EEPROM. This
+driver is for the free firmware from https://xff.cz/git/anx7688/, which does
+Type-C, USB PD and DisplayPort without any configuration, and tells what it
+does in three registers: the state of the port, the current limit, and
+requests.
+
+The driver:
+
+- looks for the firmware's record in the EEPROM at probe, and flashes the
+  firmware file if that isn't what the chip has, or if it doesn't start. The
+  record is written last and cleared first, so an EEPROM that has it has all
+  of the firmware. Everything written is read back. The record is 64 bytes
+  before the end of the EEPROM, whatever the size of the firmware, and in the
+  file it is found by its magic. It only counts if the firmware that runs has
+  the same version, because other drivers flash without clearing it.
+- powers the chip while a cable is plugged in, and restarts it if the
+  firmware's heartbeat stops
+- follows the state: VBUS regulator, USB data role, HDMI HPD through extcon,
+  and the PMIC's input current limit. What fails is tried again.
+- asks the firmware for power role swaps on behalf of the typec class
+- prints the log of the firmware's debug build
+
+The firmware is made for a board. So, as with brcmfmac and btbcm, the name of
+the file has a compatible of the device tree's root node in it, for example
+anx7688.pine64,pinephone.bin. All of the root node's compatibles are tried, the
+most specific first. Unlike with those drivers there is no fallback to a name
+without a board, because a firmware for another board could switch VBUS the
+wrong way. Other files can be flashed by their name, through flash_eeprom in
+sysfs.
+
+DEBUG is defined, so that reports from users come with a line for each
+change of the port's state.
+
+Tested on a PinePhone 1.0 and 1.2: chargers with and without PD, docks with a
+monitor, power role swaps, USB devices, and suspend.
+
+Signed-off-by: Ondrej Jirman <megi@xff.cz>
+---
+ drivers/usb/typec/Kconfig   |   19 +
+ drivers/usb/typec/Makefile  |    1 +
+ drivers/usb/typec/anx7688.c | 2089 ++++++++++
+ 3 files changed, 2109 insertions(+)
+
+diff --git a/drivers/usb/typec/Kconfig b/drivers/usb/typec/Kconfig
+index 111111111111..222222222222 100644
+--- a/drivers/usb/typec/Kconfig
++++ b/drivers/usb/typec/Kconfig
+@@ -64,6 +64,25 @@ config TYPEC_ANX7411
+ 	  If you choose to build this driver as a dynamically linked module, the
+ 	  module will be called anx7411.ko.
+ 
++config TYPEC_ANX7688
++	tristate "Analogix ANX7688 Type-C DRP Port controller and mux driver"
++	depends on I2C
++	depends on USB_ROLE_SWITCH
++	select REGMAP_I2C
++	help
++	  Say Y or M here if your system has Analogix ANX7688 Type-C Bridge
++	  controller, which is the case for the PinePhone.
++
++	  The driver needs the free firmware from
++	  https://xff.cz/git/anx7688/ in the chip's EEPROM.  When it starts,
++	  the driver looks for the firmware file of the board, such as
++	  anx7688.pine64,pinephone.bin, and FLASHES that file if the EEPROM
++	  has something else.  If the driver is built in, add the file to
++	  EXTRA_FIRMWARE.
++
++	  If you choose to build this driver as a dynamically linked module, the
++	  module will be called anx7688.ko.
++
+ config TYPEC_RT1719
+ 	tristate "Richtek RT1719 Sink Only Type-C controller driver"
+ 	depends on USB_ROLE_SWITCH || !USB_ROLE_SWITCH
+diff --git a/drivers/usb/typec/Makefile b/drivers/usb/typec/Makefile
+index 111111111111..222222222222 100644
+--- a/drivers/usb/typec/Makefile
++++ b/drivers/usb/typec/Makefile
+@@ -7,6 +7,7 @@ obj-$(CONFIG_TYPEC_TCPM)	+= tcpm/
+ obj-$(CONFIG_TYPEC_UCSI)	+= ucsi/
+ obj-$(CONFIG_TYPEC_TPS6598X)	+= tipd/
+ obj-$(CONFIG_TYPEC_ANX7411)	+= anx7411.o
++obj-$(CONFIG_TYPEC_ANX7688)	+= anx7688.o
+ obj-$(CONFIG_TYPEC_HD3SS3220)	+= hd3ss3220.o
+ obj-$(CONFIG_TYPEC_STUSB160X) 	+= stusb160x.o
+ obj-$(CONFIG_TYPEC_RT1719)	+= rt1719.o
+diff --git a/drivers/usb/typec/anx7688.c b/drivers/usb/typec/anx7688.c
+new file mode 100644
+index 000000000000..111111111111
+--- /dev/null
++++ b/drivers/usb/typec/anx7688.c
+@@ -0,0 +1,2089 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ANX7688 USB-C HDMI bridge/PD driver
++ *
++ * The ANX7688 has a microcontroller (OCM, on-chip microcontroller), which runs
++ * a firmware from the chip's EEPROM.  This driver works with the free firmware
++ * from https://xff.cz/git/anx7688/ and with no other.
++ *
++ * How this works:
++ * - the firmware is made for a board, so its file has the board's compatible in
++ *   the name: anx7688.pine64,pinephone.bin
++ * - at probe the driver looks for the record of that file in the ANX7688's
++ *   EEPROM, and flashes the file if the record isn't there
++ * - the driver powers the ANX7688 up when a cable is plugged in, and down
++ *   when it is unplugged
++ * - the firmware does all of Type-C, USB PD and DisplayPort by itself.  It
++ *   needs no configuration, so source-caps and sink-caps from the device tree
++ *   are not used
++ * - it publishes the state of the port in three registers, and raises the
++ *   software interrupt when they change
++ * - the driver follows that state: it switches the VBUS regulator, the data
++ *   role of the USB phy, HDMI HPD (via extcon) and the PMIC's input current
++ *   limit
++ */
++
++/* on by default: reports from users are worth more with it */
++#define DEBUG
++
++#include <linux/ctype.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/extcon-provider.h>
++#include <linux/firmware.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/iopoll.h>
++#include <linux/irqreturn.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/seq_file.h>
++#include <linux/sizes.h>
++#include <linux/string.h>
++#include <linux/usb/role.h>
++#include <linux/usb/typec.h>
++
++/* firmware regs */
++
++#define ANX7688_REG_EEPROM_LOAD_STATUS0 0x12
++#define ANX7688_REG_FW_VERSION1         0x15
++#define ANX7688_REG_FW_VERSION0         0x16
++
++#define ANX7688_EEPROM_FW_LOADED	0x01
++
++/* the first part of the file, which the chip loads by itself */
++#define ANX7688_FW_BOOT_SIZE            0x800
++
++/* enough for "anx7688.BOARD.bin" */
++#define ANX7688_FW_NAME_SIZE            96
++
++/* where a firmware file goes; the driver never writes the fuses before it */
++#define ANX7688_EEPROM_FW               0x10
++#define ANX7688_EEPROM_SIZE             SZ_64K
++
++/*
++ * The firmware's record, one page: "ANXF", the two bytes of FW_VERSION1 and 0,
++ * two zeros, and copies of the CRCs of the two segments, which tell builds of
++ * one version apart.  The chip doesn't load the record, and checks the CRCs at
++ * the end of the segments, not these.
++ *
++ * It is the last page of a firmware file, but has a fixed place in the EEPROM,
++ * which doesn't depend on the size of the firmware.  It is written after
++ * everything else, and cleared before that, so an EEPROM that has it has the
++ * whole firmware.
++ */
++#define ANX7688_EEPROM_RECORD           (ANX7688_EEPROM_SIZE - 64)
++#define ANX7688_FW_RECORD_SIZE          16
++#define ANX7688_FW_RECORD_MAGIC         "ANXF"
++
++/*
++ * CTRL, STATE and ILIM are read in one transfer on each soft interrupt, after
++ * its latch is cleared.  STATE and ILIM are 0 while nothing is attached.  BEAT
++ * changes every half a second while the firmware runs.
++ *
++ * FW_VERSION1 is 0x80 + the version of this interface.  Without bit 7 it is
++ * another firmware.
++ */
++#define ANX7688_FW_INTERFACE            (0x80 | 1)
++#define ANX7688_REG_BEAT                0x14
++#define ANX7688_REG_CTRL                0x28
++#define ANX7688_CTRL_PR_SWAP            BIT(0) /* set by us, cleared when over */
++#define ANX7688_REG_STATE               0x29
++#define ANX7688_STATE_ATTACHED          BIT(0)
++#define ANX7688_STATE_VBUS_OUT          BIT(1) /* we source VBUS */
++#define ANX7688_STATE_HOST              BIT(2)
++#define ANX7688_STATE_PD                BIT(3) /* explicit PD contract */
++#define ANX7688_STATE_HPD               BIT(4) /* a monitor, its EDID ready */
++#define ANX7688_REG_ILIM                0x2a   /* 50 mA units, 0 = default */
++
++/* tcpc regs */
++
++#define ANX7688_TCPC_REG_VENDOR_ID0     0x00
++#define ANX7688_VENDOR_ID               0x1f29
++
++/* hw regs */
++
++#define ANX7688_REG_IRQ_EXT_SOURCE2     0x4f
++
++#define ANX7688_IRQ2_SOFT_INT           BIT(2)
++
++#define ANX7688_REG_USBC_RESET_CTRL		0x05
++#define ANX7688_USBC_RESET_CTRL_OCM_RESET	BIT(4)
++
++static const char * const anx7688_supply_names[] = {
++	"avdd33",
++	"avdd18",
++	"dvdd18",
++	"avdd10",
++	"dvdd10",
++	"i2c",
++	"hdmi_vt",
++
++	/*
++	 * Power for the VCONN1/VCONN2 switches.  Always on, because leakage
++	 * through its charge pump disturbs cabledet otherwise (PinePhone 1.2a).
++	 */
++	"vconn",
++	"vbus", // vbus power
++};
++
++#define ANX7688_NUM_SUPPLIES ARRAY_SIZE(anx7688_supply_names)
++#define ANX7688_NUM_ALWAYS_ON_SUPPLIES (ANX7688_NUM_SUPPLIES - 1)
++
++#define ANX7688_I2C_INDEX (ANX7688_NUM_SUPPLIES - 4)
++#define ANX7688_VBUS_INDEX (ANX7688_NUM_SUPPLIES - 1)
++
++enum {
++	ANX7688_F_POWERED,
++	ANX7688_F_CONNECTED,
++	ANX7688_F_FW_FAILED,
++	ANX7688_F_RESET_PENDING,
++};
++
++struct anx7688 {
++	struct device *dev;
++	struct i2c_client *client;
++	struct regmap *regmap;
++	struct regmap *regmap_tcpc;
++	struct regulator_bulk_data supplies[ANX7688_NUM_SUPPLIES];
++	bool i2c_supply_off; // for suspend
++	struct power_supply *vbus_in_supply;
++	struct notifier_block vbus_in_nb;
++	bool vbus_in_on;
++	int input_current_limit; // mA, 0 = default, -1 = unknown
++	struct gpio_desc *gpio_enable;
++	struct gpio_desc *gpio_reset;
++	struct gpio_desc *gpio_cabledet;
++	int irq_cabledet;
++
++	unsigned long flags[1];
++
++	struct delayed_work work;
++
++	struct mutex lock;
++	bool vbus_on;
++
++	struct typec_port *port;
++	struct typec_partner *partner;
++	struct usb_role_switch *role_sw;
++	int pwr_role, data_role;
++	enum usb_role usb_role;
++
++	/* for HDMI HPD */
++	struct extcon_dev *extcon;
++	int last_extcon_state;
++	int hpd;
++	struct work_struct hpd_work;
++
++	/* the firmware's interface */
++	bool fw_log;
++	char log_line[100];
++	unsigned log_len;
++	u8 ctrl;
++	int last_state;
++	int logged_state;
++	int last_beat;
++	unsigned long beat_time;
++	int limit_set; // uA, as read back, -1 = unknown
++	wait_queue_head_t ctrl_wq;
++};
++
++static int anx7688_update_state(struct anx7688 *anx7688);
++
++static const unsigned int anx7688_extcon_cable[] = {
++	EXTCON_DISP_HDMI,
++	EXTCON_NONE,
++};
++
++/*
++ * The workqueue is frozen during suspend, so that the work doesn't run while
++ * the I2C bus has no power, whoever queues it.
++ */
++static void anx7688_queue_work(struct anx7688 *anx7688, unsigned long delay)
++{
++	mod_delayed_work(system_freezable_wq, &anx7688->work, delay);
++}
++
++/* No cache: the chip loses its registers whenever it is powered off. */
++static const struct regmap_config anx7688_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = 0xff,
++};
++
++/* anx7688_power_disable() ends this, also when it fails. */
++static int anx7688_power_enable(struct anx7688 *anx7688)
++{
++	int ret;
++
++	set_bit(ANX7688_F_POWERED, anx7688->flags);
++
++	ret = gpiod_set_value(anx7688->gpio_reset, 1);
++	if (ret)
++		goto err;
++
++	ret = gpiod_set_value(anx7688->gpio_enable, 1);
++	if (ret)
++		goto err;
++
++	/* wait for power to stabilize and release reset */
++	msleep(10);
++	ret = gpiod_set_value(anx7688->gpio_reset, 0);
++	if (ret)
++		goto err;
++	udelay(2);
++
++	return 0;
++
++err:
++	dev_err(anx7688->dev, "failed to power the chip up (%d)\n", ret);
++	return ret;
++}
++
++static void anx7688_power_disable(struct anx7688 *anx7688)
++{
++	int ret, err;
++
++	ret = gpiod_set_value(anx7688->gpio_reset, 1);
++	msleep(5);
++	err = gpiod_set_value(anx7688->gpio_enable, 0);
++	if (ret || err)
++		dev_err(anx7688->dev, "failed to power the chip down (%d)\n",
++			ret ?: err);
++
++	clear_bit(ANX7688_F_POWERED, anx7688->flags);
++}
++
++/*
++ * Wait until the firmware runs, and read its version.  Returns 1 if it does, 0
++ * if there is none that works, and an error if the chip can't be read.
++ */
++static int anx7688_wait_firmware(struct anx7688 *anx7688, u8 fw[2])
++{
++	unsigned int val, eeprom;
++	u8 status[4];
++	int ret, err;
++
++	/*
++	 * The chip loads the firmware from its EEPROM at 37 KB/s, which takes
++	 * 0.4 to 0.5 s; it may not answer at first.
++	 */
++	err = read_poll_timeout(regmap_read, ret,
++				!ret && (val & ANX7688_EEPROM_FW_LOADED),
++				5000, 1500000, false, anx7688->regmap,
++				ANX7688_REG_EEPROM_LOAD_STATUS0, &val);
++
++	/* that says nothing about the firmware */
++	if (ret) {
++		dev_err(anx7688->dev, "the chip doesn't answer (%d)\n", ret);
++		return ret;
++	}
++
++	if (err) {
++		/* 0x13: how far the firmware's bootloader got (51, 52, 53) */
++		ret = regmap_bulk_read(anx7688->regmap, 0x11, status, sizeof(status));
++		if (!ret)
++			ret = regmap_read(anx7688->regmap, 0x7f, &eeprom);
++		if (ret) {
++			dev_err(anx7688->dev, "failed to read the load status (%d)\n", ret);
++			return ret;
++		}
++		dev_err(anx7688->dev, "the firmware doesn't start, it may have to be flashed (0x11-0x14: %*ph, 0x7f: %02x)\n",
++			(int)sizeof(status), status, eeprom);
++		return 0;
++	}
++
++	ret = regmap_bulk_read(anx7688->regmap, ANX7688_REG_FW_VERSION1, fw, 2);
++	if (ret) {
++		dev_err(anx7688->dev, "failed to read firmware version (%d)\n", ret);
++		return ret;
++	}
++
++	return 1;
++}
++
++static int anx7688_set_vbus(struct anx7688 *anx7688, bool vbus_on)
++{
++	int ret;
++
++	if (anx7688->vbus_on == vbus_on)
++		return 0;
++
++	if (vbus_on) {
++		ret = regulator_enable(anx7688->supplies[ANX7688_VBUS_INDEX].consumer);
++		if (ret) {
++			dev_err(anx7688->dev, "failed to enable vbus\n");
++			return ret;
++		}
++	} else {
++		ret = regulator_disable(anx7688->supplies[ANX7688_VBUS_INDEX].consumer);
++		if (ret) {
++			dev_err(anx7688->dev, "failed to disable vbus\n");
++			/*
++			 * If it is off and only its supply isn't, ours is
++			 * done: another disable would be one too many.
++			 */
++			if (regulator_is_enabled(anx7688->supplies[ANX7688_VBUS_INDEX].consumer))
++				return ret;
++		}
++	}
++
++	anx7688->pwr_role = vbus_on ? TYPEC_SOURCE : TYPEC_SINK;
++	typec_set_pwr_role(anx7688->port, anx7688->pwr_role);
++	anx7688->vbus_on = vbus_on;
++	return 0;
++}
++
++static int anx7688_set_current_limit(struct anx7688 *anx7688, int limit)
++{
++	union power_supply_propval val = { .intval = limit * 1000 };
++	int ret;
++
++	ret = power_supply_set_property(anx7688->vbus_in_supply,
++					POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++					&val);
++	if (ret) {
++		dev_err(anx7688->dev, "failed to set vbus_in current to %d mA\n",
++			limit);
++		return ret;
++	}
++
++	/* what the PMIC made of it, for anx7688_check_current_limit() */
++	ret = power_supply_get_property(anx7688->vbus_in_supply,
++					POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++					&val);
++	if (ret)
++		dev_err(anx7688->dev, "failed to read vbus_in current limit back (%d)\n",
++			ret);
++	anx7688->limit_set = ret ? -1 : val.intval;
++	return 0;
++}
++
++static int anx7688_set_vbus_in(struct anx7688 *anx7688, bool on)
++{
++	union power_supply_propval val = { .intval = on };
++	int ret;
++
++	ret = power_supply_set_property(anx7688->vbus_in_supply,
++					POWER_SUPPLY_PROP_ONLINE, &val);
++	if (ret) {
++		dev_err(anx7688->dev, "failed to %s vbus_in (%d)\n",
++			on ? "enable" : "disable", ret);
++		return ret;
++	}
++
++	anx7688->vbus_in_on = on;
++	return 0;
++}
++
++/*
++ * Put what the port controls outside of the chip into the state for no cable.
++ * If some of it fails, all of it is done again: by the work while there is no
++ * cable, or by the next connect.
++ */
++static void anx7688_reset_port(struct anx7688 *anx7688)
++{
++	bool failed = false;
++	int ret;
++
++	if (anx7688_set_vbus(anx7688, false))
++		failed = true;
++
++	ret = usb_role_switch_set_role(anx7688->role_sw, USB_ROLE_NONE);
++	if (ret) {
++		dev_err(anx7688->dev, "failed to reset the usb role (%d)\n", ret);
++		failed = true;
++	} else {
++		anx7688->usb_role = USB_ROLE_NONE;
++	}
++
++	/* with an unknown limit, anx7688_update_state() sets it in any case */
++	ret = anx7688_set_current_limit(anx7688, 500);
++	anx7688->input_current_limit = ret ? -1 : 0;
++	if (ret)
++		failed = true;
++
++	if (anx7688_set_vbus_in(anx7688, false))
++		failed = true;
++
++	assign_bit(ANX7688_F_RESET_PENDING, anx7688->flags, failed);
++}
++
++static void anx7688_connect(struct anx7688 *anx7688)
++{
++	int ret;
++	u8 fw[2];
++
++	if (test_bit(ANX7688_F_RESET_PENDING, anx7688->flags)) {
++		anx7688_reset_port(anx7688);
++
++		/* the partner may supply VBUS, too; the work tries again */
++		if (anx7688->vbus_on)
++			return;
++	}
++
++	/*
++	 * Turn on the VBUS power path right away; the 500 mA safe default
++	 * input current limit was set on disconnect.  Onlining the path
++	 * (re)triggers the PMIC's BC1.2 detection which drives D+/D-.  Done
++	 * later, it would land in the middle of an established USB gadget
++	 * session, and the host would see a disconnect/reconnect.  Only if it
++	 * fails, anx7688_poll_state() does it later: the phone has to charge.
++	 */
++	anx7688_set_vbus_in(anx7688, true);
++
++	msleep(10);
++	ret = anx7688_power_enable(anx7688);
++	if (ret)
++		goto err_poweroff;
++
++	ret = anx7688_wait_firmware(anx7688, fw);
++	if (ret < 0)
++		goto err_poweroff;
++	if (!ret) {
++		set_bit(ANX7688_F_FW_FAILED, anx7688->flags);
++		goto err_poweroff;
++	}
++
++	if (fw[0] != ANX7688_FW_INTERFACE) {
++		set_bit(ANX7688_F_FW_FAILED, anx7688->flags);
++		dev_err(anx7688->dev, "can't work with firmware 0x%02x%02x, only with 0x%02xxx\n",
++			fw[0], fw[1], ANX7688_FW_INTERFACE);
++		goto err_poweroff;
++	}
++
++	dev_dbg(anx7688->dev, "plugged in, firmware 0x%02x%02x runs\n",
++		fw[0], fw[1]);
++
++	/* the debug build has a log for us */
++	anx7688->fw_log = fw[1] & BIT(7);
++
++	set_bit(ANX7688_F_CONNECTED, anx7688->flags);
++	anx7688->ctrl = 0;
++	anx7688->last_state = -1;
++	anx7688->logged_state = 0;
++	anx7688->last_beat = -1;
++	anx7688->log_len = 0;
++	anx7688->beat_time = jiffies;
++	anx7688->limit_set = 0;
++
++	/* what fails here, the work tries again */
++	anx7688_update_state(anx7688);
++	return;
++
++err_poweroff:
++	anx7688_power_disable(anx7688);
++}
++
++/*
++ * The HDMI bridge's notifier reads the EDID and may set a mode, all before
++ * extcon_set_state_sync() returns.  VBUS must not wait for that, so it is
++ * done outside of the lock.  It can take long, so the workqueue is an unbound
++ * one.
++ */
++static void anx7688_hpd_work(struct work_struct *work)
++{
++	struct anx7688 *anx7688 = container_of(work, struct anx7688, hpd_work);
++	int state = READ_ONCE(anx7688->hpd);
++	int ret;
++
++	if (anx7688->last_extcon_state == state)
++		return;
++
++	ret = extcon_set_state_sync(anx7688->extcon, EXTCON_DISP_HDMI, state);
++	if (ret)
++		dev_err(anx7688->dev, "failed to set the HDMI HPD state to %d (%d)\n",
++			state, ret);
++
++	/* after an error it is unknown who has seen it: don't skip the next one */
++	anx7688->last_extcon_state = ret ? -1 : state;
++}
++
++static void anx7688_set_hdmi_hpd(struct anx7688 *anx7688, int state)
++{
++	if (!anx7688->extcon)
++		return;
++
++	WRITE_ONCE(anx7688->hpd, state);
++	queue_work(system_dfl_wq, &anx7688->hpd_work);
++}
++
++static void anx7688_disconnect(struct anx7688 *anx7688)
++{
++	anx7688_set_hdmi_hpd(anx7688, 0);
++
++	/* first of all; if it fails, anx7688_reset_port() tries again */
++	anx7688_set_vbus(anx7688, false);
++
++	anx7688_power_disable(anx7688);
++
++	typec_unregister_partner(anx7688->partner);
++	anx7688->partner = NULL;
++
++	anx7688->pwr_role = TYPEC_SINK;
++	anx7688->data_role = TYPEC_DEVICE;
++	typec_set_pwr_role(anx7688->port, anx7688->pwr_role);
++	typec_set_data_role(anx7688->port, anx7688->data_role);
++	typec_set_pwr_opmode(anx7688->port, TYPEC_PWR_MODE_USB);
++	typec_set_vconn_role(anx7688->port, TYPEC_SINK);
++
++	anx7688_reset_port(anx7688);
++
++	clear_bit(ANX7688_F_CONNECTED, anx7688->flags);
++
++	/* a role swap that waits for its end */
++	anx7688->ctrl = 0;
++	wake_up(&anx7688->ctrl_wq);
++}
++
++static void anx7688_handle_cable_change(struct anx7688 *anx7688)
++{
++	int cabledet;
++	bool connected;
++
++	connected = test_bit(ANX7688_F_CONNECTED, anx7688->flags);
++	cabledet = gpiod_get_value(anx7688->gpio_cabledet);
++	if (cabledet < 0) {
++		/* neither a plug-in nor an unplug; the work tries again */
++		dev_err(anx7688->dev, "failed to read cabledet (%d)\n", cabledet);
++		return;
++	}
++
++	/* after a failed start, try again at the next plug-in */
++	if (!cabledet)
++		clear_bit(ANX7688_F_FW_FAILED, anx7688->flags);
++
++	if (cabledet && !connected &&
++	    !test_bit(ANX7688_F_FW_FAILED, anx7688->flags)) {
++		anx7688_connect(anx7688);
++	} else if (!cabledet && connected) {
++		dev_dbg(anx7688->dev, "unplugged\n");
++		anx7688_disconnect(anx7688);
++	} else if (!cabledet && test_bit(ANX7688_F_RESET_PENDING, anx7688->flags)) {
++		anx7688_reset_port(anx7688);
++	}
++}
++
++static irqreturn_t anx7688_irq_plug_handler(int irq, void *data)
++{
++	struct anx7688 *anx7688 = data;
++
++	/*
++	 * After each cabledet change the scheduled work timer is reset
++	 * to fire in ~10ms. So the work is done only after the cabledet
++	 * is stable for ~10ms.
++	 */
++	anx7688_queue_work(anx7688, msecs_to_jiffies(10));
++
++	return IRQ_HANDLED;
++}
++
++static int anx7688_set_usb_role(struct anx7688 *anx7688, bool dr_dfp)
++{
++	int ret;
++
++	/*
++	 * Compare against our own last requested role, not
++	 * usb_role_switch_get_role(): the sun4i phy's get callback falls
++	 * back to reporting a role derived from its id detect when nobody
++	 * has set one yet, so right after boot it already claims DEVICE
++	 * and the set would be skipped here.  The role switch then stays
++	 * unclaimed and usb_add_hcd()'s phy_set_mode(PHY_MODE_USB_HOST)
++	 * from the EHCI0/OHCI0 probes re-routes phy0 away from musb,
++	 * killing the gadget session until the cable is replugged.
++	 * Setting the role claims the switch and makes the phy ignore
++	 * such dr_mode changes.
++	 */
++	if (anx7688->usb_role != (dr_dfp ? USB_ROLE_HOST : USB_ROLE_DEVICE)) {
++		ret = usb_role_switch_set_role(anx7688->role_sw,
++					       dr_dfp ? USB_ROLE_HOST : USB_ROLE_DEVICE);
++		if (ret) {
++			dev_err(anx7688->dev, "failed to set the usb role to %s (%d)\n",
++				dr_dfp ? "host" : "device", ret);
++			return ret;
++		}
++
++		anx7688->usb_role = dr_dfp ? USB_ROLE_HOST : USB_ROLE_DEVICE;
++	}
++
++	anx7688->data_role = dr_dfp ? TYPEC_HOST : TYPEC_DEVICE;
++	typec_set_data_role(anx7688->port, anx7688->data_role);
++
++	return 0;
++}
++
++/*
++ * The PMIC starts its BC1.2 detection anew whenever VBUS comes, and the result
++ * replaces the limit, which may already be the partner's then.
++ */
++static void anx7688_check_current_limit(struct anx7688 *anx7688)
++{
++	union power_supply_propval val = {0,};
++	int ret;
++
++	if (anx7688->input_current_limit <= 0)
++		return;
++
++	ret = power_supply_get_property(anx7688->vbus_in_supply,
++					POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++					&val);
++	if (ret) {
++		dev_err(anx7688->dev, "failed to read vbus_in current limit (%d)\n",
++			ret);
++		return;
++	}
++
++	if (val.intval == anx7688->limit_set)
++		return;
++
++	/* if it is unknown what was set, just set it again */
++	if (anx7688->limit_set >= 0)
++		dev_dbg(anx7688->dev, "the PMIC changed the current limit to %d mA, back to %d mA\n",
++			val.intval / 1000, anx7688->input_current_limit);
++	anx7688_set_current_limit(anx7688, anx7688->input_current_limit);
++}
++
++static int anx7688_set_partner(struct anx7688 *anx7688, bool attached, bool pd)
++{
++	struct typec_partner_desc desc = {
++		.accessory = TYPEC_ACCESSORY_NONE,
++		.usb_pd = pd,
++	};
++	struct typec_partner *partner;
++
++	if (attached == !!anx7688->partner)
++		return 0;
++
++	if (!attached) {
++		typec_unregister_partner(anx7688->partner);
++		anx7688->partner = NULL;
++		return 0;
++	}
++
++	partner = typec_register_partner(anx7688->port, &desc);
++	if (IS_ERR(partner)) {
++		dev_err(anx7688->dev, "failed to register the partner (%pe)\n",
++			partner);
++		return PTR_ERR(partner);
++	}
++
++	anx7688->partner = partner;
++	return 0;
++}
++
++/* One line for each change; "detached" is what every plug-in begins with. */
++static void anx7688_log_state(struct anx7688 *anx7688, int state, int ilim)
++{
++	char limit[20] = "";
++
++	if (anx7688->logged_state == (state | ilim << 8))
++		return;
++
++	anx7688->logged_state = state | ilim << 8;
++
++	if (!(state & ANX7688_STATE_ATTACHED)) {
++		dev_dbg(anx7688->dev, "detached\n");
++		return;
++	}
++
++	if (ilim)
++		snprintf(limit, sizeof(limit), ", %d mA", ilim * 50);
++
++	dev_dbg(anx7688->dev, "%s, usb %s%s%s%s (state 0x%02x)\n",
++		state & ANX7688_STATE_VBUS_OUT ? "source" : "sink",
++		state & ANX7688_STATE_HOST ? "host" : "device",
++		state & ANX7688_STATE_PD ? ", pd contract" : "",
++		state & ANX7688_STATE_HPD ? ", monitor" : "",
++		limit, state);
++}
++
++/*
++ * Read CTRL, STATE and ILIM, and do what follows from them.  The
++ * state counts as seen only once all of it is done, so that the work does the
++ * rest a second later if something fails.
++ */
++static int anx7688_update_state(struct anx7688 *anx7688)
++{
++	struct device *dev = anx7688->dev;
++	int ret, err, state, ilim, pwr_mode, current_limit;
++	bool pd;
++	u8 r[3];
++
++	/*
++	 * The latch first: a change after the read raises it again.  Always,
++	 * also when no interrupt came: INTP stays low while it is set, and
++	 * there is no other edge then.
++	 */
++	ret = regmap_write(anx7688->regmap, ANX7688_REG_IRQ_EXT_SOURCE2,
++			   ANX7688_IRQ2_SOFT_INT);
++	if (ret) {
++		dev_err(dev, "failed to clear the interrupt (%d)\n", ret);
++		return ret;
++	}
++
++	ret = regmap_bulk_read(anx7688->regmap, ANX7688_REG_CTRL, r, sizeof(r));
++	if (ret) {
++		dev_err(dev, "failed to read the state (%d)\n", ret);
++		return ret;
++	}
++
++	state = r[1];
++	ilim = r[2];
++	if (anx7688->last_state == (state | ilim << 8))
++		goto out_ctrl;
++
++	anx7688_log_state(anx7688, state, ilim);
++
++	/* VBUS is what the firmware waits for */
++	err = anx7688_set_vbus(anx7688, state & ANX7688_STATE_VBUS_OUT);
++
++	pd = state & ANX7688_STATE_PD;
++	if (pd)
++		pwr_mode = TYPEC_PWR_MODE_PD;
++	else if (ilim >= 3000 / 50)
++		pwr_mode = TYPEC_PWR_MODE_3_0A;
++	else if (ilim >= 1500 / 50)
++		pwr_mode = TYPEC_PWR_MODE_1_5A;
++	else
++		pwr_mode = TYPEC_PWR_MODE_USB;
++
++	/*
++	 * Sinking: the current the partner allows, 0 for default USB (or a
++	 * contract for less than ILIM's 50 mA).
++	 */
++	current_limit = 0;
++	if ((state & ANX7688_STATE_ATTACHED) && !(state & ANX7688_STATE_VBUS_OUT)) {
++		current_limit = ilim * 50;
++		if (pd && current_limit < 100)
++			current_limit = 100;
++	}
++	if (current_limit != anx7688->input_current_limit) {
++		/*
++		 * From 0 on, the PMIC's BC1.2 detection decides; back to 0 (a
++		 * hard reset ended the contract), the safe default.
++		 */
++		ret = anx7688_set_current_limit(anx7688, current_limit ?: 500);
++		if (!ret)
++			anx7688->input_current_limit = current_limit;
++		err = err ?: ret;
++	}
++
++	ret = anx7688_set_partner(anx7688, state & ANX7688_STATE_ATTACHED, pd);
++	err = err ?: ret;
++
++	typec_set_pwr_opmode(anx7688->port, pwr_mode);
++
++	ret = anx7688_set_usb_role(anx7688, state & ANX7688_STATE_HOST);
++	err = err ?: ret;
++
++	anx7688_set_hdmi_hpd(anx7688, !!(state & ANX7688_STATE_HPD));
++
++	anx7688->last_state = err ? -1 : state | ilim << 8;
++
++out_ctrl:
++	/* last: who waits for the end of a swap looks at the role then */
++	anx7688->ctrl = r[0];
++	wake_up(&anx7688->ctrl_wq);
++	return 0;
++}
++
++/*
++ * The firmware's debug build puts its log into the (otherwise unused) mailbox
++ * window at TCPC 0x51: a count, then the text.  It goes on once the
++ * count is 0 again.
++ */
++static void anx7688_read_fw_log(struct anx7688 *anx7688)
++{
++	u8 buf[32];
++	unsigned i, n;
++	int ret;
++
++	if (!anx7688->fw_log)
++		return;
++
++	ret = regmap_bulk_read(anx7688->regmap_tcpc, 0x51, buf, sizeof(buf));
++	if (ret) {
++		dev_err(anx7688->dev, "failed to read the firmware's log (%d)\n", ret);
++		return;
++	}
++	if (!buf[0])
++		return;
++
++	n = buf[0];
++	if (n >= sizeof(buf)) {
++		/* acknowledge it nevertheless, or the log stops here */
++		dev_warn(anx7688->dev, "bad length of the firmware's log: %u\n", n);
++		n = 0;
++	}
++
++	for (i = 1; i <= n; i++) {
++		if (buf[i] == '\r')
++			continue;
++		if (buf[i] != '\n')
++			anx7688->log_line[anx7688->log_len++] =
++				isprint(buf[i]) ? buf[i] : '?';
++		if (buf[i] == '\n' ||
++		    anx7688->log_len == sizeof(anx7688->log_line)) {
++			dev_dbg(anx7688->dev, "ocm: %.*s\n",
++				(int)anx7688->log_len, anx7688->log_line);
++			anx7688->log_len = 0;
++		}
++	}
++
++	/* an interrupt tells when the next lot is there */
++	ret = regmap_write(anx7688->regmap_tcpc, 0x51, 0);
++	if (ret)
++		dev_err(anx7688->dev, "failed to acknowledge the firmware's log, it will come again (%d)\n",
++			ret);
++}
++
++/*
++ * Once a second.  A chip that doesn't answer, or whose firmware stands still,
++ * may be supplying VBUS, and wouldn't notice an unplug: it is powered off
++ * then, and starts anew if the cable is still there.
++ */
++static void anx7688_poll_state(struct anx7688 *anx7688)
++{
++	unsigned int beat;
++	int ret;
++
++	ret = regmap_read(anx7688->regmap, ANX7688_REG_BEAT, &beat);
++	if (ret) {
++		dev_err(anx7688->dev, "failed to read the firmware's heartbeat (%d)\n", ret);
++	} else if (beat != anx7688->last_beat) {
++		anx7688->last_beat = beat;
++		anx7688->beat_time = jiffies;
++	}
++
++	if (time_after(jiffies, anx7688->beat_time + msecs_to_jiffies(3500))) {
++		dev_err(anx7688->dev, "the firmware stands still, restarting the chip\n");
++		anx7688_disconnect(anx7688);
++		anx7688_queue_work(anx7688, msecs_to_jiffies(100));
++		return;
++	}
++
++	/* without an answer, try again in a second, until the time above is up */
++	if (ret || anx7688_update_state(anx7688))
++		return;
++
++	if (!anx7688->vbus_in_on)
++		anx7688_set_vbus_in(anx7688, true);
++
++	anx7688_check_current_limit(anx7688);
++	anx7688_read_fw_log(anx7688);
++}
++
++static irqreturn_t anx7688_irq_status_handler(int irq, void *data)
++{
++	struct anx7688 *anx7688 = data;
++	struct device *dev = anx7688->dev;
++	unsigned int val;
++	int ret, i;
++
++	guard(mutex)(&anx7688->lock);
++
++	/* the chip is off, or about to be */
++	if (!test_bit(ANX7688_F_CONNECTED, anx7688->flags))
++		return IRQ_HANDLED;
++
++	/*
++	 * The firmware may raise the interrupt again right after its latch is
++	 * cleared.  INTP is high for a few us only then, too short for the GPIO
++	 * controller, which samples it at 32 kHz, and there is no other edge.
++	 * So look at the latch until it stays clear.  If this fails, or doesn't
++	 * end, the work does the rest within a second.
++	 */
++	for (i = 0; i < 10; i++) {
++		if (anx7688_update_state(anx7688))
++			break;
++
++		anx7688_read_fw_log(anx7688);
++
++		ret = regmap_read(anx7688->regmap, ANX7688_REG_IRQ_EXT_SOURCE2,
++				  &val);
++		if (ret) {
++			dev_err(dev, "failed to read the interrupt (%d)\n", ret);
++			break;
++		}
++		if (!(val & ANX7688_IRQ2_SOFT_INT))
++			break;
++	}
++
++	return IRQ_HANDLED;
++}
++
++static int anx7688_pr_set(struct typec_port *port, enum typec_role role)
++{
++	struct anx7688 *anx7688 = typec_get_drvdata(port);
++	int ret;
++
++	dev_dbg(anx7688->dev, "userspace asks for the power role %s\n",
++		role == TYPEC_SOURCE ? "source" : "sink");
++
++	scoped_guard(mutex, &anx7688->lock) {
++		if (anx7688->pwr_role == role)
++			return 0;
++
++		if (!test_bit(ANX7688_F_CONNECTED, anx7688->flags))
++			return -ENOTCONN;
++
++		ret = regmap_write(anx7688->regmap, ANX7688_REG_CTRL,
++				   ANX7688_CTRL_PR_SWAP);
++		if (ret)
++			return ret;
++
++		anx7688->ctrl = ANX7688_CTRL_PR_SWAP;
++	}
++
++	/* cleared when the swap is over, the state telling how */
++	wait_event_timeout(anx7688->ctrl_wq,
++			   !(READ_ONCE(anx7688->ctrl) & ANX7688_CTRL_PR_SWAP),
++			   msecs_to_jiffies(3000));
++
++	guard(mutex)(&anx7688->lock);
++
++	if (!test_bit(ANX7688_F_CONNECTED, anx7688->flags))
++		return -ENOTCONN;
++
++	if (anx7688->ctrl & ANX7688_CTRL_PR_SWAP) {
++		/* take it back, or the swap could still come much later */
++		ret = regmap_write(anx7688->regmap, ANX7688_REG_CTRL, 0);
++		if (ret)
++			dev_err(anx7688->dev, "failed to cancel the power role swap (%d)\n",
++				ret);
++		anx7688->ctrl = 0;
++		return -ETIMEDOUT;
++	}
++
++	return anx7688->pwr_role == role ? 0 : -EIO;
++}
++
++/*
++ * Calls to the eerpom functions need to be taken under the anx7688 lock.
++ */
++
++static int anx7688_eeprom_set_address(struct anx7688 *anx7688, u16 addr)
++{
++	int ret;
++
++	ret = regmap_write(anx7688->regmap, 0xe0, (addr >> 8) & 0xff);
++	if (ret < 0)
++		return ret;
++
++	return regmap_write(anx7688->regmap, 0xe1, addr & 0xff);
++}
++
++static int anx7688_eeprom_wait_done(struct anx7688 *anx7688)
++{
++	unsigned int val;
++
++	return regmap_read_poll_timeout(anx7688->regmap, 0xe2, val,
++					val & BIT(3), 0, 50000);
++}
++
++/* wait for internal FSM of EEPROM to be in a state ready for
++ * programming/reading
++ *
++ * The documents disagree about the state after a load that failed (a boot
++ * segment with a bad CRC).  A chip in it is one that needs to be flashed, so
++ * go on: the OCM is held in reset, and the read back tells how it went.
++ */
++static int anx7688_eeprom_wait_ready(struct anx7688 *anx7688)
++{
++	unsigned int val;
++	int ret, err;
++
++	err = read_poll_timeout(regmap_read, ret, ret || (val & 0x0f) == 7,
++				5000, 1000000, false, anx7688->regmap, 0x7f, &val);
++	if (ret)
++		return ret;
++	if (err)
++		dev_warn(anx7688->dev, "eeprom loader is in state %u, not 7, going on\n",
++			 val & 0x0f);
++
++	return 0;
++}
++
++static int anx7688_eeprom_try_read(struct anx7688 *anx7688, unsigned addr, u8 buf[16])
++{
++	int ret;
++
++	ret = anx7688_eeprom_set_address(anx7688, addr);
++	if (ret)
++		return ret;
++
++	// initiate read
++	ret = regmap_write(anx7688->regmap, 0xe2, 0x06);
++	if (ret < 0)
++		return ret;
++
++	ret = anx7688_eeprom_wait_done(anx7688);
++	if (ret)
++		return ret;
++
++	return regmap_bulk_read(anx7688->regmap, 0xd0, buf, 16);
++}
++
++static int anx7688_eeprom_try_write(struct anx7688 *anx7688, unsigned addr,
++				    const u8 buf[16])
++{
++	int ret;
++
++	ret = anx7688_eeprom_set_address(anx7688, addr);
++	if (ret)
++		return ret;
++
++	ret = regmap_bulk_write(anx7688->regmap, 0xd0, buf, 16);
++	if (ret)
++		return ret;
++
++	// initiate write
++	ret = regmap_write(anx7688->regmap, 0xe2, 0x01);
++	if (ret < 0)
++		return ret;
++
++	ret = anx7688_eeprom_wait_done(anx7688);
++	if (ret)
++		return ret;
++
++	fsleep(2500);
++
++	return 0;
++}
++
++/*
++ * One failed transfer shouldn't end the flashing halfway.  Both start anew with
++ * the address, so they can be repeated.
++ */
++#define ANX7688_EEPROM_TRIES	4
++
++static int anx7688_eeprom_read(struct anx7688 *anx7688, unsigned addr, u8 buf[16])
++{
++	int ret, i;
++
++	for (i = 0; i < ANX7688_EEPROM_TRIES; i++) {
++		ret = anx7688_eeprom_try_read(anx7688, addr, buf);
++		if (!ret)
++			return 0;
++
++		dev_warn(anx7688->dev, "eeprom read failed at %x (%d)\n", addr, ret);
++		fsleep(5000);
++	}
++
++	return ret;
++}
++
++static int anx7688_eeprom_write(struct anx7688 *anx7688, unsigned addr,
++				const u8 buf[16])
++{
++	int ret, i;
++
++	for (i = 0; i < ANX7688_EEPROM_TRIES; i++) {
++		ret = anx7688_eeprom_try_write(anx7688, addr, buf);
++		if (!ret)
++			return 0;
++
++		dev_warn(anx7688->dev, "eeprom write failed at %x (%d)\n", addr, ret);
++		/* the page may be being written nevertheless */
++		fsleep(5000);
++	}
++
++	return ret;
++}
++
++/*
++ * Write whole pages to the EEPROM, then read them back.  Pages that differ are
++ * written again.  All pages are written before the first is read: the data
++ * registers would still hold what was just written if a read did nothing.
++ */
++static int anx7688_flash_part(struct anx7688 *anx7688, unsigned addr,
++			      const u8 *data, unsigned size)
++{
++	unsigned off, bad = 0;
++	const u8 *page;
++	u8 buf[16];
++	int ret, pass;
++
++	for (off = 0; off < size; off += sizeof buf) {
++		ret = anx7688_eeprom_write(anx7688, addr + off, data + off);
++		if (ret < 0)
++			return ret;
++	}
++
++	for (pass = 0; pass < 4; pass++) {
++		bad = 0;
++		for (off = 0; off < size; off += sizeof buf) {
++			page = data + off;
++
++			ret = anx7688_eeprom_read(anx7688, addr + off, buf);
++			if (ret < 0)
++				return ret;
++
++			if (!memcmp(buf, page, sizeof buf))
++				continue;
++
++			bad++;
++			dev_warn(anx7688->dev, "eeprom differs at %x: %*ph, not %*ph\n",
++				 addr + off, 16, buf, 16, page);
++			if (pass == 3)
++				continue;
++
++			ret = anx7688_eeprom_write(anx7688, addr + off, page);
++			if (ret < 0)
++				return ret;
++		}
++		if (!bad)
++			return 0;
++	}
++
++	dev_err(anx7688->dev, "%u eeprom pages can't be written\n", bad);
++	return -EIO;
++}
++
++/* From here on the EEPROM doesn't claim to have a whole firmware. */
++static int anx7688_clear_record(struct anx7688 *anx7688)
++{
++	u8 buf[ANX7688_FW_RECORD_SIZE];
++	int ret;
++
++	memset(buf, 0xff, sizeof(buf));
++	ret = anx7688_eeprom_write(anx7688, ANX7688_EEPROM_RECORD, buf);
++	if (ret)
++		return ret;
++
++	ret = anx7688_eeprom_read(anx7688, ANX7688_EEPROM_RECORD, buf);
++	if (ret)
++		return ret;
++
++	if (memchr_inv(buf, 0xff, sizeof(buf))) {
++		dev_err(anx7688->dev, "the firmware's record can't be cleared\n");
++		return -EIO;
++	}
++
++	return 0;
++}
++
++/*
++ * Power the chip up with the OCM in reset, so that its firmware doesn't
++ * interfere with the access to the EEPROM.  anx7688_power_disable() ends this,
++ * also when it fails.
++ */
++static int anx7688_eeprom_open(struct anx7688 *anx7688)
++{
++	int ret;
++
++	msleep(20);
++
++	ret = anx7688_power_enable(anx7688);
++	if (ret)
++		return ret;
++
++	// reset OCM
++	ret = regmap_write_bits(anx7688->regmap, ANX7688_REG_USBC_RESET_CTRL,
++				ANX7688_USBC_RESET_CTRL_OCM_RESET,
++				ANX7688_USBC_RESET_CTRL_OCM_RESET);
++	if (ret < 0)
++		return ret;
++
++	ret = anx7688_eeprom_wait_ready(anx7688);
++	if (ret)
++		return ret;
++
++	msleep(10);
++
++	return 0;
++}
++
++static bool anx7688_is_record(const u8 *record)
++{
++	return !memcmp(record, ANX7688_FW_RECORD_MAGIC,
++		       strlen(ANX7688_FW_RECORD_MAGIC));
++}
++
++/*
++ * The record in a firmware file, or NULL.  A dump of the EEPROM has it, too, but
++ * not at its end.
++ */
++static const u8 *anx7688_find_record(const struct firmware *fw)
++{
++	unsigned off = fw->size;
++
++	while (off > ANX7688_FW_BOOT_SIZE) {
++		off -= ANX7688_FW_RECORD_SIZE;
++		if (anx7688_is_record(fw->data + off))
++			return fw->data + off;
++	}
++
++	return NULL;
++}
++
++static int anx7688_request_firmware(struct anx7688 *anx7688,
++				    const struct firmware **fw, const char *fw_name)
++{
++	int ret;
++
++	ret = firmware_request_nowarn(fw, fw_name, anx7688->dev);
++	if (ret < 0)
++		return ret;
++
++	if ((*fw)->size > ANX7688_EEPROM_SIZE - ANX7688_EEPROM_FW) {
++		dev_err(anx7688->dev, "Firmware is too big %s\n", fw_name);
++		ret = -E2BIG;
++		goto err_release;
++	}
++
++	/* two segments at least, and the 8051's reset vector, a ljmp */
++	if ((*fw)->size <= ANX7688_FW_BOOT_SIZE || (*fw)->size % 16 ||
++	    (*fw)->data[0] != 0x02) {
++		dev_err(anx7688->dev, "%s is not a firmware for the ANX7688\n", fw_name);
++		ret = -EINVAL;
++		goto err_release;
++	}
++
++	return 0;
++
++err_release:
++	release_firmware(*fw);
++	return ret;
++}
++
++/*
++ * Get the firmware for this board: anx7688.BOARD.bin, where BOARD is a
++ * compatible of the device tree's root node.  They are tried in their order, the
++ * most specific first, so one file can do for all revisions of a board.  There
++ * is no name without a board, because a firmware made for another board may
++ * switch VBUS the wrong way.
++ *
++ * The name of the file that was found goes to fw_name.  -ENOENT means that there
++ * is no file for this board.
++ */
++static int anx7688_request_board_firmware(struct anx7688 *anx7688,
++					  const struct firmware **fw,
++					  char *fw_name, size_t size)
++{
++	const char *board;
++	int ret, i;
++
++	for (i = 0; !of_machine_read_compatible(&board, i); i++) {
++		if (snprintf(fw_name, size, "anx7688.%s.bin", board) >= size)
++			continue;
++
++		ret = anx7688_request_firmware(anx7688, fw, fw_name);
++		if (ret != -ENOENT)
++			return ret;
++	}
++
++	return -ENOENT;
++}
++
++/*
++ * The file is flashed as is from address 0x10 on, all but its record.  The
++ * first 2 KiB are what the chip itself loads, and they go after the rest: until
++ * then the chip still finds a good boot segment if the flashing is interrupted.
++ * The record is the very last, and goes to its place.  Another firmware has no
++ * record, and leaves none in the EEPROM.
++ *
++ * The chip has to be off, and is off afterwards.
++ */
++static int anx7688_write_firmware(struct anx7688 *anx7688,
++				  const struct firmware *fw, const char *fw_name)
++{
++	const u8 *boot = fw->data, *rest = boot + ANX7688_FW_BOOT_SIZE;
++	const u8 *end = fw->data + fw->size, *behind;
++	const u8 *record = anx7688_find_record(fw);
++	int ret;
++
++	dev_info(anx7688->dev, "flashing %s, this takes some seconds\n", fw_name);
++
++	ret = anx7688_eeprom_open(anx7688);
++	if (ret)
++		goto out_poweroff;
++
++	/*
++	 * Write to some magic registers to unlock flashing the EEPROM.
++	 * regmap_update_bits() would skip those that have the bits already.
++	 */
++	ret = regmap_write_bits(anx7688->regmap, 0x3f, BIT(5), BIT(5));
++	if (ret < 0)
++		goto out_poweroff;
++
++	ret = regmap_write_bits(anx7688->regmap, 0x44, BIT(0) | BIT(7),
++				BIT(0) | BIT(7));
++	if (ret < 0)
++		goto out_poweroff;
++
++	ret = regmap_write_bits(anx7688->regmap, 0x66, BIT(3), BIT(3));
++	if (ret < 0)
++		goto out_poweroff;
++
++	msleep(50);
++
++	ret = anx7688_eeprom_wait_done(anx7688);
++	if (ret)
++		goto out_poweroff;
++
++	ret = anx7688_clear_record(anx7688);
++	if (!ret)
++		ret = anx7688_flash_part(anx7688,
++					 ANX7688_EEPROM_FW + ANX7688_FW_BOOT_SIZE,
++					 rest, (record ?: end) - rest);
++	if (!ret && record) {
++		behind = record + ANX7688_FW_RECORD_SIZE;
++		ret = anx7688_flash_part(anx7688,
++					 ANX7688_EEPROM_FW + (behind - boot),
++					 behind, end - behind);
++	}
++	if (!ret)
++		ret = anx7688_flash_part(anx7688, ANX7688_EEPROM_FW, boot,
++					 ANX7688_FW_BOOT_SIZE);
++	if (!ret && record)
++		ret = anx7688_flash_part(anx7688, ANX7688_EEPROM_RECORD, record,
++					 ANX7688_FW_RECORD_SIZE);
++	if (ret)
++		goto out_poweroff;
++
++	dev_info(anx7688->dev, "flashed and verified %s (%zu bytes)\n",
++		 fw_name, fw->size);
++
++	clear_bit(ANX7688_F_FW_FAILED, anx7688->flags);
++
++out_poweroff:
++	if (ret)
++		dev_err(anx7688->dev, "flashing failed (%d)\n", ret);
++	anx7688_power_disable(anx7688);
++	return ret;
++}
++
++/* Flash a file, or with NULL the firmware for this board. */
++static int anx7688_flash_firmware(struct anx7688 *anx7688, const char *fw_name)
++{
++	char board_fw[ANX7688_FW_NAME_SIZE];
++	const struct firmware *fw;
++	int ret;
++
++	if (fw_name) {
++		ret = anx7688_request_firmware(anx7688, &fw, fw_name);
++	} else {
++		ret = anx7688_request_board_firmware(anx7688, &fw, board_fw,
++						     sizeof(board_fw));
++		fw_name = board_fw;
++	}
++	if (ret)
++		return ret;
++
++	guard(mutex)(&anx7688->lock);
++
++	/*
++	 * Cabledet changes will not be processed, since we're holding the
++	 * lock, so the firmware flashing is safe from interruptions.
++	 */
++
++	if (test_bit(ANX7688_F_CONNECTED, anx7688->flags))
++		anx7688_disconnect(anx7688);
++
++	ret = anx7688_write_firmware(anx7688, fw, fw_name);
++	release_firmware(fw);
++
++	anx7688_queue_work(anx7688, msecs_to_jiffies(20));
++
++	return ret;
++}
++
++/* The chip has to be off, and is off afterwards. */
++static int anx7688_read_record(struct anx7688 *anx7688,
++			       u8 record[ANX7688_FW_RECORD_SIZE])
++{
++	int ret;
++
++	ret = anx7688_eeprom_open(anx7688);
++	if (!ret)
++		ret = anx7688_eeprom_read(anx7688, ANX7688_EEPROM_RECORD, record);
++
++	anx7688_power_disable(anx7688);
++	return ret;
++}
++
++/*
++ * Called from the probe, before anything else uses the chip: flash our firmware
++ * if the EEPROM doesn't have it, or has it but it doesn't start.  An EEPROM
++ * without a record may be empty, or have a part of our firmware or another one;
++ * it's all the same here.
++ *
++ * Failing here doesn't fail the probe.  anx7688_connect() refuses a firmware it
++ * can't work with, and flash_eeprom is there to try again.
++ */
++static void anx7688_update_firmware(struct anx7688 *anx7688)
++{
++	u8 record[ANX7688_FW_RECORD_SIZE], version[2];
++	char fw_name[ANX7688_FW_NAME_SIZE];
++	const struct firmware *fw;
++	const u8 *fw_record;
++	int ret, runs;
++	bool same;
++
++	guard(mutex)(&anx7688->lock);
++
++	runs = anx7688_power_enable(anx7688);
++	if (!runs)
++		runs = anx7688_wait_firmware(anx7688, version);
++	anx7688_power_disable(anx7688);
++	if (runs < 0)
++		return;
++
++	ret = anx7688_request_board_firmware(anx7688, &fw, fw_name,
++					     sizeof(fw_name));
++	if (ret) {
++		if (runs)
++			dev_dbg(anx7688->dev, "no anx7688.BOARD.bin for this board (%d), firmware 0x%02x%02x stays\n",
++				ret, version[0], version[1]);
++		else
++			dev_err(anx7688->dev, "no anx7688.BOARD.bin for this board to flash (%d)\n",
++				ret);
++		return;
++	}
++
++	fw_record = anx7688_find_record(fw);
++	if (!fw_record) {
++		dev_err(anx7688->dev, "%s has no record, leaving the flashed firmware alone\n",
++			fw_name);
++		goto out_release;
++	}
++
++	ret = anx7688_read_record(anx7688, record);
++	if (ret) {
++		dev_err(anx7688->dev, "failed to read the flashed firmware's record (%d)\n",
++			ret);
++		goto out_release;
++	}
++
++	/*
++	 * Other drivers flash another firmware without clearing our record.  So
++	 * the record only counts if the firmware that runs has the same version.
++	 */
++	if (runs && memcmp(version, record + 4, sizeof(version)))
++		memset(record, 0, sizeof(record));
++
++	same = !memcmp(record, fw_record, sizeof(record));
++	if (!anx7688_is_record(record))
++		dev_dbg(anx7688->dev, "the flashed firmware has no record, %s is 0x%02x%02x\n",
++			fw_name, fw_record[4], fw_record[5]);
++	else
++		dev_dbg(anx7688->dev, "firmware 0x%02x%02x is flashed, %s is %s0x%02x%02x\n",
++			record[4], record[5], fw_name,
++			same ? "the same, " : "another build, ",
++			fw_record[4], fw_record[5]);
++
++	if (!same || !runs)
++		anx7688_write_firmware(anx7688, fw, fw_name);
++
++out_release:
++	release_firmware(fw);
++}
++
++static const struct typec_operations anx7688_typec_ops = {
++	.pr_set = anx7688_pr_set,
++};
++
++static ssize_t flash_eeprom_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "Write 1 (the file for this board) or the name of a firmware file to this file to initiate firmware flashing. Consult dmesg for results.\n");
++}
++
++static ssize_t flash_eeprom_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t len)
++{
++	struct anx7688 *anx7688 = i2c_get_clientdata(to_i2c_client(dev));
++	char *copy, *name;
++	int ret;
++
++	copy = kstrndup(buf, len, GFP_KERNEL);
++	if (!copy)
++		return -ENOMEM;
++
++	name = strim(copy);
++	if (*name)
++		ret = anx7688_flash_firmware(anx7688,
++					     strcmp(name, "1") ? name : NULL);
++	else
++		ret = -EINVAL;
++	kfree(copy);
++
++	return ret ?: len;
++}
++static DEVICE_ATTR_RW(flash_eeprom);
++
++static ssize_t reg_update_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buf, size_t len)
++{
++	struct anx7688 *anx7688 = i2c_get_clientdata(to_i2c_client(dev));
++	unsigned val, addr, devaddr, data;
++	int ret;
++
++	ret = kstrtouint(buf, 16, &val);
++	if (ret)
++		return ret;
++
++	data = val & 0xff;
++	addr = (val >> 8) & 0xff;
++	devaddr = (val >> 16) & 0xff;
++
++	guard(mutex)(&anx7688->lock);
++
++	if (!test_bit(ANX7688_F_POWERED, anx7688->flags))
++		return -ENODEV;
++
++	if (devaddr == 0x50)
++		ret = regmap_write(anx7688->regmap, addr, data);
++	else if (devaddr == 0x58)
++		ret = regmap_write(anx7688->regmap_tcpc, addr, data);
++	else
++		ret = -EINVAL;
++
++	return ret ? ret : len;
++}
++static DEVICE_ATTR_WO(reg_update);
++
++static ssize_t hwreset_store(struct device *dev,
++			     struct device_attribute *attr,
++			     const char *buf, size_t len)
++{
++	struct anx7688 *anx7688 = i2c_get_clientdata(to_i2c_client(dev));
++
++	guard(mutex)(&anx7688->lock);
++
++	if (test_bit(ANX7688_F_CONNECTED, anx7688->flags))
++		anx7688_disconnect(anx7688);
++
++	clear_bit(ANX7688_F_FW_FAILED, anx7688->flags);
++
++	anx7688_queue_work(anx7688, msecs_to_jiffies(20));
++
++	return len;
++}
++static DEVICE_ATTR_WO(hwreset);
++
++static struct attribute *anx7688_attrs[] = {
++	&dev_attr_flash_eeprom.attr,
++	&dev_attr_reg_update.attr,
++	&dev_attr_hwreset.attr,
++	NULL,
++};
++
++ATTRIBUTE_GROUPS(anx7688);
++
++/* The chip has to be off, and anx7688_power_disable() ends this. */
++static int anx7688_dump_eeprom(struct anx7688 *anx7688, struct seq_file *s)
++{
++	unsigned addr;
++	u8 buf[16];
++	int ret;
++
++	ret = anx7688_eeprom_open(anx7688);
++	if (ret)
++		return ret;
++
++	for (addr = ANX7688_EEPROM_FW; addr < ANX7688_EEPROM_SIZE; addr += 16) {
++		ret = anx7688_eeprom_read(anx7688, addr, buf);
++		if (ret < 0)
++			return ret;
++
++		seq_write(s, buf, sizeof buf);
++	}
++
++	return 0;
++}
++
++/*
++ * This function has to work when the ANX7688 is active, and when
++ * it is powered down. It power cycles the chip and asserts the OCM
++ * reset, to prevent OCM FW interfering with EEPROM reading.
++ *
++ * After reading EEPROM, the reconnection is scheduled.
++ */
++static int anx7688_firmware_show(struct seq_file *s, void *data)
++{
++	struct anx7688 *anx7688 = s->private;
++	int ret;
++
++	guard(mutex)(&anx7688->lock);
++
++	if (test_bit(ANX7688_F_CONNECTED, anx7688->flags))
++		anx7688_disconnect(anx7688);
++
++	ret = anx7688_dump_eeprom(anx7688, s);
++	if (ret)
++		dev_err(anx7688->dev, "failed to read the eeprom (%d)\n", ret);
++
++	anx7688_power_disable(anx7688);
++	anx7688_queue_work(anx7688, 0);
++
++	return ret;
++}
++
++/*
++ * With a buffer that is too small, seq_file would double it and read the whole
++ * EEPROM again, each time.
++ */
++static int anx7688_firmware_open(struct inode *inode, struct file *file)
++{
++	return single_open_size(file, anx7688_firmware_show, inode->i_private,
++				SZ_64K);
++}
++
++static const struct file_operations anx7688_firmware_fops = {
++	.owner		= THIS_MODULE,
++	.open		= anx7688_firmware_open,
++	.read		= seq_read,
++	.llseek		= seq_lseek,
++	.release	= single_release,
++};
++
++static int anx7688_show_regmap(struct seq_file *s, struct regmap *regmap,
++			       const char *prefix)
++{
++	unsigned i, addr;
++	u8 buf[16];
++	int ret;
++
++	for (addr = 0; addr < 256; addr += sizeof(buf)) {
++		ret = regmap_bulk_read(regmap, addr, buf, sizeof(buf));
++		if (ret)
++			return ret;
++
++		for (i = 0; i < sizeof(buf); i++)
++			seq_printf(s, "%s%02x: %02x\n", prefix, addr + i, buf[i]);
++	}
++
++	return 0;
++}
++
++/* The debugfs of regmap has the registers, too, but reads them without our lock. */
++static int anx7688_regs_show(struct seq_file *s, void *data)
++{
++	struct anx7688 *anx7688 = s->private;
++	int ret;
++
++	guard(mutex)(&anx7688->lock);
++
++	if (!test_bit(ANX7688_F_POWERED, anx7688->flags))
++		return -ENODEV;
++
++	ret = anx7688_show_regmap(s, anx7688->regmap, "50");
++	if (ret)
++		return ret;
++
++	return anx7688_show_regmap(s, anx7688->regmap_tcpc, "58");
++}
++DEFINE_SHOW_ATTRIBUTE(anx7688_regs);
++
++static int anx7688_vbus_in_notify(struct notifier_block *nb,
++				  unsigned long val, void *v)
++{
++	struct anx7688 *anx7688 = container_of(nb, struct anx7688, vbus_in_nb);
++	struct power_supply *psy = v;
++
++	/*
++	 * The PMIC may have changed the current limit.  The delay is that of
++	 * the cabledet interrupt, not to cut its debouncing short.
++	 */
++	if (val == PSY_EVENT_PROP_CHANGED && psy == anx7688->vbus_in_supply)
++		anx7688_queue_work(anx7688, msecs_to_jiffies(10));
++
++	return NOTIFY_OK;
++}
++
++/* The I2C supply is only off during suspend, or if this fails after it. */
++static void anx7688_restore_i2c_supply(struct anx7688 *anx7688)
++{
++	int ret;
++
++	if (!anx7688->i2c_supply_off)
++		return;
++
++	ret = regulator_enable(anx7688->supplies[ANX7688_I2C_INDEX].consumer);
++	if (ret)
++		dev_err(anx7688->dev, "failed to enable I2C regulator (%d)\n", ret);
++	else
++		anx7688->i2c_supply_off = false;
++}
++
++static void anx7688_work(struct work_struct *work)
++{
++	struct anx7688 *anx7688 = container_of(work, struct anx7688, work.work);
++
++	guard(mutex)(&anx7688->lock);
++
++	/*
++	 * Without it the chip doesn't answer, and what follows ends in a
++	 * disconnect, or in another try to connect.
++	 */
++	anx7688_restore_i2c_supply(anx7688);
++
++	anx7688_handle_cable_change(anx7688);
++
++	if (test_bit(ANX7688_F_CONNECTED, anx7688->flags)) {
++		/*
++		 * We check status periodically outside of interrupt, just to
++		 * be sure we didn't miss any status interrupts
++		 */
++		anx7688_poll_state(anx7688);
++	}
++
++	/*
++	 * Go on polling while connected, and try again if connecting failed, or
++	 * resetting the port did.  Otherwise the next cabledet interrupt queues
++	 * the work.  This leaves it alone if it was queued meanwhile, to run
++	 * sooner.
++	 */
++	if (test_bit(ANX7688_F_CONNECTED, anx7688->flags) ||
++	    test_bit(ANX7688_F_RESET_PENDING, anx7688->flags) ||
++	    (gpiod_get_value(anx7688->gpio_cabledet) &&
++	     !test_bit(ANX7688_F_FW_FAILED, anx7688->flags)))
++		queue_delayed_work(system_freezable_wq, &anx7688->work,
++				   msecs_to_jiffies(1000));
++}
++
++/*
++ * What the probe has set up is undone by these, in the reverse order, also when
++ * the probe fails.  There is no remove().
++ */
++static void anx7688_put_role_switch(void *role_sw)
++{
++	usb_role_switch_put(role_sw);
++}
++
++static void anx7688_disable_supplies(void *data)
++{
++	struct anx7688 *anx7688 = data;
++	int ret, i;
++
++	for (i = ANX7688_NUM_ALWAYS_ON_SUPPLIES - 1; i >= 0; i--) {
++		if (i == ANX7688_I2C_INDEX && anx7688->i2c_supply_off)
++			continue;
++
++		ret = regulator_disable(anx7688->supplies[i].consumer);
++		if (ret)
++			dev_err(anx7688->dev, "failed to disable %s (%d)\n",
++				anx7688->supplies[i].supply, ret);
++	}
++}
++
++static void anx7688_unregister_port(void *port)
++{
++	typec_unregister_port(port);
++}
++
++/*
++ * By now nothing queues the work any more: debugfs, the notifier and the
++ * interrupts are gone.  All of that waits for code that takes the lock, and so
++ * does unregistering the port.
++ */
++static void anx7688_stop(void *data)
++{
++	struct anx7688 *anx7688 = data;
++
++	cancel_delayed_work_sync(&anx7688->work);
++
++	scoped_guard(mutex, &anx7688->lock) {
++		if (test_bit(ANX7688_F_CONNECTED, anx7688->flags))
++			anx7688_disconnect(anx7688);
++	}
++
++	flush_work(&anx7688->hpd_work);
++}
++
++static void anx7688_unregister_notifier(void *nb)
++{
++	power_supply_unreg_notifier(nb);
++}
++
++static void anx7688_remove_debugfs(void *dentry)
++{
++	debugfs_remove(dentry);
++}
++
++static int anx7688_i2c_probe(struct i2c_client *client)
++{
++	struct anx7688 *anx7688;
++	struct device *dev = &client->dev;
++	struct typec_capability typec_cap = { };
++	struct i2c_client *client_tcpc;
++	struct dentry *debug_root;
++	u8 vid[2];
++	int ret, i;
++
++	anx7688 = devm_kzalloc(dev, sizeof(*anx7688), GFP_KERNEL);
++	if (!anx7688)
++		return -ENOMEM;
++
++	i2c_set_clientdata(client, anx7688);
++	anx7688->client = client;
++	anx7688->dev = &client->dev;
++	mutex_init(&anx7688->lock);
++	init_waitqueue_head(&anx7688->ctrl_wq);
++	INIT_DELAYED_WORK(&anx7688->work, anx7688_work);
++	INIT_WORK(&anx7688->hpd_work, anx7688_hpd_work);
++	anx7688->last_extcon_state = -1;
++
++	for (i = 0; i < ANX7688_NUM_SUPPLIES; i++)
++		anx7688->supplies[i].supply = anx7688_supply_names[i];
++	ret = devm_regulator_bulk_get(dev, ANX7688_NUM_SUPPLIES,
++				      anx7688->supplies);
++	if (ret)
++		return ret;
++
++	anx7688->vbus_in_supply =
++		devm_power_supply_get_by_reference(dev, "vbus_in-supply");
++	if (IS_ERR(anx7688->vbus_in_supply))
++		return dev_err_probe(dev, PTR_ERR(anx7688->vbus_in_supply),
++				     "Couldn't get the VBUS power supply\n");
++
++	if (!anx7688->vbus_in_supply)
++		return dev_err_probe(dev, -EPROBE_DEFER,
++				     "The VBUS power supply is not there yet\n");
++
++	anx7688->gpio_enable = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
++	if (IS_ERR(anx7688->gpio_enable))
++		return dev_err_probe(dev, PTR_ERR(anx7688->gpio_enable),
++				     "Could not get enable gpio\n");
++
++	anx7688->gpio_reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(anx7688->gpio_reset))
++		return dev_err_probe(dev, PTR_ERR(anx7688->gpio_reset),
++				     "Could not get reset gpio\n");
++
++	anx7688->gpio_cabledet = devm_gpiod_get(dev, "cabledet", GPIOD_IN);
++	if (IS_ERR(anx7688->gpio_cabledet))
++		return dev_err_probe(dev, PTR_ERR(anx7688->gpio_cabledet),
++				     "Could not get cabledet gpio\n");
++
++	anx7688->irq_cabledet = gpiod_to_irq(anx7688->gpio_cabledet);
++	if (anx7688->irq_cabledet < 0)
++		return dev_err_probe(dev, anx7688->irq_cabledet,
++				     "Could not get cabledet irq\n");
++
++	anx7688->role_sw = usb_role_switch_get(dev);
++	if (IS_ERR(anx7688->role_sw))
++		return dev_err_probe(dev, PTR_ERR(anx7688->role_sw),
++				     "Could not get role switch\n");
++	if (!anx7688->role_sw)
++		return dev_err_probe(dev, -ENODEV,
++				     "No role switch in the device tree\n");
++
++	ret = devm_add_action_or_reset(dev, anx7688_put_role_switch,
++				       anx7688->role_sw);
++	if (ret)
++		return ret;
++
++	anx7688->extcon = devm_extcon_dev_allocate(dev, anx7688_extcon_cable);
++	if (IS_ERR(anx7688->extcon))
++		return dev_err_probe(dev, PTR_ERR(anx7688->extcon),
++				     "Could not allocate extcon device\n");
++
++	// Register the TCPC i2c interface as second interface (0x58)
++	client_tcpc = devm_i2c_new_dummy_device(dev, client->adapter, 0x2c);
++	if (IS_ERR(client_tcpc))
++		return dev_err_probe(dev, PTR_ERR(client_tcpc),
++				     "Could not register tcpc i2c client\n");
++
++	anx7688->regmap = devm_regmap_init_i2c(client, &anx7688_regmap_config);
++	if (IS_ERR(anx7688->regmap))
++		return dev_err_probe(dev, PTR_ERR(anx7688->regmap),
++				     "Could not init regmap\n");
++
++	anx7688->regmap_tcpc = devm_regmap_init_i2c(client_tcpc,
++						    &anx7688_regmap_config);
++	if (IS_ERR(anx7688->regmap_tcpc))
++		return dev_err_probe(dev, PTR_ERR(anx7688->regmap_tcpc),
++				     "Could not init tcpc regmap\n");
++
++	// powerup and probe the ANX chip
++
++	ret = regulator_bulk_enable(ANX7688_NUM_ALWAYS_ON_SUPPLIES,
++				    anx7688->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "Could not enable regulators\n");
++
++	ret = devm_add_action_or_reset(dev, anx7688_disable_supplies, anx7688);
++	if (ret)
++		return ret;
++
++	msleep(10);
++
++	ret = anx7688_power_enable(anx7688);
++	if (!ret)
++		ret = regmap_bulk_read(anx7688->regmap_tcpc,
++				       ANX7688_TCPC_REG_VENDOR_ID0,
++				       vid, sizeof(vid));
++	anx7688_power_disable(anx7688);
++	if (ret)
++		return dev_err_probe(dev, ret, "Could not read the vendor id\n");
++
++	/* don't flash something else */
++	if ((vid[0] | vid[1] << 8) != ANX7688_VENDOR_ID)
++		return dev_err_probe(dev, -ENODEV,
++				     "Vendor id is 0x%04x, not 0x%04x\n",
++				     vid[0] | vid[1] << 8, ANX7688_VENDOR_ID);
++
++	anx7688_update_firmware(anx7688);
++
++	ret = devm_extcon_dev_register(dev, anx7688->extcon);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to register extcon device\n");
++
++	// setup a typec port device
++	typec_cap.revision = USB_TYPEC_REV_1_2;
++	typec_cap.pd_revision = 0x200;
++	typec_cap.prefer_role = TYPEC_NO_PREFERRED_ROLE;
++	typec_cap.type = TYPEC_PORT_DRP;
++	typec_cap.data = TYPEC_PORT_DRD;
++	typec_cap.driver_data = anx7688;
++	typec_cap.ops = &anx7688_typec_ops;
++
++	anx7688->port = typec_register_port(dev, &typec_cap);
++	if (IS_ERR(anx7688->port))
++		return dev_err_probe(dev, PTR_ERR(anx7688->port),
++				     "Could not register type-c port\n");
++
++	ret = devm_add_action_or_reset(dev, anx7688_unregister_port,
++				       anx7688->port);
++	if (ret)
++		return ret;
++
++	anx7688->pwr_role = TYPEC_SINK;
++	anx7688->data_role = TYPEC_DEVICE;
++	typec_set_pwr_role(anx7688->port, anx7688->pwr_role);
++	typec_set_data_role(anx7688->port, anx7688->data_role);
++	typec_set_pwr_opmode(anx7688->port, TYPEC_PWR_MODE_USB);
++	typec_set_vconn_role(anx7688->port, TYPEC_SINK);
++
++	/* before all that queues the work or connects, to be undone after it */
++	ret = devm_add_action_or_reset(dev, anx7688_stop, anx7688);
++	if (ret)
++		return ret;
++
++	// it queues the work, which must not run if the probe fails below
++	ret = devm_request_irq(dev, anx7688->irq_cabledet,
++			       anx7688_irq_plug_handler,
++			       IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
++			       IRQF_NO_AUTOEN,
++			       "anx7688-cabledet", anx7688);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "Could not request cabledet irq\n");
++
++	ret = devm_request_threaded_irq(dev, client->irq,
++					NULL, anx7688_irq_status_handler,
++					IRQF_ONESHOT, NULL, anx7688);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "Could not request irq\n");
++
++	anx7688->vbus_in_nb.notifier_call = anx7688_vbus_in_notify;
++	anx7688->vbus_in_nb.priority = 0;
++	ret = power_supply_reg_notifier(&anx7688->vbus_in_nb);
++	if (ret)
++		return dev_err_probe(dev, ret, "Could not register power supply notifier\n");
++
++	ret = devm_add_action_or_reset(dev, anx7688_unregister_notifier,
++				       &anx7688->vbus_in_nb);
++	if (ret)
++		return ret;
++
++	debug_root = debugfs_create_dir("anx7688", NULL);
++	debugfs_create_file("firmware", 0444, debug_root, anx7688,
++			    &anx7688_firmware_fops);
++	debugfs_create_file("regs", 0444, debug_root, anx7688,
++			    &anx7688_regs_fops);
++
++	ret = devm_add_action_or_reset(dev, anx7688_remove_debugfs,
++				       debug_root);
++	if (ret)
++		return ret;
++
++	enable_irq(anx7688->irq_cabledet);
++	anx7688_queue_work(anx7688, msecs_to_jiffies(10));
++
++	return 0;
++}
++
++static int anx7688_suspend(struct device *dev)
++{
++	struct anx7688 *anx7688 = i2c_get_clientdata(to_i2c_client(dev));
++	int ret;
++
++	/* an edge that comes meanwhile is handled when they are enabled again */
++	disable_irq(anx7688->irq_cabledet);
++	disable_irq(anx7688->client->irq);
++	cancel_delayed_work_sync(&anx7688->work);
++	flush_work(&anx7688->hpd_work);
++
++	/* it is off already if the last resume, and the work, couldn't enable it */
++	if (!anx7688->i2c_supply_off) {
++		ret = regulator_disable(anx7688->supplies[ANX7688_I2C_INDEX].consumer);
++		if (ret)
++			dev_warn(anx7688->dev,
++				 "failed to disable I2C regulator, it stays on (%d)\n",
++				 ret);
++		else
++			anx7688->i2c_supply_off = true;
++	}
++
++	return 0;
++}
++
++static int anx7688_resume(struct device *dev)
++{
++	struct anx7688 *anx7688 = i2c_get_clientdata(to_i2c_client(dev));
++
++	/* if this fails, the work tries again */
++	anx7688_restore_i2c_supply(anx7688);
++
++	enable_irq(anx7688->client->irq);
++	enable_irq(anx7688->irq_cabledet);
++
++	// check status right after resume, since it could have changed during
++	// sleep
++	anx7688_queue_work(anx7688, msecs_to_jiffies(50));
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(anx7688_pm_ops, anx7688_suspend, anx7688_resume);
++
++static const struct i2c_device_id anx7688_ids[] = {
++	{ "anx7688", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, anx7688_ids);
++
++static const struct of_device_id anx7688_of_match_table[] = {
++	{ .compatible = "analogix,anx7688" },
++	{ },
++};
++MODULE_DEVICE_TABLE(of, anx7688_of_match_table);
++
++static struct i2c_driver anx7688_driver = {
++	.driver = {
++		.name = "anx7688",
++		.of_match_table = anx7688_of_match_table,
++		.pm = pm_sleep_ptr(&anx7688_pm_ops),
++		.dev_groups = anx7688_groups,
++	},
++	.probe = anx7688_i2c_probe,
++	.id_table = anx7688_ids,
++};
++
++module_i2c_driver(anx7688_driver);
++
++MODULE_FIRMWARE("anx7688.*.bin");
++MODULE_LICENSE("GPL");
++MODULE_AUTHOR("Ondrej Jirman <megi@xff.cz>");
++MODULE_DESCRIPTION("Analogix ANX7688 USB-C DisplayPort bridge");
+-- 
+Armbian
+

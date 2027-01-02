@@ -1,9 +1,9 @@
 # OnePlus 8T UEFI images
 
-Build the Debian Trixie image for the `edge` branch.
+Build the Debian Trixie image for the `current` branch.
 
 ```sh
-./compile.sh build BOARD=oneplus-kebab BRANCH=edge RELEASE=trixie BUILD_MINIMAL=yes BUILD_DESKTOP=no
+./compile.sh build BOARD=oneplus-kebab BRANCH=current RELEASE=trixie BUILD_MINIMAL=yes BUILD_DESKTOP=no
 ```
 
 The complete build publishes three images in `output/images`.
@@ -49,8 +49,17 @@ Recovery includes tools to inspect partitions and create or check FAT and ext4 f
 
 ## Update the installed loader
 
-`./compile.sh uboot BOARD=oneplus-kebab BRANCH=edge` builds the U-Boot deb.
-A complete image build also installs the `armbian-kebab-recovery` snapshot next to the loader.
+`./compile.sh uboot BOARD=oneplus-kebab BRANCH=current` builds the U-Boot deb.
+The complete image build installs `armbian-kebab-recovery-current` and saves the deb in `output/debs`.
+The suffix identifies the kernel branch used to build recovery.
+Each branch provides the virtual package `armbian-kebab-recovery` and installs `/usr/lib/armbian-kebab-recovery/recovery.efi`.
+Install only one recovery branch at a time.
+
+Use APT to switch branches or replace the old `armbian-kebab-recovery` package.
+Pass the path to the desired branch deb to `sudo apt install`.
+If the old package depends on U-Boot, upgrade U-Boot in the same APT transaction.
+You can then switch U-Boot branches independently.
+
 On a running OnePlus 8T UEFI system, preview the target partition.
 
 ```sh
@@ -58,6 +67,8 @@ sudo kebab-install-uboot --dry-run
 ```
 
 Run `sudo kebab-install-uboot` to write and verify the current Android boot slot.
-Run without an image path to bundle the installed loader and recovery payload; this mode requires an installed recovery payload.
+Without an image path, the installer reads `DIR` from `/usr/lib/u-boot/platform_install.sh`.
+It bundles `u-boot-oneplus-kebab.img` with the installed recovery snapshot.
+For older packages, it also checks the loader directory for `recovery.efi`.
 Pass an explicit OnePlus 8T image path to install a bare loader or an existing recovery bundle.
 Before writing, it checks the Android v2 header, payload checksum, section lengths and Kebab device tree. GRUB passes the current slot as `slot_suffix`, which the installer and `qbootctl` use.

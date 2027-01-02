@@ -4,8 +4,8 @@ BOARD_VENDOR="mangopi"
 BOARDFAMILY="d1"
 BOARD_MAINTAINER="khaliforce"
 INTRODUCED="2021"
-KERNEL_TARGET="edge"
-KERNEL_TEST_TARGET="edge"
+KERNEL_TARGET="current"
+KERNEL_TEST_TARGET="current"
 BOOT_FDT_FILE="allwinner/sun20i-d1-mangopi-mq-pro.dtb"
 SRC_EXTLINUX="yes"
 SRC_CMDLINE="console=ttyS0,115200n8 console=tty0 earlycon=sbi rootflags=data=writeback stmmaceth=chain_mode:1 rw"
@@ -21,7 +21,7 @@ function post_customize_image__mangopi_disable_hw_monitor() {
 
 # Build MQ Pro SPL/FIT with the existing firmware package functions.
 function post_family_config__mangopi_source_boot() {
-	declare -g ATFBRANCH="tag:v1.9" ATFPATCHDIR="atf-opensbi-v1.9"
+	declare -g ATFBRANCH="tag:v1.10" ATFPATCHDIR="atf-opensbi-v1.10"
 	declare -g BOOTSOURCE="https://github.com/u-boot/u-boot.git"
 	declare -g BOOTBRANCH="tag:v2026.10"
 	declare -g BOOTPATCHDIR="v2026.10"

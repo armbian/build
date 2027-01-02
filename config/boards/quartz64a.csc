@@ -7,8 +7,6 @@ INTRODUCED="2021"
 BOOTCONFIG="quartz64-a-rk3566_defconfig"
 KERNEL_TARGET="current,edge"
 KERNEL_TEST_TARGET="current"
-FULL_DESKTOP="yes"
-BOOT_LOGO="desktop"
 BOOT_FDT_FILE="rockchip/rk3566-quartz64-a.dtb"
 IMAGE_PARTITION_TABLE="gpt"
 

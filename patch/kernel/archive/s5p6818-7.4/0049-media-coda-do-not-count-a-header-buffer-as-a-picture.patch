@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Darmur <2484663+Darmur@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 14:10:00 +0100
+Subject: media: coda: do not count a header buffer as a picture
+
+An MPEG-4 stream can start with a buffer that has only headers. The RD
+pointer may stop before its end, and the buffer is then counted as a
+picture. The check for enough data after a picture uses the wrong buffer
+for the whole stream. If the next buffer is late, the decoder times out.
+The last picture is also lost.
+
+Release the header buffer after the sequence initialization.
+
+Signed-off-by: Darmur <2484663+Darmur@users.noreply.github.com>
+---
+ .../media/platform/chips-media/coda/coda-bit.c    | 30 ++++++++++++++++++++-
+ drivers/media/platform/chips-media/coda/coda.h    |  1 +
+ 2 files changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/chips-media/coda/coda-bit.c b/drivers/media/platform/chips-media/coda/coda-bit.c
+index d98b827..324f982 100644
+--- a/drivers/media/platform/chips-media/coda/coda-bit.c
++++ b/drivers/media/platform/chips-media/coda/coda-bit.c
+@@ -248,6 +248,30 @@ static u32 coda_buffer_parse_headers(struct coda_ctx *ctx,
+ 	return size;
+ }
+ 
++/* An MPEG-2/4 stream may start with a buffer that contains no picture */
++static bool coda_buffer_is_header(struct coda_ctx *ctx,
++				  struct vb2_v4l2_buffer *src_buf)
++{
++	u32 payload = vb2_get_plane_payload(&src_buf->vb2_buf, 0);
++	u8 *vaddr = vb2_plane_vaddr(&src_buf->vb2_buf, 0);
++	u8 picture_start[4] = { 0x00, 0x00, 0x01 };
++	u32 i;
++
++	if (ctx->codec->src_fourcc == V4L2_PIX_FMT_MPEG4)
++		picture_start[3] = 0xb6;
++	else if (ctx->codec->src_fourcc != V4L2_PIX_FMT_MPEG2)
++		return false;
++
++	if (!vaddr)
++		return false;
++
++	for (i = 0; i + 4 <= payload; i++)
++		if (!memcmp(vaddr + i, picture_start, 4))
++			return false;
++
++	return true;
++}
++
+ static bool coda_bitstream_try_queue(struct coda_ctx *ctx,
+ 				     struct vb2_v4l2_buffer *src_buf)
+ {
+@@ -324,6 +348,7 @@ void coda_fill_bitstream(struct coda_ctx *ctx, struct list_head *buffer_list)
+ {
+ 	struct vb2_v4l2_buffer *src_buf;
+ 	struct coda_buffer_meta *meta;
++	bool header;
+ 	u32 start;
+ 
+ 	lockdep_assert_held(&ctx->bitstream_mutex);
+@@ -389,6 +414,7 @@ void coda_fill_bitstream(struct coda_ctx *ctx, struct list_head *buffer_list)
+ 
+ 		/* Buffer start position */
+ 		start = ctx->bitstream_fifo.kfifo.in;
++		header = !ctx->qsequence && coda_buffer_is_header(ctx, src_buf);
+ 
+ 		if (coda_bitstream_try_queue(ctx, src_buf)) {
+ 			/*
+@@ -404,6 +430,7 @@ void coda_fill_bitstream(struct coda_ctx *ctx, struct list_head *buffer_list)
+ 				meta->timestamp = src_buf->vb2_buf.timestamp;
+ 				meta->start = start;
+ 				meta->end = ctx->bitstream_fifo.kfifo.in;
++				meta->header = header;
+ 				meta->last = src_buf->flags & V4L2_BUF_FLAG_LAST;
+ 				if (meta->last)
+ 					coda_dbg(1, ctx, "marking last meta");
+@@ -1858,10 +1885,11 @@ static void coda_decoder_drop_used_metas(struct coda_ctx *ctx)
+ 	/*
+ 	 * All metas that end at or before the RD pointer (fifo out),
+ 	 * are now consumed by the VPU and should be released.
++	 * The RD pointer may stop before the end of a header buffer.
+ 	 */
+ 	spin_lock(&ctx->buffer_meta_lock);
+ 	list_for_each_entry_safe(meta, tmp, &ctx->buffer_meta_list, list) {
+-		if (ctx->bitstream_fifo.kfifo.out >= meta->end) {
++		if (meta->header || ctx->bitstream_fifo.kfifo.out >= meta->end) {
+ 			coda_dbg(2, ctx, "releasing meta: seq=%d start=%d end=%d\n",
+ 				 meta->sequence, meta->start, meta->end);
+ 
+diff --git a/drivers/media/platform/chips-media/coda/coda.h b/drivers/media/platform/chips-media/coda/coda.h
+index 609237b..ce81472 100644
+--- a/drivers/media/platform/chips-media/coda/coda.h
++++ b/drivers/media/platform/chips-media/coda/coda.h
+@@ -171,6 +171,7 @@ struct coda_buffer_meta {
+ 	unsigned int		start;
+ 	unsigned int		end;
+ 	bool			last;
++	bool			header;
+ };
+ 
+ /* Per-queue, driver-specific private data */

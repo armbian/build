@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ondrej Jirman <megi@xff.cz>
+Date: Wed, 25 Nov 2026 19:13:06 +0100
+Subject: ASoC: simple-card-utils: Give a codec2codec link a configuration per
+ rate
+
+A codec2codec link gets one configuration with the rate range its DAIs
+allow, and the link runs at the lowest rate of it, with no way to choose
+another one.
+
+When the DAIs allow several fixed rates, make a configuration per rate,
+the lowest first. DAPM then gives the link a control to choose the rate
+("8000 Hz", "16000 Hz"), which can be changed while the link is
+down; the default is the rate the link ran at before. A link with one
+rate, or with a continuous range, keeps its one configuration.
+
+Signed-off-by: Ondrej Jirman <megi@xff.cz>
+---
+ sound/soc/generic/simple-card-utils.c | 43 +++++++++-
+ 1 file changed, 41 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/generic/simple-card-utils.c b/sound/soc/generic/simple-card-utils.c
+index 111111111111..222222222222 100644
+--- a/sound/soc/generic/simple-card-utils.c
++++ b/sound/soc/generic/simple-card-utils.c
+@@ -645,6 +645,7 @@ static int simple_init_for_codec2codec(struct simple_util_priv *priv,
+ 	struct snd_soc_component *component;
+ 	struct snd_soc_pcm_stream *c2c_params;
+ 	struct snd_pcm_hardware hw;
++	unsigned int num;
+ 	int i, ret, stream;
+ 
+ 	/* Do nothing if it already has Codec2Codec settings */
+@@ -673,8 +674,24 @@ static int simple_init_for_codec2codec(struct simple_util_priv *priv,
+ 		goto end;
+ 	}
+ 
++	/*
++	 * A link whose DAIs allow several fixed rates gets one configuration
++	 * per rate, lowest first: DAPM gives the link a control to pick one,
++	 * and the default is the lowest rate, which a single configuration
++	 * spanning them all ran at.
++	 */
++	num = 0;
++	if (!(hw.rates & (SNDRV_PCM_RATE_CONTINUOUS | SNDRV_PCM_RATE_KNOT)))
++		for (i = 0; i < 32; i++) {
++			unsigned int rate = snd_pcm_rate_bit_to_rate(BIT(i));
++
++			if ((hw.rates & BIT(i)) && rate &&
++			    rate >= hw.rate_min && rate <= hw.rate_max)
++				num++;
++		}
++
+ 	ret = -ENOMEM;
+-	c2c_params = devm_kzalloc_obj(rtd->dev, *c2c_params);
++	c2c_params = devm_kzalloc_objs(rtd->dev, *c2c_params, max(num, 1));
+ 	if (!c2c_params)
+ 		goto end;
+ 
+@@ -685,8 +702,30 @@ static int simple_init_for_codec2codec(struct simple_util_priv *priv,
+ 	c2c_params->channels_min	= hw.channels_min;
+ 	c2c_params->channels_max	= hw.channels_max;
+ 
++	if (num > 1) {
++		struct snd_soc_pcm_stream *p = c2c_params;
++
++		for (i = 0; i < 32; i++) {
++			unsigned int rate = snd_pcm_rate_bit_to_rate(BIT(i));
++
++			if (!(hw.rates & BIT(i)) || !rate ||
++			    rate < hw.rate_min || rate > hw.rate_max)
++				continue;
++
++			*p = c2c_params[0];
++			p->rates = BIT(i);
++			p->rate_min = rate;
++			p->rate_max = rate;
++			p->stream_name = devm_kasprintf(rtd->dev, GFP_KERNEL,
++							"%u Hz", rate);
++			if (!p->stream_name)
++				goto end;
++			p++;
++		}
++	}
++
+ 	dai_link->c2c_params		= c2c_params;
+-	dai_link->num_c2c_params	= 1;
++	dai_link->num_c2c_params	= max(num, 1);
+ 
+ 	ret = 0;
+ end:
+-- 
+Armbian
+
