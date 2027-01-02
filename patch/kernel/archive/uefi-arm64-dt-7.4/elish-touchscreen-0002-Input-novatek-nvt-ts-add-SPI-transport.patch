@@ -1,0 +1,215 @@
+From a3d4f6697ccbb582de2103acba31f4e646ab53a5 Mon Sep 17 00:00:00 2001
+From: Jianfeng Liu <liujianfeng1994@gmail.com>
+Date: Tue, 24 Nov 2026 11:04:14 +0800
+Subject: [PATCH] Input: novatek-nvt-ts - add paged SPI transport
+
+Implement the SPI page-select command, low address read/write flags
+and read dummy byte. Serialize page selection with its transaction
+and use per-device DMA-safe buffers. Bound transfers by controller
+limits and reject invalid lengths and addresses.
+
+Provide transport helpers for the NT36523 firmware and input frontend.
+Validated the ARM64 SPI composite object build with W=1.
+
+Signed-off-by: Jianfeng Liu <liujianfeng1994@gmail.com>
+---
+ drivers/input/touchscreen/Kconfig             |   9 ++
+ drivers/input/touchscreen/Makefile            |   2 +
+ .../input/touchscreen/novatek-nvt-ts-spi.c    | 117 ++++++++++++++++++
+ .../input/touchscreen/novatek-nvt-ts-spi.h    |  27 ++++
+ 4 files changed, 155 insertions(+)
+ create mode 100644 drivers/input/touchscreen/novatek-nvt-ts-spi.c
+ create mode 100644 drivers/input/touchscreen/novatek-nvt-ts-spi.h
+
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index b464bfbb38226..8fcff502d9aef 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -707,6 +707,15 @@ config TOUCHSCREEN_NOVATEK_NVT_TS_I2C
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called novatek-nvt-ts-i2c.
+ 
++config TOUCHSCREEN_NOVATEK_NVT_TS_SPI
++	tristate "Novatek NVT SPI touchscreen support"
++	depends on SPI
++	select TOUCHSCREEN_NOVATEK_NVT_TS_CORE
++	help
++	  SPI transport for Novatek NVT touchscreen controllers.
++	  To compile this driver as a module, choose M here: the
++	  module will be called novatek-nvt-spi.
++
+ config TOUCHSCREEN_IMAGIS
+ 	tristate "Imagis touchscreen support"
+ 	depends on I2C
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+index f059f46af2a22..e4f04939ce8c7 100644
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -70,6 +70,8 @@ obj-$(CONFIG_TOUCHSCREEN_MSG2638)	+= msg2638.o
+ obj-$(CONFIG_TOUCHSCREEN_MTOUCH)	+= mtouch.o
+ obj-$(CONFIG_TOUCHSCREEN_NOVATEK_NVT_TS_CORE)	+= novatek-nvt-ts.o
+ obj-$(CONFIG_TOUCHSCREEN_NOVATEK_NVT_TS_I2C) += novatek-nvt-ts-i2c.o
++obj-$(CONFIG_TOUCHSCREEN_NOVATEK_NVT_TS_SPI) += novatek-nvt-spi.o
++novatek-nvt-spi-y := novatek-nvt-ts-spi.o
+ obj-$(CONFIG_TOUCHSCREEN_HP600)		+= hp680_ts_input.o
+ obj-$(CONFIG_TOUCHSCREEN_HP7XX)		+= jornada720_ts.o
+ obj-$(CONFIG_TOUCHSCREEN_IPAQ_MICRO)	+= ipaq-micro-ts.o
+diff --git a/drivers/input/touchscreen/novatek-nvt-ts-spi.c b/drivers/input/touchscreen/novatek-nvt-ts-spi.c
+new file mode 100644
+index 0000000000000..e3446ca45b260
+--- /dev/null
++++ b/drivers/input/touchscreen/novatek-nvt-ts-spi.c
+@@ -0,0 +1,117 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/* Novatek NVT SPI transport. */
++
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/sizes.h>
++
++#include "novatek-nvt-ts-spi.h"
++
++#define NVT_SPI_RETRIES		5
++#define NVT_SPI_PAGE_SELECT	0xff
++#define NVT_SPI_WRITE		BIT(7)
++#define NVT_SPI_OFFSET_MASK	GENMASK(6, 0)
++
++static int nvt_spi_transfer(struct nvt_ts_spi *ts, size_t len, bool read)
++{
++	struct spi_transfer transfer = {
++		.tx_buf = ts->tx_buf,
++		.rx_buf = read ? ts->rx_buf : NULL,
++		.len = len,
++	};
++	int error, i;
++
++	for (i = 0; i < NVT_SPI_RETRIES; i++) {
++		error = spi_sync_transfer(ts->spi, &transfer, 1);
++		if (!error)
++			return 0;
++	}
++
++	return error;
++}
++
++static int nvt_spi_set_page(struct nvt_ts_spi *ts, u32 addr)
++{
++	ts->tx_buf[0] = NVT_SPI_PAGE_SELECT;
++	ts->tx_buf[1] = addr >> 15;
++	ts->tx_buf[2] = addr >> 7;
++
++	return nvt_spi_transfer(ts, 3, false);
++}
++
++int nvt_spi_read(struct nvt_ts_spi *ts, u32 addr, void *buf, size_t len)
++{
++	int error;
++
++	if (!len || len > ts->max_payload || addr >= NVT_SPI_ADDRESS_LIMIT ||
++	    len > NVT_SPI_ADDRESS_LIMIT - addr)
++		return -EINVAL;
++
++	guard(mutex)(&ts->xfer_lock);
++
++	error = nvt_spi_set_page(ts, addr);
++	if (error)
++		return error;
++
++	memset(ts->tx_buf, 0, len + 2);
++	ts->tx_buf[0] = addr & NVT_SPI_OFFSET_MASK;
++	error = nvt_spi_transfer(ts, len + 2, true);
++	if (error)
++		return error;
++
++	/* The address byte is followed by one dummy byte on reads. */
++	memcpy(buf, ts->rx_buf + 2, len);
++	return 0;
++}
++
++int nvt_spi_write(struct nvt_ts_spi *ts, u32 addr, const void *buf, size_t len)
++{
++	int error;
++
++	if (!len || len > ts->max_payload || addr >= NVT_SPI_ADDRESS_LIMIT ||
++	    len > NVT_SPI_ADDRESS_LIMIT - addr)
++		return -EINVAL;
++
++	guard(mutex)(&ts->xfer_lock);
++
++	error = nvt_spi_set_page(ts, addr);
++	if (error)
++		return error;
++
++	ts->tx_buf[0] = (addr & NVT_SPI_OFFSET_MASK) | NVT_SPI_WRITE;
++	memcpy(ts->tx_buf + 1, buf, len);
++	return nvt_spi_transfer(ts, len + 1, false);
++}
++
++int nvt_spi_init(struct nvt_ts_spi *ts)
++{
++	struct spi_device *spi = ts->spi;
++	size_t max_transfer;
++	int error;
++
++	if (spi->controller->flags & SPI_CONTROLLER_HALF_DUPLEX)
++		return -EOPNOTSUPP;
++	if (spi->mode & (SPI_CPOL | SPI_CPHA | SPI_LSB_FIRST | SPI_3WIRE))
++		return -EINVAL;
++
++	spi->bits_per_word = 8;
++	error = spi_setup(spi);
++	if (error)
++		return error;
++
++	max_transfer = min(spi_max_transfer_size(spi), spi_max_message_size(spi));
++	if (max_transfer < NVT_SPI_REPORT_SIZE + 2)
++		return -EOPNOTSUPP;
++
++	ts->max_payload = min_t(size_t, SZ_4K, max_transfer - 2);
++	ts->tx_buf = devm_kmalloc(&spi->dev, ts->max_payload + 2, GFP_KERNEL);
++	ts->rx_buf = devm_kmalloc(&spi->dev, ts->max_payload + 2, GFP_KERNEL);
++	if (!ts->tx_buf || !ts->rx_buf)
++		return -ENOMEM;
++
++	mutex_init(&ts->xfer_lock);
++	return 0;
++}
++
++MODULE_DESCRIPTION("Novatek NVT SPI touchscreen driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/input/touchscreen/novatek-nvt-ts-spi.h b/drivers/input/touchscreen/novatek-nvt-ts-spi.h
+new file mode 100644
+index 0000000000000..ea581a0a593e7
+--- /dev/null
++++ b/drivers/input/touchscreen/novatek-nvt-ts-spi.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef _NOVATEK_NVT_TS_SPI_H
++#define _NOVATEK_NVT_TS_SPI_H
++
++#include <linux/mutex.h>
++#include <linux/spi/spi.h>
++
++#include "novatek-nvt-ts.h"
++
++#define NVT_SPI_ADDRESS_LIMIT	0x800000
++#define NVT_SPI_REPORT_SIZE	65
++
++struct nvt_ts_spi {
++	struct nvt_ts_data data;
++	struct spi_device *spi;
++	/* Serialize each page selection and the following transaction. */
++	struct mutex xfer_lock;
++	u8 *tx_buf;
++	u8 *rx_buf;
++	size_t max_payload;
++};
++
++int nvt_spi_init(struct nvt_ts_spi *ts);
++int nvt_spi_read(struct nvt_ts_spi *ts, u32 addr, void *buf, size_t len);
++int nvt_spi_write(struct nvt_ts_spi *ts, u32 addr, const void *buf, size_t len);
++
++#endif
+-- 
+2.47.3
+
