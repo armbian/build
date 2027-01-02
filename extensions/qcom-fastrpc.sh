@@ -1,11 +1,63 @@
-# @description FastRPC userspace for the Hexagon DSPs on Radxa Qualcomm boards. Installs `fastrpc` and `fastrpc-dev` from the Armbian repo once it is enabled in the image, puts the DSP side libraries for `BOARDFAMILY` and the board from a pinned `radxa-pkg/radxa-firmware` release into the BSP under /usr/share/qcom, and gives the `render` group and the seat user access to the FastRPC and system DMA heap nodes.
+# @description FastRPC userspace for the Hexagon DSPs on Radxa Qualcomm boards. Installs `fastrpc` and `fastrpc-dev` from the Armbian repo once it is enabled in the image, puts the DSP side libraries for `BOARDFAMILY` and the board from a pinned `radxa-pkg/radxa-firmware` release (`linux-msm/hexagon-dsp-binaries` for `sa8775p`) into the BSP under /usr/share/qcom, and gives the `render` group and the seat user access to the FastRPC and system DMA heap nodes.
 
 # The packages live in the Armbian repo, which image builds only enable from this hook on
 function post_armbian_repo_customize_image__qcom_fastrpc_install() {
 	chroot_sdcard_apt_get_install fastrpc fastrpc-dev
 }
 
-function post_family_tweaks_bsp__qcom_fastrpc_dsp_libs() {
+# Only the bodies of hooks count for the BSP version: keep the pinned versions inside them.
+function post_family_tweaks_bsp__qcom_fastrpc_access() {
+	# FastRPC and system DMA heap nodes for the render group and the seat user
+	add_file_from_stdin_to_bsp_destination "/usr/lib/udev/rules.d/61-armbian-fastrpc.rules" <<- 'UDEV_RULES'
+		ACTION=="add", SUBSYSTEM=="misc", KERNEL=="fastrpc-*", KERNEL!="*-secure", GROUP="render", MODE="0660", TAG+="uaccess"
+		ACTION=="add", SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="render", MODE="0660", TAG+="uaccess"
+	UDEV_RULES
+
+	# Group used by the fastrpc udev rules, udev drops those lines while it is missing
+	add_file_from_stdin_to_bsp_destination "/usr/lib/sysusers.d/armbian-fastrpc.conf" <<- 'SYSUSERS'
+		g fastrpc -
+	SYSUSERS
+	postinst_functions+=(qcom_fastrpc_bsp_cli_postinst_group)
+}
+
+# Radxa has no libraries of its own for QCS9075, only links to these.
+# Their version must match the DSP firmware (qcom/sa8775p/*dsp*.mbn in linux-firmware): update both together.
+function post_family_tweaks_bsp__qcom_fastrpc_hexagon_dsp_libs() {
+	[[ "${BOARDFAMILY}" == "sa8775p" ]] || return 0
+	declare commit="f37e22362bf0068bad84ad614e5598a43b979542" # tag 20261224
+	declare source="sa8775p/Qualcomm/SA8775P-RIDE"
+	declare dsp_dir="usr/share/qcom/qcs9075/radxa/${BOARD#radxa-}/dsp" # known to setup-dsp.sh of the fastrpc package
+	declare -a libs=(
+		adsp-DSP.AT.1.0.1-00205-LEMANS-1
+		cdsp-DSP.AT.1.0.1-00204-LEMANS-1
+		cdsp1-DSP.AT.1.0.1-00204-LEMANS-1
+		gdsp0-DSP.AT.1.0.1-00204-LEMANS-1
+		gdsp1-DSP.AT.1.0.1-00204-LEMANS-1
+	)
+	declare repo="${SRC}/cache/qcom-fastrpc/hexagon-dsp-binaries-${commit}" lib
+
+	display_alert "Adding DSP libraries" "${EXTENSION}: hexagon-dsp-binaries ${commit:0:12}" "info"
+	if [[ ! -f "${repo}/.complete" ]]; then
+		run_host_command_logged rm -rf "${repo}"
+		run_host_command_logged git init -q "${repo}"
+		run_host_command_logged git -C "${repo}" remote add origin "https://github.com/linux-msm/hexagon-dsp-binaries"
+		run_host_command_logged git -C "${repo}" config core.sparseCheckout true
+		printf '/%s/\n' "${libs[@]/#/${source}/}" > "${repo}/.git/info/sparse-checkout"
+		echo "/LICENSE.qcom-2" >> "${repo}/.git/info/sparse-checkout"
+		do_with_retries 3 run_host_command_logged git -C "${repo}" fetch -q --depth 1 --filter=blob:none origin "${commit}"
+		do_with_retries 3 run_host_command_logged git -C "${repo}" checkout -q FETCH_HEAD
+		run_host_command_logged touch "${repo}/.complete"
+	fi
+
+	for lib in "${libs[@]}"; do
+		[[ -n "$(compgen -G "${repo}/${source}/${lib}/fastrpc_shell_*")" ]] || exit_with_error "${EXTENSION}: DSP libraries missing" "${lib}"
+		run_host_command_logged mkdir -p "${destination}/${dsp_dir}/${lib%%-*}"
+		run_host_command_logged install -m 0644 "${repo}/${source}/${lib}"/* "${repo}/LICENSE.qcom-2" "${destination}/${dsp_dir}/${lib%%-*}/"
+	done
+}
+
+function post_family_tweaks_bsp__qcom_fastrpc_radxa_dsp_libs() {
+	[[ "${BOARDFAMILY}" != "sa8775p" ]] || return 0
 	# Pinned radxa-firmware release and per-SoC checksum
 	declare fw_version="0.2.44" sha256
 	case "${BOARDFAMILY}" in
@@ -37,18 +89,6 @@ function post_family_tweaks_bsp__qcom_fastrpc_dsp_libs() {
 	run_host_command_logged mkdir -p "${destination}/${dsp_dir}"
 	run_host_command_logged cp -a "${extract_dir}/${dsp_dir}/." "${destination}/${dsp_dir}/"
 	run_host_command_logged rm -rf "${extract_dir}"
-
-	# FastRPC and system DMA heap nodes for the render group and the seat user
-	add_file_from_stdin_to_bsp_destination "/usr/lib/udev/rules.d/61-armbian-fastrpc.rules" <<- 'UDEV_RULES'
-		ACTION=="add", SUBSYSTEM=="misc", KERNEL=="fastrpc-*", KERNEL!="*-secure", GROUP="render", MODE="0660", TAG+="uaccess"
-		ACTION=="add", SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="render", MODE="0660", TAG+="uaccess"
-	UDEV_RULES
-
-	# Group used by the fastrpc udev rules, udev drops those lines while it is missing
-	add_file_from_stdin_to_bsp_destination "/usr/lib/sysusers.d/armbian-fastrpc.conf" <<- 'SYSUSERS'
-		g fastrpc -
-	SYSUSERS
-	postinst_functions+=(qcom_fastrpc_bsp_cli_postinst_group)
 }
 
 # Copied inline into the bsp-cli postinst, so no return or local
