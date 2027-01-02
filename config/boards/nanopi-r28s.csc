@@ -7,17 +7,12 @@ BOARD_MAINTAINER="wukibaka"
 INTRODUCED="2026"
 KERNEL_TARGET="vendor"
 KERNEL_TEST_TARGET="vendor"
-FULL_DESKTOP="no"
-HAS_VIDEO_OUTPUT="no"
+DESKTOP_SUPPORT="no"
 BOOT_FDT_FILE="rockchip/rk3528-nanopi-rev03.dtb"
 BOOT_SCENARIO="spl-blobs"
 IMAGE_PARTITION_TABLE="gpt"
 BOOTFS_TYPE="ext4"
 BOOTSIZE="512"
-
-# AIC8800
-AIC8800_TYPE="sdio"
-enable_extension "radxa-aic8800"
 
 function post_family_tweaks_bsp__nanopi_r28s_net_led() {
 	install -m 644 $SRC/packages/bsp/nanopi-r28s/nanopi-r28s-net-led.service $destination/etc/systemd/system/

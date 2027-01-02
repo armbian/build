@@ -17,7 +17,7 @@ function artifact_armbian-zsh_prepare_version() {
 	artifact_version_reason="undetermined" # outer scope
 
 	declare -g ARMBIAN_ZSH_SOURCE="${ARMBIAN_ZSH_SOURCE:-"https://github.com/ohmyzsh/ohmyzsh"}"
-	declare -g ARMBIAN_ZSH_BRANCH="commit:4b657407c98bbc8830ae66c2ac7ff3d737c55a83" # 2026-08-29, update this once in a while
+	declare -g ARMBIAN_ZSH_BRANCH="commit:632ed7fc4db05c69070e0aae261a16c0401ce89a" # 2026-12-31, update this once in a while
 
 	debug_var ARMBIAN_ZSH_SOURCE
 	debug_var ARMBIAN_ZSH_BRANCH

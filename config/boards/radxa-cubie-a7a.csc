@@ -6,9 +6,8 @@ BOARDFAMILY="sun60iw2"
 BOARD_MAINTAINER=""
 INTRODUCED="2026"
 KERNEL_TARGET="vendor,edge"
-KERNEL_TEST_TARGET="vendor"
+KERNEL_TEST_TARGET="vendor,edge"
 IMAGE_PARTITION_TABLE="msdos"
-HAS_VIDEO_OUTPUT="yes"
 
 BOOTCONFIG_EDGE="radxa_cubie_a7a_defconfig"
 BOOT_FDT_FILE="allwinner/sun60i-a733-cubie-a7a.dtb"
@@ -23,10 +22,6 @@ PACKAGE_LIST_BOARD="rfkill bluetooth bluez bluez-tools"
 # Skip Orange Pi's proprietary GPU userspace; Mesa is installed below.
 declare -g SUN60IW2_GPU_USERSPACE="no"
 
-AIC8800_TYPE="usb"
-# Pin the release so builds do not depend on the unauthenticated GitHub API.
-AIC8800_VERSION="5.0+git20260123.5f7be68d-11"
-enable_extension "radxa-aic8800"
 # The Teflon delegate is gated to edge inside the extension hook.
 enable_extension "npu-teflon"
 

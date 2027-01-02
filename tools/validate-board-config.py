@@ -154,7 +154,8 @@ def validate(path: Path) -> list[Finding]:
     fields = parse_assignments(text)
     # Layer fields the child inherits via `source ${SRC}/config/boards/<...>`
     # behind its own — child's explicit value wins, parent fills the gaps.
-    for k, v in collect_inherited_assignments(path).items():
+    inherited = collect_inherited_assignments(path)
+    for k, v in inherited.items():
         fields.setdefault(k, v)
 
     findings: list[Finding] = []
@@ -192,6 +193,25 @@ def validate(path: Path) -> list[Finding]:
         warn("KERNEL_TEST_TARGET", "recommended, the kernel branch of the images (e.g. current)")
     elif "," in fields["KERNEL_TEST_TARGET"]:
         warn("KERNEL_TEST_TARGET", "one branch: the first-run wizard offers the others")
+
+    # Variables that do nothing or repeat the default
+    if "FULL_DESKTOP" in fields:
+        warn("FULL_DESKTOP", "unused, remove it: DESKTOP_SUPPORT=\"no\" stops desktop images")
+
+    if "HAS_VIDEO_OUTPUT" in fields:
+        err("HAS_VIDEO_OUTPUT", "removed: use DESKTOP_SUPPORT=\"no\", or remove it for desktop images")
+    desktop_support = fields.get("DESKTOP_SUPPORT")
+    if desktop_support not in (None, "yes", "no"):
+        err("DESKTOP_SUPPORT", "must be yes or no")
+    # A value that overrides a different parent value is not redundant.
+    elif desktop_support == "yes" and inherited.get("DESKTOP_SUPPORT", "yes") == "yes":
+        warn("DESKTOP_SUPPORT", "yes is the default, remove it")
+
+    boot_logo = fields.get("BOOT_LOGO")
+    if boot_logo not in (None, "yes", "no", "desktop"):
+        err("BOOT_LOGO", "must be yes, no or desktop")
+    elif boot_logo == "desktop" and inherited.get("BOOT_LOGO", "desktop") == "desktop":
+        warn("BOOT_LOGO", "desktop is the default, remove it")
 
     return findings
 

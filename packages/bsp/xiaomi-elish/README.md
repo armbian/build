@@ -1,6 +1,6 @@
 # Elish UEFI images
 
-Use `BOARD=xiaomi-elish BRANCH=edge` for the Elish image.
+Use `BOARD=xiaomi-elish BRANCH=current` for the Elish image.
 The board configuration installs Elish dependencies, firmware hooks and services.
 The firmware hook includes firmware only.
 The initramfs module list includes `msm` and the `novatek-nvt-spi` touch driver.
@@ -46,11 +46,11 @@ For example, a 285 MiB ESP accepts the default 257 MiB image or `UEFISIZE=285`.
 A 256 MiB FAT32 image has too few clusters at this sector size. Do not truncate existing FAT images.
 Flashing a smaller filesystem leaves unused space at the partition's end. The device's GPT remains unchanged.
 
-The image build also builds and installs `linux-u-boot-xiaomi-elish-edge`.
+The image build also builds and installs `linux-u-boot-xiaomi-elish-current`.
 Build only the U-Boot package with:
 
 ```sh
-./compile.sh uboot BOARD=xiaomi-elish BRANCH=edge
+./compile.sh uboot BOARD=xiaomi-elish BRANCH=current
 ```
 
 Sources use the U-Boot `v2026.10` tag.
@@ -60,7 +60,7 @@ The unified image uses the CSOT default DTB. ABL detection selects the actual pa
 Unknown panel identity falls back to CSOT. Verify both panels on hardware.
 
 The deb appears in `output/debs`; it includes the image, configuration, build metadata and installer.
-The installed image is `/usr/lib/linux-u-boot-edge-xiaomi-elish/u-boot-xiaomi-elish.img`.
+The installer reads `DIR` from `/usr/lib/u-boot/platform_install.sh` to locate `u-boot-xiaomi-elish.img`.
 The image build exports U-Boot with a recovery UKI beside the EFI and rootfs images in `output/images`.
 All three exports use the same version prefix and Armbian's compression and checksum settings.
 Decompress `<version>.u-boot.img` before using it.
@@ -110,11 +110,19 @@ Partitioning and formatting remain manual.
 Recovery includes `parted`, `sfdisk`, `blkid`, `lsblk`, FAT/ext4 formatting and filesystem checks.
 Use `lsblk -o NAME,SIZE,TYPE,PARTLABEL` to identify the existing UFS layout first.
 
-The image build creates and installs an `armbian-elish-recovery` deb in `output/debs`.
-This package stores the recovery UKI beside the native U-Boot image.
+The complete image build installs `armbian-elish-recovery-current` and saves the deb in `output/debs`.
+The suffix identifies the kernel branch used to build recovery.
+Each branch provides the virtual package `armbian-elish-recovery` and installs `/usr/lib/armbian-elish-recovery/recovery.efi`.
+Install only one recovery branch at a time.
+
+Use APT to switch branches or replace the old `armbian-elish-recovery` package.
+Pass the path to the desired branch deb to `sudo apt install`.
+If the old package depends on U-Boot, upgrade U-Boot in the same APT transaction.
+You can then switch U-Boot branches independently.
+
 Run `elish-install-uboot` without a path to bundle the installed loader and recovery payload.
 This mode requires an installed recovery payload.
-The installer also accepts the FIT payload from older recovery packages.
+For older packages, the installer also checks the loader directory for `recovery.efi` or `recovery.itb`.
 The standalone `uboot` build creates the loader only; recovery also needs the image's kernel and userspace.
 Kernel upgrades leave the boot partition and recovery snapshot unchanged.
 Rebuild the complete image to refresh the snapshot, then explicitly install the new firmware.

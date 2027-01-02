@@ -14,7 +14,7 @@ DEFAULT_CONSOLE="serial"
 MODULES="g_serial ledtrig_netdev"
 MODULES_BLACKLIST="rockchipdrm analogix_dp dw_mipi_dsi dw_hdmi gpu_sched lima hantro_vpu"
 SERIALCON="ttyS2:1500000,ttyGS0"
-HAS_VIDEO_OUTPUT="no"
+DESKTOP_SUPPORT="no"
 BOOT_FDT_FILE="rockchip/rk3328-orangepi-r1-plus-lts.dtb"
 
 # SYS-TRIGGERED LEDs:

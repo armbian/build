@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kwaa <50108258+kwaa@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 06:11:12 +0000
+Subject: power: supply: oplus_battmgr: stop charging even if VOOC
+ fails
+
+At the charge limit, a failed adapter query or VOOC disable returned
+before BATT_CHG_EN=0 was sent, so the battery kept charging until a later
+retry. Always send the disable, and report the VOOC error afterwards so
+the worker still retries it.
+---
+ drivers/power/supply/oplus_battmgr.c | 15 +++++++--------
+ 1 file changed, 7 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/power/supply/oplus_battmgr.c b/drivers/power/supply/oplus_battmgr.c
+index 111111111111..222222222222 100644
+--- a/drivers/power/supply/oplus_battmgr.c
++++ b/drivers/power/supply/oplus_battmgr.c
+@@ -126,7 +126,7 @@ static int oplus_battmgr_apply_negroni_charge_limit(struct qcom_battmgr *battmgr
+ {
+ 	bool cutoff = battmgr->charge_limit.enabled && battmgr->charge_limit.cutoff;
+ 	unsigned int generation = READ_ONCE(battmgr->service_generation);
+-	int ret;
++	int ret, vooc_ret = 0;
+ 
+ 	lockdep_assert_held(&battmgr->lock);
+ 	if (!battmgr->service_up || !battmgr->gauge_init_done)
+@@ -143,17 +143,13 @@ static int oplus_battmgr_apply_negroni_charge_limit(struct qcom_battmgr *battmgr
+ 
+ 	/* Stock Oplus also exits the independent VOOC fast-charge path. */
+ 	if (cutoff) {
+-		ret = oplus_battmgr_request_property_locked(battmgr, BC_USB_STATUS_GET,
++		vooc_ret = oplus_battmgr_request_property_locked(battmgr, BC_USB_STATUS_GET,
+ 						    USB_ADAP_TYPE, 0);
+-		if (ret)
+-			return ret;
+-		if (battmgr->usb.usb_type == POWER_SUPPLY_USB_TYPE_DCP) {
++		if (!vooc_ret && battmgr->usb.usb_type == POWER_SUPPLY_USB_TYPE_DCP) {
+ 			/* Remember even a timeout: the command might have reached ADSP. */
+ 			battmgr->charge_limit_vooc_disabled = true;
+-			ret = oplus_battmgr_request_property_locked(battmgr, BC_USB_STATUS_SET,
++			vooc_ret = oplus_battmgr_request_property_locked(battmgr, BC_USB_STATUS_SET,
+ 							    USB_VOOCPHY_ENABLE, 0);
+-			if (ret)
+-				return ret;
+ 		}
+ 	}
+ 
+@@ -162,6 +158,9 @@ static int oplus_battmgr_apply_negroni_charge_limit(struct qcom_battmgr *battmgr
+ 					    BATT_CHG_EN, !cutoff);
+ 	if (ret)
+ 		return ret;
++	/* The battery path is off. Keep the hold pending to retry VOOC. */
++	if (vooc_ret)
++		return vooc_ret;
+ 	if (!cutoff && battmgr->charge_limit_vooc_disabled &&
+ 	    !READ_ONCE(battmgr->adsp_suspended_chg)) {
+ 		ret = oplus_battmgr_request_property_locked(battmgr, BC_USB_STATUS_SET,
+-- 
+Armbian
+

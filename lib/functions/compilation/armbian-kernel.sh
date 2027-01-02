@@ -101,12 +101,14 @@ function armbian_kernel_config__force_pa_va_48_bits_on_arm64() {
 # to "no", the function disables all debug and BTF options (while leaving eBPF options unchanged).
 # Otherwise, it checks if the system has at least 6451 MiB of available RAM. If memory is
 # insufficient and KERNEL_BTF is not explicitly set to "yes", the function exits with an error.
+# The RAM check is skipped for the download-artifact command, which never builds.
 # When sufficient memory is available or KERNEL_BTF is forced to "yes", it enables eBPF and BTF
 # support, including a set of related debug options.
 #
 # Globals:
 #   KERNEL_BTF   - Determines whether BTF debug information should be enabled ("yes" to enable,
 #                  "no" to disable).
+#   ARMBIAN_COMMAND - The RAM check is skipped if this is "download-artifact".
 #   /proc/meminfo - Used to calculate available system memory in MiB.
 #
 # Outputs:
@@ -132,7 +134,9 @@ function armbian_kernel_config__600_enable_ebpf_and_btf_info() {
 		available_physical_memory_mib=$(($(awk '/MemAvailable/ {print $2}' /proc/meminfo) / 1024)) # MiB
 		display_alert "Considering available RAM for BTF build" "${available_physical_memory_mib}/${needed_physical_memory_mib} MiB" "info"
 
-		if [[ ${available_physical_memory_mib} -lt ${needed_physical_memory_mib} ]]; then # If less than needed RAM is available, then exit with an error, telling the user to avoid pain and set KERNEL_BTF=no ...
+		if [[ "${ARMBIAN_COMMAND}" == "download-artifact" ]]; then # Never builds: we're only here to calculate the version hash, so RAM is irrelevant. The options below must still be set.
+			display_alert "Skipping RAM check for BTF build" "download-artifact does not build the kernel" "info"
+		elif [[ ${available_physical_memory_mib} -lt ${needed_physical_memory_mib} ]]; then # If less than needed RAM is available, then exit with an error, telling the user to avoid pain and set KERNEL_BTF=no ...
 			if [[ "${KERNEL_BTF}" == "yes" ]]; then                                          # ... except if the user knows better, and has set KERNEL_BTF=yes, then we'll just warn.
 				display_alert "Not enough RAM available (${available_physical_memory_mib}/${needed_physical_memory_mib} MiB) for BTF build" "but KERNEL_BTF=yes is set; enabling BTF" "warn"
 			else
@@ -186,7 +190,7 @@ function armbian_kernel_config__600_enable_ebpf_and_btf_info() {
 function armbian_kernel_config__enable_zram_support() {
 	opts_y+=("ZSWAP")                    # Enables compressed swap space in memory
 	opts_y+=("ZSWAP_ZPOOL_DEFAULT_ZBUD") # Sets default compression pool for ZSWAP to ZBUD
-	opts_m+=("ZSMALLOC")                 # Enables compressed memory allocator
+	opts_y+=("ZSMALLOC")                 # Compressed memory allocator; built-in, since ZSWAP selects it
 	opts_m+=("ZRAM")                     # Enables in-memory compressed block device
 	opts_y+=("ZRAM_WRITEBACK")           # Allows write-back of compressed ZRAM data to storage
 	opts_y+=("ZRAM_MEMORY_TRACKING")     # Enables tracking of memory usage in ZRAM
@@ -523,7 +527,7 @@ function armbian_kernel_config__enable_dm_crypt() {
 	opts_y+=("MD")          # Parent menu of the device mapper
 	opts_y+=("BLK_DEV_DM")  # Device mapper core
 	opts_m+=("DM_CRYPT")    # dm-crypt target (cryptsetup, LUKS)
-	opts_m+=("CRYPTO_XTS")  # aes-xts-plain64, the LUKS default cipher mode
+	opts_y+=("CRYPTO_XTS")  # aes-xts-plain64, the LUKS default cipher mode; built-in, since FS_ENCRYPTION selects it
 }
 
 # Enables SMB/CIFS file sharing as modules: the client and the ksmbd server.
@@ -574,8 +578,7 @@ function armbian_kernel_config__enable_docker_support() {
 	opts_y+=("CGROUPS")               # Enables general cgroup functionality
 	opts_y+=("CPUSETS")               # Enables CPU set support for cgroups
 	# Cryptographic support
-	opts_m+=("CRYPTO")       # Enables cryptographic algorithms support as modules
-	opts_m+=("CRYPTO_AEAD")  # Enables AEAD (Authenticated Encryption with Associated Data) algorithms support
+	opts_y+=("CRYPTO")       # Cryptographic API core; built-in, since ZSWAP needs it
 	opts_m+=("CRYPTO_GCM")   # Enables GCM (Galois/Counter Mode) cipher support
 	opts_m+=("CRYPTO_GHASH") # Enables GHASH algorithm support
 	opts_m+=("CRYPTO_SEQIV") # Enables sequential initialization vector support for cryptographic operations
@@ -618,8 +621,7 @@ function armbian_kernel_config__enable_docker_support() {
 	opts_m+=("OVERLAY_FS") # Enables support for OverlayFS
 	opts_y+=("PID_NS")     # Enables PID (Process ID) namespace support
 	# POSIX messaging
-	opts_y+=("POSIX_MQUEUE")    # Enables POSIX message queues support
-	opts_y+=("PROC_PID_CPUSET") # Enables CPU set control for /proc/{pid}/cpuset
+	opts_y+=("POSIX_MQUEUE") # Enables POSIX message queues support
 	# Keyring and resource management
 	opts_y+=("PERSISTENT_KEYRINGS") # Enables persistent keyring support
 	opts_m+=("RESOURCE_COUNTERS")   # Enables resource counters support in cgroups

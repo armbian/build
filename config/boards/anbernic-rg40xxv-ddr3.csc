@@ -19,10 +19,9 @@ BOOTBRANCH_BOARD="tag:v2026.10"
 # The patcher picks up patch/u-boot/v2026.10-sunxi64/board_anbernic-rg40xxv-ddr3
 # automatically; only the shared patch dir belongs here.
 BOOTPATCHDIR="v2026.10-sunxi64"
-BOOT_LOGO="desktop"
 OVERLAY_PREFIX="sun50i-h616"
 KERNEL_TARGET="current,edge"
-KERNEL_TEST_TARGET="edge"
+KERNEL_TEST_TARGET="current"
 FORCE_BOOTSCRIPT_UPDATE="yes"
 
 # The v2 panel init sequence is required; the v1 firmware leaves the

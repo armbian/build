@@ -82,7 +82,14 @@ function kernel_config_initialize() {
 	# It is worthy noting that on the first run, it builds the tools, so the host-side compiler has to be working,
 	# regardless of the cross-build toolchain.
 	cd "${kernel_work_dir}" || exit_with_error "kernel_work_dir does not exist: ${kernel_work_dir}"
-	run_kernel_make olddefconfig
+	# KCONFIG_WARN_CHANGED_INPUT (Linux 7.3+) lists the options that Kconfig changed, eg, due to an unmet dependency.
+	declare olddefconfig_output="${kernel_work_dir}/.config.armbian.olddefconfig" line
+	run_kernel_make KCONFIG_WARN_CHANGED_INPUT=1 olddefconfig "2>&1 | tee '${olddefconfig_output}'"
+	while read -r line; do
+		[[ "${line}" == CONFIG_*": "*" ->"* ]] || continue
+		display_alert "Kconfig changed a requested option" "${line}" "wrn"
+	done < "${olddefconfig_output}"
+	run_host_command_logged rm -f "${olddefconfig_output}"
 
 	display_alert "Kernel configuration" "${LINUXCONFIG}" "info"
 }

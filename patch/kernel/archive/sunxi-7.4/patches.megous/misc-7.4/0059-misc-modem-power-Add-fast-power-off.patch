@@ -1,0 +1,311 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ondrej Jirman <megi@xff.cz>
+Date: Tue, 17 Nov 2026 21:20:44 +0100
+Subject: misc: modem-power: Add fast power off
+
+Powering the modem down the normal way takes a long time: the EG25-G
+gets a PWRKEY pulse and then the driver waits up to 30 s for STATUS or
+RI to show that the modem switched itself off, and a modem that does
+not react (eg. one sitting in EDL mode, or running a test kernel) always
+uses the full timeout before its power is cut.
+
+Add a fast power off that cuts the modem's power right away through its
+power switch (the regulator), without the modem's power down sequence:
+
+  echo 1 > /sys/.../fast_power_off
+
+It is queued like the other power requests. A normal power down that is
+still waiting for the modem when the fast power off is requested stops
+waiting and cuts the power; a power up in progress finishes first.
+
+Implemented for the EG25 and for the MG2723 when it has a regulator.
+Whatever the modem had not written yet is lost.
+
+Signed-off-by: Ondrej Jirman <megi@xff.cz>
+---
+ drivers/misc/modem-power.c | 143 +++++++++-
+ 1 file changed, 130 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/misc/modem-power.c b/drivers/misc/modem-power.c
+index 111111111111..222222222222 100644
+--- a/drivers/misc/modem-power.c
++++ b/drivers/misc/modem-power.c
+@@ -28,6 +28,14 @@
+  * - the driver tries to detect when the modem is killswitched off
+  *   and updates the driver status to reflect that
+  *
++ * Fast power off:
++ * - cuts the modem's power right away through its power switch (the
++ *   regulator), without the modem's own power down sequence, so whatever
++ *   the modem had not written yet is lost
++ * - a normal power down that is still waiting for the modem to switch
++ *   itself off stops waiting and cuts the power; a power up in progress
++ *   finishes first
++ *
+  * Suspend/resume:
+  * - suspend is blocked if powerup/down is in progress
+  * - modem can wakeup the host over gpio based IRQ (RI signal)
+@@ -64,6 +72,7 @@ enum {
+ 	MPWR_REQ_RESET,
+ 	MPWR_REQ_PWDN,
+ 	MPWR_REQ_PWUP,
++	MPWR_REQ_PWDN_FAST,
+ };
+ 
+ enum {
+@@ -105,6 +114,8 @@ struct mpwr_variant {
+ 	int (*power_init)(struct mpwr_dev* mpwr);
+ 	int (*power_up)(struct mpwr_dev* mpwr);
+ 	int (*power_down)(struct mpwr_dev* mpwr);
++	/* cut the power now, without the power down sequence */
++	int (*power_down_fast)(struct mpwr_dev* mpwr);
+ 	int (*reset)(struct mpwr_dev* mpwr);
+ 	void (*recv_msg)(struct mpwr_dev *mpwr, const char *msg);
+ 	int (*suspend)(struct mpwr_dev *mpwr);
+@@ -186,6 +197,8 @@ enum {
+         MPWR_F_RECEIVING_MSG,
+         /* eg25 */
+         MPWR_F_GOT_PDN,
++	/* fast power off requested: stop waiting for a power down */
++	MPWR_F_FAST_PDN,
+ 	/* config options */
+         MPWR_F_BLOCKED,
+ 	/* file */
+@@ -314,6 +327,22 @@ static int mpwr_mg2723_power_down(struct mpwr_dev* mpwr)
+ 	return 0;
+ }
+ 
++static int mpwr_mg2723_power_down_fast(struct mpwr_dev* mpwr)
++{
++	// no long press, the rail goes away right now: exactly what the
++	// comment above warns about, which is the point of a fast power off.
++	// Without a rail of our own there is nothing to cut.
++	if (!mpwr->regulator)
++		return -EOPNOTSUPP;
++
++	regulator_disable(mpwr->regulator);
++
++	gpiod_direction_input(mpwr->enable_gpio);
++	gpiod_direction_input(mpwr->reset_gpio);
++
++	return 0;
++}
++
+ static int mpwr_mg2723_reset(struct mpwr_dev* mpwr)
+ {
+ 	gpiod_set_value(mpwr->reset_gpio, 1);
+@@ -334,6 +363,7 @@ static const struct mpwr_variant mpwr_mg2723_variant = {
+ 	.power_init = mpwr_mg2723_power_init,
+ 	.power_up = mpwr_mg2723_power_up,
+ 	.power_down = mpwr_mg2723_power_down,
++	.power_down_fast = mpwr_mg2723_power_down_fast,
+ 	.reset = mpwr_mg2723_reset,
+ 	.gpios = mpwr_mg2723_gpios,
+ };
+@@ -722,9 +752,24 @@ static int mpwr_eg25_power_up(struct mpwr_dev* mpwr)
+ 	return -ENODEV;
+ }
+ 
+-static int mpwr_eg25_power_down_finish(struct mpwr_dev* mpwr)
++/* Release the modem's control signals and switch off its power. */
++static void mpwr_eg25_cut_power(struct mpwr_dev* mpwr)
+ {
+ 	struct gpio_desc *pwrkey_gpio = mpwr_eg25_get_pwrkey_gpio(mpwr);
++
++	gpiod_direction_input(mpwr->enable_gpio);
++	gpiod_direction_input(mpwr->reset_gpio);
++	gpiod_direction_input(mpwr->sleep_gpio);
++	gpiod_direction_input(pwrkey_gpio);
++	gpiod_direction_input(mpwr->host_ready_gpio);
++	gpiod_direction_input(mpwr->dtr_gpio);
++
++	regulator_disable(mpwr->regulator_vbus);
++	regulator_disable(mpwr->regulator);
++}
++
++static int mpwr_eg25_power_down_finish(struct mpwr_dev* mpwr)
++{
+ 	ktime_t start = ktime_get();
+ 	int ret;
+ 
+@@ -755,6 +800,9 @@ static int mpwr_eg25_power_down_finish(struct mpwr_dev* mpwr)
+ 	if (mpwr->status_gpio) {
+ 		/* wait up to 30s for status going high */
+ 		while (ktime_ms_delta(ktime_get(), start) < 30000) {
++			if (test_bit(MPWR_F_FAST_PDN, mpwr->flags))
++				goto fast_powerdown;
++
+ 			if (gpiod_get_value(mpwr->status_gpio)) {
+ 				if (ktime_ms_delta(ktime_get(), start) < 500)
+ 					dev_warn(mpwr->dev,
+@@ -779,8 +827,11 @@ static int mpwr_eg25_power_down_finish(struct mpwr_dev* mpwr)
+ 		}
+ 
+ 		ret = wait_event_timeout(mpwr->wait,
+-					 test_bit(MPWR_F_GOT_WAKEUP, mpwr->flags),
++					 test_bit(MPWR_F_GOT_WAKEUP, mpwr->flags) ||
++					 test_bit(MPWR_F_FAST_PDN, mpwr->flags),
+ 					 msecs_to_jiffies(30000));
++		if (test_bit(MPWR_F_FAST_PDN, mpwr->flags))
++			goto fast_powerdown;
+ 		if (ret <= 0) {
+ 			dev_warn(mpwr->dev,
+ 				 "RI signal didn't go low during shutdown, is modem really powering down?\n");
+@@ -796,18 +847,14 @@ static int mpwr_eg25_power_down_finish(struct mpwr_dev* mpwr)
+ 	}
+ 
+ powerdown:
+-	gpiod_direction_input(mpwr->enable_gpio);
+-	gpiod_direction_input(mpwr->reset_gpio);
+-	gpiod_direction_input(mpwr->sleep_gpio);
+-	gpiod_direction_input(pwrkey_gpio);
+-	gpiod_direction_input(mpwr->host_ready_gpio);
+-	gpiod_direction_input(mpwr->dtr_gpio);
+-
+-	regulator_disable(mpwr->regulator_vbus);
+-	regulator_disable(mpwr->regulator);
+-
++	mpwr_eg25_cut_power(mpwr);
+ 	return 0;
+ 
++fast_powerdown:
++	dev_warn(mpwr->dev,
++		 "Fast power off requested, cutting off power now.\n");
++	goto powerdown;
++
+ force_powerdown:
+ 	dev_warn(mpwr->dev,
+ 		 "Forcibly cutting off power, data loss may occur.\n");
+@@ -843,6 +890,14 @@ static int mpwr_eg25_power_down(struct mpwr_dev* mpwr)
+ 	return mpwr_eg25_power_down_finish(mpwr);
+ }
+ 
++static int mpwr_eg25_power_down_fast(struct mpwr_dev* mpwr)
++{
++	serdev_device_close(mpwr->serdev);
++	mpwr_eg25_cut_power(mpwr);
++
++	return 0;
++}
++
+ static void mpwr_finish_pdn_work(struct work_struct *work)
+ {
+ 	/*
+@@ -989,6 +1044,7 @@ static const struct mpwr_gpio mpwr_eg25_gpios[] = {
+ static const struct mpwr_variant mpwr_eg25_variant = {
+ 	.power_up = mpwr_eg25_power_up,
+ 	.power_down = mpwr_eg25_power_down,
++	.power_down_fast = mpwr_eg25_power_down_fast,
+ 	.recv_msg = mpwr_eg25_receive_msg,
+ 	.suspend = mpwr_eg25_suspend,
+ 	.resume = mpwr_eg25_resume,
+@@ -1054,6 +1110,26 @@ static void mpwr_power_down(struct mpwr_dev* mpwr)
+ 	}
+ }
+ 
++static void mpwr_power_down_fast(struct mpwr_dev* mpwr)
++{
++	struct device *dev = mpwr->dev;
++	int ret;
++
++	if (!test_bit(MPWR_F_POWERED, mpwr->flags))
++		return;
++
++	dev_info(dev, "fast power off");
++
++	ret = mpwr->variant->power_down_fast(mpwr);
++	if (ret) {
++		dev_err(dev, "fast power off failed (%d)", ret);
++	} else {
++		clear_bit(MPWR_F_POWERED, mpwr->flags);
++		sysfs_notify(&mpwr->dev->kobj, NULL, "powered");
++		dev_info(dev, "power cut off\n");
++	}
++}
++
+ static void mpwr_power_up(struct mpwr_dev* mpwr)
+ {
+ 	struct device *dev = mpwr->dev;
+@@ -1180,8 +1256,18 @@ static void mpwr_work_handler(struct work_struct *work)
+ 		mpwr_power_down(mpwr);
+ 	} else if (last_request == MPWR_REQ_PWUP) {
+ 		mpwr_power_up(mpwr);
++	} else if (last_request == MPWR_REQ_PWDN_FAST) {
++		mpwr_power_down_fast(mpwr);
+ 	}
+ 
++	/*
++	 * MPWR_F_FAST_PDN only cuts short a power down that was already
++	 * running when the fast power off was requested. The fast power off
++	 * request itself (queued behind it, or overridden by a later request)
++	 * does not need it, so it ends with whatever operation just ran.
++	 */
++	clear_bit(MPWR_F_FAST_PDN, mpwr->flags);
++
+ 	mutex_unlock(&mpwr->modem_lock);
+ 
+ 	clear_bit(MPWR_F_POWER_CHANGE_INPROGRESS, mpwr->flags);
+@@ -1325,7 +1411,8 @@ static ssize_t help_show(struct device *dev, struct device_attribute *attr, char
+ 			"2: dumb powerup (no AT commands and little error checking during powerup)\n"
+ 			"3: fastboot powerup (with biktor's patched aboot - #W_DISABLE held low during powerup)\n"
+ 			"4: alternate powerup (megi's userspace - DTR held high during powerup)\n\n"
+-			"echo N > powered_blocking can be used for the write to block until power status transition completes\n");
++			"echo N > powered_blocking can be used for the write to block until power status transition completes\n"
++			"echo 1 > fast_power_off cuts off the modem's power right away, without its power down sequence\n");
+ }
+ 
+ static ssize_t killswitched_show(struct device *dev,
+@@ -1366,6 +1453,34 @@ static ssize_t hard_reset_store(struct device *dev,
+ 	return len;
+ }
+ 
++static ssize_t fast_power_off_store(struct device *dev,
++				    struct device_attribute *attr,
++				    const char *buf, size_t len)
++{
++	struct mpwr_dev *mpwr = platform_get_drvdata(to_platform_device(dev));
++	bool val;
++	int ret;
++
++	if (test_bit(MPWR_F_BLOCKED, mpwr->flags))
++		return -EPERM;
++
++	if (!mpwr->variant->power_down_fast)
++		return -EOPNOTSUPP;
++
++	ret = kstrtobool(buf, &val);
++	if (ret)
++		return ret;
++	if (!val)
++		return len;
++
++	/* stop a power down that waits for the modem, then cut the power */
++	set_bit(MPWR_F_FAST_PDN, mpwr->flags);
++	wake_up(&mpwr->wait);
++	mpwr_request_power_change(mpwr, MPWR_REQ_PWDN_FAST, -1);
++
++	return len;
++}
++
+ static ssize_t debug_pins_store(struct device *dev,
+ 				struct device_attribute *attr,
+ 				const char *buf, size_t len)
+@@ -1404,6 +1519,7 @@ static DEVICE_ATTR_RO(killswitched);
+ static DEVICE_ATTR_RO(is_busy);
+ static DEVICE_ATTR_RO(help);
+ static DEVICE_ATTR_WO(hard_reset);
++static DEVICE_ATTR_WO(fast_power_off);
+ static DEVICE_ATTR_RW(debug_pins);
+ 
+ static struct attribute *mpwr_attrs[] = {
+@@ -1413,6 +1529,7 @@ static struct attribute *mpwr_attrs[] = {
+ 	&dev_attr_is_busy.attr,
+ 	&dev_attr_help.attr,
+ 	&dev_attr_hard_reset.attr,
++	&dev_attr_fast_power_off.attr,
+ 	&dev_attr_debug_pins.attr,
+ 	NULL,
+ };
+-- 
+Armbian
+

@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Darmur <2484663+Darmur@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:54:12 +0100
+Subject: power: reset: add SPU1705 power-off driver for NanoPi Fire3
+
+Power-off resets the NanoPi Fire3, because its boot firmware does not
+implement PSCI SYSTEM_OFF. Only the on-board SPU1705 MCU can cut the
+main 5 V rail.
+
+Add a power-off driver for the MCU and its device tree node.
+
+Tested on NanoPi Fire3, MCU firmware 1711.
+
+Signed-off-by: Darmur <2484663+Darmur@users.noreply.github.com>
+---
+ .../arm64/boot/dts/nexell/s5p6818-nanopi-fire3.dts | 18 ++++-
+ drivers/power/reset/Kconfig                        |  7 ++
+ drivers/power/reset/Makefile                       |  1 +
+ drivers/power/reset/spu1705-poweroff.c             | 89 ++++++++++++++++++++++
+ 4 files changed, 113 insertions(+), 2 deletions(-)
+ create mode 100644 drivers/power/reset/spu1705-poweroff.c
+
+diff --git a/arch/arm64/boot/dts/nexell/s5p6818-nanopi-fire3.dts b/arch/arm64/boot/dts/nexell/s5p6818-nanopi-fire3.dts
+index ebcf592..0efc02a 100644
+--- a/arch/arm64/boot/dts/nexell/s5p6818-nanopi-fire3.dts
++++ b/arch/arm64/boot/dts/nexell/s5p6818-nanopi-fire3.dts
+@@ -3,8 +3,7 @@
+  * FriendlyElec NanoPi Fire3 (octa-core S5P6818, 1 GiB).
+  * The stripped-down board: micro-SD only, no on-board eMMC, no SDIO WiFi /
+  * Bluetooth and no audio codec. It carries just the peripherals shared by the
+- * whole family - see s5p6818-nanopi3-common.dtsi - so there is nothing to add
+- * here beyond the board identity.
++ * whole family - see s5p6818-nanopi3-common.dtsi - plus the SPU1705 power MCU.
+  */
+ 
+ /dts-v1/;
+@@ -13,4 +12,19 @@
+ / {
+ 	model = "FriendlyElec NanoPi Fire3";
+ 	compatible = "friendlyarm,nanopi-fire3", "nexell,s5p6818";
++
++	/* Power MCU, switches the main 5 V rail */
++	i2c-pmu {
++		compatible = "i2c-gpio";
++		sda-gpios = <&gpio_e 31 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&gpio_e 30 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <5>;	/* ~100 kHz */
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		pmu@2d {
++			compatible = "friendlyarm,spu1705";
++			reg = <0x2d>;
++		};
++	};
+ };
+diff --git a/drivers/power/reset/Kconfig b/drivers/power/reset/Kconfig
+index 8900a22..40fafa2 100644
+--- a/drivers/power/reset/Kconfig
++++ b/drivers/power/reset/Kconfig
+@@ -384,4 +384,11 @@ config POWER_RESET_NEXELL
+ 	  PWRCONT/PWRMODE). Preferred over PSCI SYSTEM_RESET, which only does a
+ 	  partial reset on this SoC and reboots unreliably.
+ 
++config POWER_RESET_SPU1705
++	tristate "FriendlyELEC SPU1705 power-management MCU power-off"
++	depends on I2C && OF
++	help
++	  Power-off driver for the SPU1705 power MCU on the NanoPi Fire3.
++	  Without it, a power-off resets the board.
++
+ endif
+diff --git a/drivers/power/reset/Makefile b/drivers/power/reset/Makefile
+index 790b209..f82fe72 100644
+--- a/drivers/power/reset/Makefile
++++ b/drivers/power/reset/Makefile
+@@ -44,3 +44,4 @@ obj-$(CONFIG_NVMEM_REBOOT_MODE) += nvmem-reboot-mode.o
+ obj-$(CONFIG_POWER_MLXBF) += pwr-mlxbf.o
+ obj-$(CONFIG_POWER_RESET_QEMU_VIRT_CTRL) += qemu-virt-ctrl.o
+ obj-$(CONFIG_POWER_RESET_NEXELL) += nexell-restart.o
++obj-$(CONFIG_POWER_RESET_SPU1705) += spu1705-poweroff.o
+diff --git a/drivers/power/reset/spu1705-poweroff.c b/drivers/power/reset/spu1705-poweroff.c
+new file mode 100644
+index 0000000..a6b81e8
+--- /dev/null
++++ b/drivers/power/reset/spu1705-poweroff.c
+@@ -0,0 +1,89 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Power-off driver for the FriendlyELEC SPU1705 power MCU (NanoPi Fire3).
++ * Protocol from the vendor kernel, drivers/regulator/spu1705.c.
++ */
++
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/reboot.h>
++
++#define SPU1705_SET_PWR		0x12
++#define SPU1705_GET_INFO	0x21
++#define SPU1705_PWR_OFF		0x01
++
++static int spu1705_power_off(struct sys_off_data *data)
++{
++	struct i2c_client *client = data->cb_data;
++	u8 buf[2] = { SPU1705_SET_PWR, SPU1705_PWR_OFF };
++	int ret;
++
++	ret = i2c_master_send(client, buf, sizeof(buf));
++	if (ret != sizeof(buf)) {
++		dev_err(&client->dev, "power-off request failed: %d\n", ret);
++		return NOTIFY_DONE;
++	}
++
++	/* wait for the MCU to cut the 5 V rail */
++	mdelay(500);
++
++	return NOTIFY_DONE;
++}
++
++static int spu1705_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	u8 req = SPU1705_GET_INFO;
++	u8 id[4];
++	struct i2c_msg msgs[] = {
++		{ .addr = client->addr, .len = 1, .buf = &req },
++		{ .addr = client->addr, .flags = I2C_M_RD,
++		  .len = sizeof(id), .buf = id },
++	};
++	int ret;
++
++	ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
++	if (ret != ARRAY_SIZE(msgs))
++		return dev_err_probe(dev, ret < 0 ? ret : -EIO,
++				     "no answer from the power MCU\n");
++
++	/* same presence check as the vendor driver */
++	if (!id[0] || !id[1])
++		return dev_err_probe(dev, -ENODEV, "invalid MCU info %*ph\n",
++				     (int)sizeof(id), id);
++
++	dev_info(dev, "power MCU id 0x%02x, firmware %u\n",
++		 id[0], id[1] * 100 + id[2]);
++
++	/* run before PSCI SYSTEM_OFF, which resets this SoC */
++	return devm_register_sys_off_handler(dev, SYS_OFF_MODE_POWER_OFF,
++					     SYS_OFF_PRIO_FIRMWARE + 3,
++					     spu1705_power_off, client);
++}
++
++static const struct of_device_id spu1705_of_match[] = {
++	{ .compatible = "friendlyarm,spu1705" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, spu1705_of_match);
++
++static const struct i2c_device_id spu1705_id[] = {
++	{ "spu1705" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, spu1705_id);
++
++static struct i2c_driver spu1705_driver = {
++	.driver = {
++		.name = "spu1705-poweroff",
++		.of_match_table = spu1705_of_match,
++	},
++	.probe = spu1705_probe,
++	.id_table = spu1705_id,
++};
++module_i2c_driver(spu1705_driver);
++
++MODULE_DESCRIPTION("FriendlyELEC SPU1705 power-management MCU power-off driver");
++MODULE_LICENSE("GPL");

@@ -7,8 +7,6 @@ INTRODUCED="2024"
 KERNEL_TARGET="current,edge"
 KERNEL_TEST_TARGET="current"
 MODULES_BLACKLIST="simpledrm" # SimpleDRM conflicts with Panfrost
-FULL_DESKTOP="yes"
-BOOT_LOGO="desktop"
 BOOTCONFIG="odroid-n2l_defconfig"
 
 BOOTBRANCH_BOARD="tag:v2023.10"

@@ -20,6 +20,10 @@ function extension_prepare_config__home_assistant() {
 
         EXTRA_IMAGE_SUFFIXES+=("-homeassistant") # global array
 
+	# The first login waits for Home Assistant, whose containers do not fit into the
+	# small image. With the copy to another drive, the resize comes after that wait.
+	declare -g INSTALL_CLONE_SUPPORTED="no"
+
 }
 
 function pre_customize_image__500_add_ha_to_image() {
@@ -152,7 +156,8 @@ function pre_customize_image__500_add_ha_to_image() {
 
 	cat <<- PROVISIONING > "${SDCARD}/root/provisioning.sh"
 	#!/bin/bash
-	trap 'rm -- "\$0"' EXIT
+	# armbian-firstlogin sources this file: no exit trap here, and \$0 is not this file.
+	rm -f /root/provisioning.sh
 	sleep 5
 	for s in {1..50};do
 		for i in {0..100..10}; do
@@ -160,7 +165,8 @@ function pre_customize_image__500_add_ha_to_image() {
 			echo "\$i"
 			sleep 2
 		done
-		if [[ -n "\$(ss | grep 8123)" ]]; then
+		# Until Home Assistant is there, a "landingpage" holds its place.
+		if ha core info 2> /dev/null | grep "^version:" | grep -qv landingpage; then
 				break;
 		fi
 	done | dialog --gauge "Preparing Home Assistant Supervised\n\nPlease wait! (can take 15 minutes) " 10 50 0
