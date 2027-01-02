@@ -28,3 +28,9 @@ enable_extension "aic8800-bluetooth"
 function post_family_config__radxa_cubie_a5e_use_usb3_detection_bootscript() {
 	declare -g BOOTSCRIPT="boot-radxa-cubie-a5e.cmd:boot.cmd"
 }
+
+function post_family_config__radxa_cubie_a5e_eas() {
+	if [[ "$BRANCH" == "edge" ]]; then
+		declare -g GOVERNOR=schedutil
+	fi
+}
