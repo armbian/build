@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "D.R.racer" <drracer@seznam.cz>
+Date: Mon, 28 Dec 2026 07:32:28 +0100
+Subject: media: cedrus: h264 enc: rate control details from the vendor library
+
+Four rate-control details of the A20 vendor encoder library
+(Allwinner's libvencoder), which we studied by disassembling it. They
+are kept in one separate commit so that reviewers can decide whether
+this origin is acceptable.
+
+- The budget carried over between periods is clamped to twice the
+  period's allocation, and the buffer fullness to one second of bits.
+  Without these bounds, a long quiet scene builds up credit (about 58
+  Mbit after 25 minutes of a dark camera at 300 kbit/s) that a later
+  busy scene spends far above the target: in a test at 1 Mbit/s, 5
+  minutes of a static picture left about 190 Mbit, spent in 12 s at
+  about 17 Mbit/s.
+- The initial QP follows a bits-per-pixel ramp instead of JM's table.
+- The first P frame of a period continues the P-frame QP chain.
+
+The library feeds the macroblock texture and header bit counts into
+its model in the same way as the previous commit.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ .../media/sunxi/cedrus/cedrus_enc_rc.c        | 93 ++++++++++++-------
+ .../media/sunxi/cedrus/cedrus_enc_rc.h        |  1 -
+ 2 files changed, 57 insertions(+), 37 deletions(-)
+
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.c b/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.c
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.c
+@@ -369,18 +369,34 @@ static bool rc_windowed(const struct cedrus_enc_rc *rc)
+  */
+ static void rc_init_period(struct cedrus_enc_rc *rc, int frames, int np)
+ {
++	struct rcn prev_bit_rate = rc->bit_rate, prev_frame_rate = rc->frame_rate;
++	s64 alloc;
++
++	/* A new bitrate or frame interval applies from this period on */
++	rc->bit_rate = rcn_int(rc->cfg.bitrate);
++	rc->frame_rate = rcn_div(rcn_int(rc->cfg.fps_num), rcn_int(rc->cfg.fps_den));
++	alloc = rc_frames_bits(rc, frames);
++
++	/*
++	 * The budget carried over from the previous periods is clamped to
++	 * twice the new period's allocation, so a long quiet (or busy) scene
++	 * cannot build up an unbounded credit (or debt), and the buffer
++	 * fullness to one second of bits of the new rate. These bounds come
++	 * from the A20 vendor encoder library (Allwinner's libvencoder); JM
++	 * plans a sequence of known length and needs none.
++	 */
++	rc->remaining_bits = clamp_t(s64, rc->remaining_bits, -2 * alloc, 2 * alloc);
++	rc->buffer_fullness = clamp_t(s64, rc->buffer_fullness, -rcn_trunc(rc->bit_rate),
++				      rcn_trunc(rc->bit_rate));
+ 	rc->lower_bound = rcn_trunc(rcn_add(rcn_int(rc->remaining_bits),
+-					    rcn_div(rc->bit_rate, rc->frame_rate)));
++					    rcn_div(prev_bit_rate, prev_frame_rate)));
+ 	rc->upper_bound1 = rcn_trunc(rcn_add(rcn_int(rc->remaining_bits),
+-					     rcn_mul(rc->bit_rate,
++					     rcn_mul(prev_bit_rate,
+ 						     rcn_div(rcn_int(2048), rcn_int(1000)))));
+-	rc->bit_rate = rcn_int(rc->cfg.bitrate);
+-	rc->frame_rate = rcn_div(rcn_int(rc->cfg.fps_num), rcn_int(rc->cfg.fps_den));
+-	rc->remaining_bits += rc_frames_bits(rc, frames);
++	rc->remaining_bits += alloc;
+ 	rc->np = np;
+ 	rc->total_p_frames = np;
+ 	rc->p_pictures = 0;
+-	rc->window_intra = np < frames;
+ }
+ 
+ /*
+@@ -483,8 +499,16 @@ static int rc_p_qp(struct cedrus_enc_rc *rc)
+ 	int qmin = rc->cfg.qp_min, qmax = rc->cfg.qp_max, mqp = rc->pm_qp, q;
+ 	s64 bits, min_bits;
+ 
+-	if (!rc->p_pictures)	/* first P of the period, or addition 2 */
+-		return rc->window_intra ? rc->my_initial_qp : rc->curr_last_qp;
++	/*
++	 * The first P frame of every period continues the P-frame QP chain
++	 * (the last P QP; in the first GOP, the initial QP - 1), where JM
++	 * restarts it at the GOP's start QP. This behaviour comes from the A20
++	 * vendor encoder library (Allwinner's libvencoder). On the replay bench
++	 * it improved GOP 12 rate control: rate error 0.83 -> 0.68 %, GOP
++	 * budget error 7.82 -> 7.48 %, QP sd 3.45 -> 3.17.
++	 */
++	if (!rc->p_pictures)
++		return rc->curr_last_qp;
+ 
+ 	rc_init_pict(rc);
+ 	rc->current_frame_mad = rcn_add(rcn_mul(rc->mad_c1, rc->picture_mad[0]), rc->mad_c2);
+@@ -568,9 +592,8 @@ static void rc_commit_qp(struct cedrus_enc_rc *rc, bool intra, int qp)
+ 	} else if (intra) {
+ 		/*
+ 		 * JM rc_init_GOP() also sets CurrLastQP = start QP - 1 and
+-		 * Pm_Qp. Neither is read before the next P frame sets it: the
+-		 * first P frame takes the start QP, and the all-intra rule
+-		 * keeps its own CurrLastQP.
++		 * Pm_Qp. Both are kept: the first P frame continues from
++		 * CurrLastQP, and Pm_Qp is read only after it.
+ 		 */
+ 		rc->my_initial_qp = q;
+ 		rc->qp_last_gop = q;
+@@ -600,6 +623,12 @@ static void rc_update_pict(struct cedrus_enc_rc *rc, u32 bits)
+ 
+ 	rc->remaining_bits -= bits;
+ 	rc->buffer_fullness += delta;
++	/*
++	 * Buffer fullness is clamped to one second of bits, as in the A20
++	 * vendor encoder library (Allwinner's libvencoder).
++	 */
++	rc->buffer_fullness = clamp_t(s64, rc->buffer_fullness, -rcn_trunc(rc->bit_rate),
++				      rcn_trunc(rc->bit_rate));
+ 	rc->lower_bound -= delta;
+ 	rc->upper_bound1 -= delta;
+ 	rc->upper_bound2 = rcn_trunc(rcn_mul(rcn_int(rc->upper_bound1), rc_omega()));
+@@ -672,36 +701,28 @@ int cedrus_enc_rc_set_config(struct cedrus_enc_rc *rc, const struct cedrus_enc_r
+ }
+ 
+ /*
+- * JM rc_init_seq(): the initial QP from the bits per pixel, with JM's
+- * thresholds (in 1/10 bpp) for QCIF, CIF and larger pictures.
++ * The initial QP from the bits per pixel: 35 up to 0.05 bpp, then falling
++ * linearly towards 25 up to 0.3 bpp, 20 above 0.3 and up to 0.6 bpp, 10
++ * above. This replaces JM's table and comes from the A20 vendor encoder
++ * library (Allwinner's libvencoder). On the replay bench it improved GOP 12
++ * rate control: GOP budget error 7.82 -> 7.34 %, at high rates
++ * 2.49 -> 0.72 %, QP sd 3.45 -> 3.00; low rates unchanged.
+  */
+ static int rc_initial_qp(const struct cedrus_enc_rc *rc)
+ {
+ 	const struct cedrus_enc_rc_config *cfg = &rc->cfg;
+-	struct rcn bpp10;
+-	int l1, l2, l3;
+-
+-	bpp10 = rcn_div(rcn_mul(rc->bit_rate, rcn_int(10)),
+-			rcn_mul(rcn_mul(rcn_int(cfg->width), rc->frame_rate),
+-				rcn_int(cfg->height)));
+-	if (cfg->width == 176) {
+-		l1 = 1;
+-		l2 = 3;
+-		l3 = 6;
+-	} else if (cfg->width == 352) {
+-		l1 = 2;
+-		l2 = 6;
+-		l3 = 12;
+-	} else {
+-		l1 = 6;
+-		l2 = 14;
+-		l3 = 24;
+-	}
+-	if (rcn_cmp(bpp10, rcn_int(l1)) <= 0)
++	struct rcn bpp100;
++
++	bpp100 = rcn_div(rcn_mul(rc->bit_rate, rcn_int(100)),
++			 rcn_mul(rcn_mul(rcn_int(cfg->width), rc->frame_rate),
++				 rcn_int(cfg->height)));
++	if (rcn_cmp(bpp100, rcn_int(5)) <= 0)
+ 		return 35;
+-	if (rcn_cmp(bpp10, rcn_int(l2)) <= 0)
+-		return 25;
+-	if (rcn_cmp(bpp10, rcn_int(l3)) <= 0)
++	if (rcn_cmp(bpp100, rcn_int(30)) <= 0)
++		return rcn_trunc(rcn_sub(rcn_int(35),
++					 rcn_mul(rcn_sub(bpp100, rcn_int(5)),
++						 rcn_div(rcn_int(4), rcn_int(10)))));
++	if (rcn_cmp(bpp100, rcn_int(60)) <= 0)
+ 		return 20;
+ 	return 10;
+ }
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.h b/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.h
+index 111111111111..222222222222 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_rc.h
+@@ -53,7 +53,6 @@ struct cedrus_enc_rc {
+ 	int np;				/* Np: P frames left in the period */
+ 	int total_p_frames;		/* TotalPFrame */
+ 	int p_pictures;			/* NumberofPPicture */
+-	bool window_intra;		/* the period started with an intra frame */
+ 
+ 	/* Frame target (JM rc_init_pict) */
+ 	struct rcn target_buffer_level, delta_p, wp;
+-- 
+Armbian

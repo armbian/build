@@ -15,8 +15,6 @@ BOOT_FDT_FILE="allwinner/sun60i-a733-cubie-a7s.dtb"
 # WiFi/BT = AIC8800D80 over USB
 MODULES="aic_load_fw_usb aic8800_fdrv_usb aic_btusb_usb"
 PACKAGE_LIST_BOARD="rfkill bluetooth bluez bluez-tools"
-AIC8800_TYPE="usb"
-enable_extension "radxa-aic8800"
 
 # Boot blobs extracted from Radxa A733 A7S image
 SUNXI_BOOT0_SDCARD_FEX="${SRC}/packages/blobs/sunxi/sun60iw2/boot0_cubie-a7s.fex"

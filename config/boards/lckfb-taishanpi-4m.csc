@@ -2,7 +2,7 @@
 BOARD_NAME="TaishanPi 4M"
 BOARD_VENDOR="jlclab"
 BOARDFAMILY="rockchip-rk3588"
-BOARD_MAINTAINER="gahingwoo"
+BOARD_MAINTAINER="JasonYANG170 gahingwoo"
 INTRODUCED="2026"
 BOOTCONFIG="lckfb-tspi-4m-rk3588_defconfig"
 KERNEL_TARGET="vendor,edge"

@@ -15,7 +15,6 @@ OTA_ENABLE="yes"
 SERIALCON="ttyFIQ0,ttyGS0"
 BT_UART="/dev/ttyS4"
 # No AIC8800 on this board: WiFi/BT is WQ9201S (DKMS below).
-SEEED_AIC_BLUEZ_ENABLE="no"
 SEEED_MORSE_ENABLE="yes"
 SEEED_WIRELESS_REGDOM="${SEEED_WIRELESS_REGDOM:-US}"
 # Open-source panfrost driver + Mesa userspace for the Mali-G52. "mali"

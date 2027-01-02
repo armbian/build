@@ -15,13 +15,11 @@ BOOT_FDT_FILE="sun55i-a527-cubie-a5e.dtb"
 IMAGE_PARTITION_TABLE="msdos"
 BOOTFS_TYPE="fat"
 
-PACKAGE_LIST_BOARD="rfkill bluetooth bluez bluez-tools memtester"
+PACKAGE_LIST_BOARD="memtester"
 
 # AIC8800D80 WiFi on SDIO, Bluetooth on UART
-AIC8800_TYPE="sdio"
-AIC8800_SDIO_BT="yes"
-AIC8800_MODPROBE_OPTIONS="options aic8800_fdrv_sdio aicwf_dbg_level=0 custregd=0 ps_on=0"
-enable_extension "radxa-aic8800"
+AIC8800_BT_UART="/dev/ttyS1"
+enable_extension "aic8800-bluetooth"
 
 # The A5E shares one combophy between PCIe/NVMe and USB3. The board boot
 # script probes NVMe before Linux starts and applies the USB3 overlay only

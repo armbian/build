@@ -75,9 +75,6 @@ function seeed_recomputer_install_from_apt() {
 }
 
 # Install Seeed common packages (USB gadget, Morse tools).
-# fcs960k-aic-bluez is NOT installed here — it conflicts with bluez,
-# which is pulled in by desktop packages. It is installed in a separate
-# post_repo_customize_image hook after all desktop/extension packages.
 function pre_install_distribution_specific__recomputer_install_seeed_packages() {
 	display_alert "Installing Seeed packages from APT repo" "seeed-apt" "info"
 
@@ -91,118 +88,6 @@ function pre_install_distribution_specific__recomputer_install_seeed_packages() 
 	seeed_recomputer_install_from_apt "${pkgs[@]}" # this does nothing if array is empty
 
 	display_alert "Seeed packages installed successfully" "seeed-apt: ${pkgs[*]}" "info"
-}
-
-# Install fcs960k-aic-bluez AFTER all desktop/extension packages.
-# This package conflicts with bluez; desktop pulls in bluez during
-# install_distribution_agnostic, so we install fcs960k last to replace it.
-# apt's conflict resolution removes packages that depend on bluez
-# (e.g. gnome-session, gnome-control-center, gdm3).
-# We perform snapshot and diff entirely inside chroot to avoid
-# pipe/process-substitution issues with dpkg-query across chroot boundary.
-function post_repo_customize_image__recomputer_install_fcs960k_bluez() {
-	if [[ "${SEEED_AIC_BLUEZ_ENABLE:-"${SEEED_DEFAULT_ENABLE:-"yes"}"}" == "no" ]]; then
-		display_alert "$BOARD" "Skipping Seeed fcs960k-aic-bluez (SEEED_AIC_BLUEZ=no)" "info"
-		return 0
-	fi
-
-	display_alert "Installing fcs960k-aic-bluez (replacing bluez)" "seeed-apt" "info"
-
-	display_alert "Actually Installing fcs960k-aic-bluez (replacing bluez) now" "seeed-apt" "debug"
-	seeed_recomputer_install_from_apt fcs960k-aic-bluez
-
-	# fcs960k-aic-bluez replaces bluez but does not ship a bluetooth.service
-	# unit. Create one pointing to fcs960k's bluetoothd so that
-	# aic-bluetooth.service (which Requires=bluetooth.service) can start.
-	if [[ -f "${SDCARD}/usr/libexec/bluetooth/bluetoothd" ]] && [[ ! -f "${SDCARD}/lib/systemd/system/bluetooth.service" ]] && [[ ! -f "${SDCARD}/usr/lib/systemd/system/bluetooth.service" ]]; then
-		cat > "${SDCARD}/lib/systemd/system/bluetooth.service" <<- 'EOF'
-			[Unit]
-			Description=Bluetooth service
-			After=dbus.service
-			ConditionPathDirectory=/sys/class/bluetooth
-
-			[Service]
-			Type=dbus
-			BusName=org.bluez
-			ExecStart=/usr/libexec/bluetooth/bluetoothd
-			Restart=on-failure
-			RestartSec=5
-
-			[Install]
-			WantedBy=bluetooth.target
-			Also=aic-bluetooth.service
-			Alias=dbus-org.bluez.service
-		EOF
-	fi
-
-	return 0
-}
-
-# AIC8800 wireless tweaks (BSP-level)
-function post_family_tweaks_bsp__recomputer_aic8800_wireless() {
-	if [[ "${SEEED_AIC_BLUEZ_ENABLE:-"${SEEED_DEFAULT_ENABLE:-"yes"}"}" == "no" ]]; then
-		display_alert "$BOARD" "Skipping Seeed AIC8800 Tweaks (SEEED_AIC_BLUEZ=no)" "info"
-		return 0
-	fi
-
-	display_alert "$BOARD" "Installing AIC8800 Tweaks" "info"
-	mkdir -p "${destination}"/etc/modprobe.d
-	mkdir -p "${destination}"/etc/modules-load.d
-
-	cat > "${destination}"/etc/modprobe.d/aic8800-wireless.conf <<- EOT
-		options aic8800_fdrv_sdio aicwf_dbg_level=0 custregd=0 ps_on=0
-	EOT
-
-	cat > "${destination}"/etc/modules-load.d/aic8800-btlpm.conf <<- EOT
-		hidp
-		rfcomm
-		bnep
-		aic8800_btlpm_sdio
-	EOT
-
-	if [[ -d "$SRC/packages/bsp/aic8800" ]]; then
-		install -d -m 0755 "${destination}/usr/bin"
-		install -m 0755 "$SRC/packages/bsp/aic8800/aic-bluetooth" "${destination}/usr/bin/aic-bluetooth"
-
-		# BT UART differs between boards
-		sed -i "s|/dev/ttyS1|${BT_UART}|g" "${destination}/usr/bin/aic-bluetooth"
-
-		install -d -m 0755 "${destination}/usr/lib/systemd/system"
-		install -m 0644 "$SRC/packages/bsp/aic8800/aic-bluetooth.service" "${destination}/usr/lib/systemd/system/aic-bluetooth.service"
-	else
-		display_alert "$BOARD" "Skipping AIC8800 BT assets (packages/bsp/aic8800 not found)" "warn"
-	fi
-}
-
-# Enable AIC8800 Bluetooth Service
-function post_family_tweaks__recomputer_enable_aic8800_bluetooth_service() {
-	if [[ "${SEEED_AIC_BLUEZ_ENABLE:-"${SEEED_DEFAULT_ENABLE:-"yes"}"}" == "no" ]]; then
-		display_alert "$BOARD" "Skipping Seeed AIC8800 Bluetooth Service (SEEED_AIC_BLUEZ=no)" "info"
-		return 0
-	fi
-
-	display_alert "$BOARD" "Enabling AIC8800 Bluetooth Service" "info"
-	if chroot_sdcard test -f /usr/lib/systemd/system/aic-bluetooth.service ||
-		chroot_sdcard test -f /lib/systemd/system/aic-bluetooth.service ||
-		chroot_sdcard test -f /etc/systemd/system/aic-bluetooth.service; then
-		chroot_sdcard systemctl --no-reload enable aic-bluetooth.service
-
-		# Soften hard dependency on bluetooth.service — use sed instead of
-		# drop-in override (systemd drop-in cannot reliably clear list-type
-		# directives like Requires= on this version).  fcs960k-aic-bluez
-		# replaces bluez but does not ship bluetooth.service, so the base
-		# unit's Requires=bluetooth.service would block aic-bluetooth.
-		sed -i 's/^Requires=bluetooth.service bluetooth.target$/Wants=bluetooth.service/' \
-			"${SDCARD}"/usr/lib/systemd/system/aic-bluetooth.service \
-			"${SDCARD}"/lib/systemd/system/aic-bluetooth.service \
-			"${SDCARD}"/etc/systemd/system/aic-bluetooth.service 2> /dev/null || true
-		sed -i 's/^After=bluetooth.service bluetooth.target$/After=bluetooth.target/' \
-			"${SDCARD}"/usr/lib/systemd/system/aic-bluetooth.service \
-			"${SDCARD}"/lib/systemd/system/aic-bluetooth.service \
-			"${SDCARD}"/etc/systemd/system/aic-bluetooth.service 2> /dev/null || true
-	else
-		display_alert "$BOARD" "aic-bluetooth.service not found in image; skipping enable" "warn"
-	fi
 }
 
 # USB gadget defaults (ACM + RNDIS, usb0 management link)

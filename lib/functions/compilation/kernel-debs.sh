@@ -618,6 +618,9 @@ function kernel_package_callback_linux_headers() {
 	# Note: 'pahole | dwarves' alternative — older releases (buster/bullseye/focal) ship pahole inside the
 	# 'dwarves' package; standalone 'pahole' exists from bookworm/jammy onward. When support for these
 	# releases is dropped, simplify to 'pahole'.
+	# DKMS builds modules with LLVM=1 when the kernel was built with Clang.
+	declare compiler_depends="gcc"
+	[[ "${KERNEL_COMPILER}" == "clang" ]] && compiler_depends="gcc, clang, lld, llvm"
 	cat <<- CONTROL_FILE > "${package_DEBIAN_dir}/control"
 		Version: ${artifact_version}
 		Maintainer: ${MAINTAINER} <${MAINTAINERMAIL}>
@@ -626,7 +629,7 @@ function kernel_package_callback_linux_headers() {
 		Architecture: ${ARCH}
 		Priority: optional
 		Provides: linux-headers (= ${kernel_version}), linux-headers-armbian, armbian-$BRANCH
-		Depends: make, gcc, libc6-dev, bison, flex, libssl-dev, libelf-dev, pahole | dwarves, python3
+		Depends: make, ${compiler_depends}, libc6-dev, bison, flex, libssl-dev, libelf-dev, pahole | dwarves, python3
 		Description: Armbian Linux $BRANCH headers ${kernel_version_family}
 		 This package provides kernel header files for ${kernel_version_family}
 		 .

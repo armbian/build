@@ -13,8 +13,7 @@ BOOT_FDT_FILE="rockchip/rk3576-photonicat2.dtb"
 BOOT_SCENARIO="spl-blobs"
 IMAGE_PARTITION_TABLE="gpt"
 BOARD_FIRMWARE_INSTALL="-full"
-ENABLE_EXTENSIONS="radxa-aic8800,photonicat-pm"
-AIC8800_TYPE="usb"
+ENABLE_EXTENSIONS="photonicat-pm"
 
 # Enable btrfs support in u-boot
 enable_extension "uboot-btrfs"

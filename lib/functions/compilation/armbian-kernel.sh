@@ -101,12 +101,14 @@ function armbian_kernel_config__force_pa_va_48_bits_on_arm64() {
 # to "no", the function disables all debug and BTF options (while leaving eBPF options unchanged).
 # Otherwise, it checks if the system has at least 6451 MiB of available RAM. If memory is
 # insufficient and KERNEL_BTF is not explicitly set to "yes", the function exits with an error.
+# The RAM check is skipped for the download-artifact command, which never builds.
 # When sufficient memory is available or KERNEL_BTF is forced to "yes", it enables eBPF and BTF
 # support, including a set of related debug options.
 #
 # Globals:
 #   KERNEL_BTF   - Determines whether BTF debug information should be enabled ("yes" to enable,
 #                  "no" to disable).
+#   ARMBIAN_COMMAND - The RAM check is skipped if this is "download-artifact".
 #   /proc/meminfo - Used to calculate available system memory in MiB.
 #
 # Outputs:
@@ -132,7 +134,9 @@ function armbian_kernel_config__600_enable_ebpf_and_btf_info() {
 		available_physical_memory_mib=$(($(awk '/MemAvailable/ {print $2}' /proc/meminfo) / 1024)) # MiB
 		display_alert "Considering available RAM for BTF build" "${available_physical_memory_mib}/${needed_physical_memory_mib} MiB" "info"
 
-		if [[ ${available_physical_memory_mib} -lt ${needed_physical_memory_mib} ]]; then # If less than needed RAM is available, then exit with an error, telling the user to avoid pain and set KERNEL_BTF=no ...
+		if [[ "${ARMBIAN_COMMAND}" == "download-artifact" ]]; then # Never builds: we're only here to calculate the version hash, so RAM is irrelevant. The options below must still be set.
+			display_alert "Skipping RAM check for BTF build" "download-artifact does not build the kernel" "info"
+		elif [[ ${available_physical_memory_mib} -lt ${needed_physical_memory_mib} ]]; then # If less than needed RAM is available, then exit with an error, telling the user to avoid pain and set KERNEL_BTF=no ...
 			if [[ "${KERNEL_BTF}" == "yes" ]]; then                                          # ... except if the user knows better, and has set KERNEL_BTF=yes, then we'll just warn.
 				display_alert "Not enough RAM available (${available_physical_memory_mib}/${needed_physical_memory_mib} MiB) for BTF build" "but KERNEL_BTF=yes is set; enabling BTF" "warn"
 			else

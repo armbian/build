@@ -48,7 +48,7 @@ driver_wifi_injection() {
 # Sets armbian_drivers_dir. The caller declares that variable.
 function kernel_drivers_fetch_armbian_drivers() {
 	# Attach to specific commit (is branch:main)
-	local armbian_drivers_ver='commit:3e78160447f1a3bd000d8381200ba6442f845b90' # Commit date: Dec 21st 2026 (please update when updating commit ref)
+	local armbian_drivers_ver='commit:08a765728462911d2d2bd153c16a3aaced4d19ae' # Commit date: Dec 28th 2026 (please update when updating commit ref)
 
 	fetch_from_repo "$GITHUB_SOURCE/armbian/drivers" "armbian-drivers" "${armbian_drivers_ver}" "yes" # https://github.com/armbian/drivers
 	armbian_drivers_dir="${SRC}/cache/sources/armbian-drivers/${armbian_drivers_ver#*:}"
@@ -540,6 +540,55 @@ driver_swt6621s() {
 		display_alert "Done adding" "Wireless drivers for Seekwave SWT6621S" "info"
 	else
 		display_alert "Skipping" "Wireless drivers for Seekwave SWT6621S" "info"
+	fi
+}
+
+driver_aic8800() {
+
+	# Wireless/Bluetooth drivers for the AICSemi AIC8800 chips (SDIO and USB), from the vendor SDK
+	# Sources are added by family and kernel version; the kernel configs decide which CONFIG_AIC8800_SDK_* are on
+	# Firmware: armbian-firmware aic8800/{SDIO,USB}/; modules autoload by SDIO/USB alias
+	# UART Bluetooth of the SDIO modules: see the aic8800-bluetooth extension
+
+	local add_aic8800="no"
+	case "${LINUXFAMILY}" in
+		rk35xx | rockchip)
+			[[ "${BRANCH}" == vendor* ]] && add_aic8800="yes"
+			;;
+		rockchip64 | sunxi64)
+			linux-version compare "${version}" ge 6.18 && add_aic8800="yes"
+			;;
+		sun60iw2 | qcs6490 | realtek-rtd1619b | sophgo-sg200x-arm64 | sophgo-sg200x-riscv64)
+			add_aic8800="yes"
+			;;
+	esac
+
+	if [[ "${add_aic8800}" == "yes" ]]; then
+
+		display_alert "Adding" "Wireless drivers for AICSemi AIC8800" "info"
+
+		local armbian_drivers_dir
+		kernel_drivers_fetch_armbian_drivers
+		cd "$kerneldir" || exit
+
+		# "aic8800_sdk", as "aic8800" is taken by the copies in some vendor kernels
+		kernel_drivers_rm_sources "$kerneldir/drivers/net/wireless/aic8800_sdk"
+		mkdir -p "$kerneldir/drivers/net/wireless/aic8800_sdk/"
+
+		# Copy the driver source, without pcie/
+		cp -R "${armbian_drivers_dir}"/aic8800/{Kconfig,Makefile,aic8800-sdk-fw.h,sdio,usb} \
+			"$kerneldir/drivers/net/wireless/aic8800_sdk"
+
+		# Add to section Makefile. The Makefiles below it check the three Kconfig symbols.
+		echo "obj-y += aic8800_sdk/" >> "$kerneldir/drivers/net/wireless/Makefile"
+
+		# Add to Kconfig
+		sed -i '/source "drivers\/net\/wireless\/ti\/Kconfig"/a source "drivers\/net\/wireless\/aic8800_sdk\/Kconfig"' \
+			"$kerneldir/drivers/net/wireless/Kconfig"
+
+		display_alert "Done adding" "Wireless drivers for AICSemi AIC8800" "info"
+	else
+		display_alert "Skipping" "Wireless drivers for AICSemi AIC8800" "info"
 	fi
 }
 

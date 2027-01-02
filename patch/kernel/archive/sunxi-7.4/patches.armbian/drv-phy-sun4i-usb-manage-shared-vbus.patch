@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Juan Sanchez Fuentes <juanesf91@gmail.com>
+Date: Wed, 30 Dec 2026 00:00:00 +0000
+Subject: phy: sun4i-usb: manage shared VBUS for PHY2 on dual-route SoCs
+
+On dual-route SoCs, a board can share one VBUS switch between PHY0 and
+PHY2 and detect external VBUS on the same net. Skip local VBUS power on
+PHY2 when external VBUS is present. Keep a regulator reference when PHY0
+already enabled the shared supply, so PHY0 release does not cut USB3
+host power. Track PHY2 host activity and restore local VBUS when
+external VBUS is removed, without depending on PHY0 ID state or PHY0
+initialization. Synchronize the detection path with PHY2 power control.
+
+Signed-off-by: Juan Sanchez Fuentes <juanesf91@gmail.com>
+Co-authored-by: OpenCode (Hy4.1 flash Free) <noreply@opencode.ai>
+Assisted-by: OpenCode (Hy4.1 flash Free) <noreply@opencode.ai>
+---
+ drivers/phy/allwinner/phy-sun4i-usb.c | 88 +++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 82 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/phy/allwinner/phy-sun4i-usb.c b/drivers/phy/allwinner/phy-sun4i-usb.c
+index 111111111111..222222222222 100644
+@@ -129,6 +129,7 @@
+ 	/* phy0 / otg related variables */
+ 	struct extcon_dev *extcon;
+ 	bool phy0_init;
++	bool phy2_active;
+ 	struct gpio_desc *id_det_gpio;
+ 	struct gpio_desc *vbus_det_gpio;
+ 	struct power_supply *vbus_power_supply;
+@@ -410,6 +411,9 @@
+ 		reset_control_assert(phy2->reset);
+ 	}
+ 
++	if (phy->index == 2 && data->cfg->phy0_dual_route)
++		data->phy2_active = false;
++
+ 	sun4i_usb_phy_passby(phy, 0);
+ 	reset_control_assert(phy->reset);
+ 	clk_disable_unprepare(phy->clk2);
+@@ -493,19 +497,41 @@
+ 	if (phy->index == 0 && data->cfg->phy0_dual_route)
+ 		return 0;
+ 
++	if (phy->index == 2 && data->cfg->phy0_dual_route)
++		data->phy2_active = true;
++
+ 	if (!phy->vbus || phy->regulator_on)
+ 		return 0;
+ 
+-	/* For phy0 only turn on Vbus if we don't have an ext. Vbus */
+-	if (phy->index == 0 && sun4i_usb_phy0_have_vbus_det(data) &&
+-				data->vbus_det) {
++	/* Do not turn on Vbus if an external supply is detected. */
++	if (sun4i_usb_phy0_have_vbus_det(data) &&
++	    ((phy->index == 0 && data->vbus_det) ||
++	     (data->cfg->phy0_dual_route && phy->index == 2 &&
++	      sun4i_usb_phy0_get_vbus_det(data)))) {
++		/*
++		 * Keep a reference on the shared local VBUS if PHY0 already
++		 * enabled it, so its release cannot power off PHY2.
++		 */
++		if (phy->index == 2 && data->phys[0].regulator_on) {
++			ret = regulator_enable(phy->vbus);
++			if (ret) {
++				if (phy->index == 2 &&
++				    data->cfg->phy0_dual_route)
++					data->phy2_active = false;
++				return ret;
++			}
++			phy->regulator_on = true;
++		}
+ 		dev_warn(&_phy->dev, "External vbus detected, not enabling our own vbus\n");
+ 		return 0;
+ 	}
+ 
+ 	ret = regulator_enable(phy->vbus);
+-	if (ret)
++	if (ret) {
++		if (phy->index == 2 && data->cfg->phy0_dual_route)
++			data->phy2_active = false;
+ 		return ret;
++	}
+ 
+ 	phy->regulator_on = true;
+ 
+@@ -525,6 +551,9 @@
+ 	if (phy->index == 0 && data->cfg->phy0_dual_route)
+ 		return 0;
+ 
++	if (phy->index == 2 && data->cfg->phy0_dual_route)
++		data->phy2_active = false;
++
+ 	if (!phy->vbus || !phy->regulator_on)
+ 		return 0;
+ 
+@@ -676,6 +705,49 @@
+ 	mutex_unlock(&phy0->mutex);
+ }
+ 
++/*
++ * Restore local VBUS for an active PHY2 when external VBUS is gone.
++ * Called with phy0->mutex held; take phy2->phy->mutex to synchronize with
++ * sun4i_usb_phy_power_on(). No PHY2 path takes phy0->mutex.
++ */
++static void sun4i_usb_phy2_vbus_scan(struct sun4i_usb_phy_data *data,
++				     int vbus_det, int *old_vbus_det)
++{
++	struct sun4i_usb_phy *phy2 = &data->phys[2];
++
++	*old_vbus_det = data->vbus_det;
++	if (!data->cfg->phy0_dual_route ||
++	    !sun4i_usb_phy0_have_vbus_det(data)) {
++		data->vbus_det = vbus_det;
++		return;
++	}
++
++	if (phy2->phy) {
++		mutex_lock(&phy2->phy->mutex);
++		if (!vbus_det && data->phy2_active && phy2->vbus &&
++		    !phy2->regulator_on) {
++			if (regulator_enable(phy2->vbus)) {
++				dev_err(&phy2->phy->dev,
++					"Failed to restore the VBUS regulator\n");
++				if (data->vbus_retry < 5) {
++					data->vbus_retry++;
++					queue_delayed_work(system_wq,
++							   &data->detect,
++							   msecs_to_jiffies(100 <<
++									    data->vbus_retry));
++				}
++			} else {
++				phy2->regulator_on = true;
++				data->vbus_retry = 0;
++			}
++		}
++		data->vbus_det = vbus_det;
++		mutex_unlock(&phy2->phy->mutex);
++	} else {
++		data->vbus_det = vbus_det;
++	}
++}
++
+ static void sun4i_usb_phy0_id_vbus_det_scan(struct work_struct *work)
+ {
+ 	struct sun4i_usb_phy_data *data =
+@@ -683,6 +755,7 @@
+ 	struct phy *phy0 = data->phys[0].phy;
+ 	struct sun4i_usb_phy *phy;
+ 	bool force_session_end, id_notify = false, vbus_notify = false;
++	int old_vbus_det;
+ 	int id_det, vbus_det;
+ 
+ 	if (!phy0)
+@@ -694,8 +767,12 @@
+ 
+ 	mutex_lock(&phy0->mutex);
+ 
++	sun4i_usb_phy2_vbus_scan(data, vbus_det, &old_vbus_det);
++
+ 	if (!data->phy0_init) {
+ 		mutex_unlock(&phy0->mutex);
++		if (vbus_det != old_vbus_det)
++			extcon_set_state_sync(data->extcon, EXTCON_USB, vbus_det);
+ 		return;
+ 	}
+ 
+@@ -746,9 +823,8 @@
+ 		id_notify = true;
+ 	}
+ 
+-	if (vbus_det != data->vbus_det) {
++	if (vbus_det != old_vbus_det) {
+ 		sun4i_usb_phy0_set_vbus_detect(phy0, vbus_det);
+-		data->vbus_det = vbus_det;
+ 		vbus_notify = true;
+ 	}
+ 
+-- 
+Armbian
